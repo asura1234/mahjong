@@ -6,6 +6,8 @@ The record should answer three questions. What happened? What could each seat se
 
 ## File format
 
+[`ReplayJsonl`](game-engine.md#jsonl-history-and-saved-positions) owns encoding and decoding. Each line is a single UTF-8 JSON value terminated by a newline. Use the stream type to select the reader. Preserve integer IDs and exact 金豆 ratios without floating-point conversion.
+
 **Local player history.** Give each game its own directory with two plain UTF-8 files.
 
 | File | Contents |
@@ -17,29 +19,29 @@ Append events as the player plays. A retry starts a new branch and leaves earlie
 
 **Training archive.** Write one complete game per line in UTF-8 [JSON Lines](https://jsonlines.org/), including all hands and replay branches. Group complete lines into blocks, each compressed as an independent [Zstandard frame](https://github.com/facebook/zstd/blob/dev/contrib/seekable_format/zstd_seekable_compression_format.md) inside a `.jsonl.zst` file. A local index maps each game ID to its file, block offset, compressed length and record within that block. Read just that block to retrieve a game.
 
-Store repeated preset and policy definitions once per archive and reference them by ID. Encode tiles and frequent events with short codes and a versioned field order. Retain the exact wall and ordered actions once per hand. Reconstruct successive table states during replay. Avoid saving a complete board at every turn or keeping a second expanded text copy of the run.
+Store repeated ruleset and policy definitions once per archive and reference them by ID. Encode tiles and frequent events with short codes and a versioned field order. Retain the exact wall and ordered actions once per hand. Reconstruct successive table states during replay. Avoid saving a complete board at every turn or keeping a second expanded text copy of the run.
 
 Use the same record structure with two explicitly labeled views.
 
 | View | What it contains | Where it belongs |
 | --- | --- | --- |
-| `full` | Exact deal and tile order, private actions, public events and outcomes for all four seats | Private local history, training archives, deterministic replay and 神视角 |
+| `full` | Exact deal and tile order, private actions, public events and outcomes for all assigned seats | Private local history, training archives, deterministic replay and 神视角 |
 | `seat` | Events and tile faces visible to one seat at each point in time, including its own hand and decisions | Player analysis export and seat-by-seat review |
 
-The Rust engine produces each seat's view using the rules in force at that turn. Omit wall order, seeds, hidden faces, other seats’ private choices and internal tile IDs that could reveal them. A later reveal applies from that event onward. Live predictions and grades use only the relevant seat's evidence up to that decision. A seat record alone cannot reconstruct 神视角.
+The Rust engine applies the [same seat visibility rules](game-engine.md#seat-access-and-bot-inputs) during live play, replay and JSONL export. The trusted reader fixes the recipient for the requested history, independently of whose turn it is. Recreate seat bindings after restore. Never serialize live access handles or pass the history reader to a bot. Omit wall order, seeds, hidden faces, other seats’ private choices and internal tile IDs that could reveal them. A later reveal applies from that event onward. Live predictions and grades use only the relevant seat's evidence up to that decision. A seat record alone cannot reconstruct 神视角.
 
 Link saved predictions to the exact turn and branch. After settlement, use the local full record for the [comparison between estimates and revealed facts](../product/teacher-agent.md#live-estimates-and-post-game-facts). If only a seat record is available, mark unavailable facts as unknown.
 
-For [四家复盘](../product/teacher-agent.md#四家复盘), derive four independent `seat` views at the same event boundary from the settled `full` record. Only the lead teacher’s local replay tools can inspect all four hands and the remaining wall. A single-seat export supports ordinary review only. Keep spectator findings and other seats’ reports out of that export, including linked chat messages.
+For four-seat [四家复盘](../product/teacher-agent.md#四家复盘), derive four independent `seat` views at the same event boundary from the settled `full` record. Only the lead teacher’s local replay tools can inspect all four hands and the remaining wall. A single-seat export supports ordinary review only. Keep spectator findings and other seats’ reports out of that export, including linked chat messages.
 
 ## What one game contains
 
 | Field | Meaning |
 | --- | --- |
 | `format_version`, `game_id`, `source`, `view` | Format version, stable game ID, origin (`player`, `self_play` or `evaluation`) and visibility. Seat records identify the viewing seat. |
-| `engine_version`, `preset` | Rust engine version, ruleset ID, preset version and resolved sub-rules, including scoring and penalties. |
-| `seats` | Seat assignments, starting scores and human or bot identity. For bots include the algorithm or policy version, difficulty when applicable and settings. |
-| `training` | For training games, run ID, training step and policy versions used to play the game. Record a version change at the affected decision if weights change during play. |
+| `engine_version`, `ruleset` | Rust engine version, ruleset ID and version, and the exact resolved rule definitions and parameters, including scoring and penalties. Replay uses this frozen copy even if the catalog changes. |
+| `seats` | Starting roster matching the frozen three- or four-seat rule, starting scores and human or bot identity. For bots include the algorithm or policy version, difficulty when applicable and settings. |
+| `training` | For training games, run ID, training step, curriculum stage, [discard view](../training/playing-model.md#two-ways-to-observe-discards), learning seats and the controller version and settings for each seat. Record a version change at the affected decision if weights change during play. |
 | `hands` | Hand IDs, dealer, starting scores, round state and ordered events. Full records include the exact wall order, seed and physical tile copies needed to reproduce each deal. |
 | `branches` | Original line of play and each retry’s branch ID, parent branch and fork point immediately before the retried action or response window. Identify the active continuation. |
 | `status`, `result` | In progress, completed or abandoned. Preserve payments, penalties, final scores and placement where applicable. Keep each branch’s settlement distinct. |
@@ -49,8 +51,11 @@ For [四家复盘](../product/teacher-agent.md#四家复盘), derive four indepe
 Give every event a sequence number unique within the game, hand ID, branch ID, type and relevant seat. Link actions and responses to their decision or response window. Use sequence order for replay, even when several actions share a timestamp.
 
 - Record setup choices such as 换三张 and 定缺, draws, discards, calls, passes, timeouts, attempted illegal moves and the engine's resolution of competing responses.
+- Keep [bot watchdog failures](game-engine.md#time-limits-and-stalled-bots) in runner diagnostics keyed to the decision. A stalled worker produces no gameplay timeout, penalty or action. When retrying, replay only the committed prefix and resume the unresolved decision. A committed 错碰 before a stall remains in that prefix.
 - Preserve tile order and movements, including the source position of a discard or exposed set. Log positions as rows and slots so the same hand can replay on a phone and a desktop. Include enough information to distinguish physical copies where the rules require it.
+- Preserve the [win circumstances](game-engine.md#win-circumstances) in full records and snapshots. Link each replacement to its 杠 or flower event, each win to the draw, discard or robbed offer, and any 杠 adjustment to the original award. Replaying a branch must reproduce the same 番 breakdown and 金豆 transfers. Project only permitted evidence to each seat.
 - Record wins, score transfers and who remains active. In 四川血战到底, continue recording after the first 胡 until the hand settles.
+- Link each penalty to the triggering attempt, expired obligation or settlement event on its branch. Preserve the rule, payer, recipient, amount and any recovery step. Distinguish the third win from wall exhaustion even when they coincide. Replay each transfer once.
 - For human play, record assistance settings, prompts shown, coaching use and live 神视角 access. Link messages and grades by ID. Keep chat text, model training tensors and credentials out of the game record.
 
 ### Reading a hand with an LLM
@@ -72,7 +77,7 @@ For example, a compact discard event could be `[42,"d17","D","E","9p",1,4]` with
 }
 ```
 
-Replay recorded actions without invoking a bot, a trained checkpoint or the teacher. Use the recorded engine and preset versions for verification. Report unsupported versions or missing events explicitly. A retry creates a branch and preserves the original decision, its consequences and the evidence used for evaluation.
+Replay recorded actions without invoking a bot, a trained checkpoint or the teacher. Use the recorded engine and ruleset versions for verification. Report unsupported versions or missing events explicitly. A retry creates a branch and preserves the original decision, its consequences and the evidence used for evaluation.
 
 ### Teacher replay tool
 
@@ -87,13 +92,13 @@ For “东家打九筒以后，四家分别打过什么牌？”, the teacher ca
 }
 ```
 
-Resolve the decision against `game.json` and the ordered events in `events.jsonl`. Follow the selected branch’s ancestry only up to each fork. Replay through the requested boundary with the recorded preset. Return the hand, branch, turn label, acting seat, decision and boundary so the player can jump to the same moment. A turn label such as 第六巡 can cover several decisions. Use the event order to distinguish them.
+Resolve the decision against `game.json` and the ordered events in `events.jsonl`. Follow the selected branch’s ancestry only up to each fork. Replay through the requested boundary with the recorded ruleset. Return the hand, branch, turn label, acting seat, decision and boundary so the player can jump to the same moment. A turn label such as 第六巡 can cover several decisions. Use the event order to distinguish them.
 
 | Field | What the local tool returns at that instant |
 | --- | --- |
 | `discards` | One chronological list with seat, tile, turn and decision reference for every discard, plus each seat’s ordered list of references into it. Keep claimed discards in history. Mark a claim only once it has occurred. |
-| `hands` | Each seat’s exposed sets and visible tiles under the preset. Include the caller’s own concealed tiles for a seat view and all four complete hands for the lead. Preserve the separate draw when present. |
-| `wall` | Lead only. Remaining tiles in recorded order with the next ordinary draw and any separate replacement or reserved positions identified under the preset. |
+| `hands` | Each seat’s exposed sets and visible tiles under the ruleset. Include the caller’s own concealed tiles for a seat view and all four complete hands for the lead. Preserve the separate draw when present. |
+| `wall` | Lead only. Remaining tiles in recorded order with the next ordinary draw and any separate replacement or reserved positions identified under the ruleset. |
 
 **Boundary check** — Immediately before `d17`, East still holds 九筒. Immediately after the discard, 九筒 ends both the table history and East’s list. If South subsequently claims it with 碰, only a later query shows the claim and meld. The discard stays in the history even when it leaves the river. Verify that the next draw follows the changed turn order.
 
@@ -103,27 +108,31 @@ Resolve the decision against `game.json` and the ordered events in `events.jsonl
 
 **One wall per hand.** Save the [original 牌山](../product/requirements.md#fair-play-and-the-牌山) once in the private hand setup. Every branch references it. On resume or 悔棋, restore which positions have been consumed or revealed at the selected decision. Verify each recorded draw against the prescribed wall position, including replacement draws. Flag mismatches instead of silently dealing a new tile.
 
-**Saving across 悔棋.** Serialize local writes per game. Update the active branch and resume position in `game.json` only after the corresponding lines in `events.jsonl` are durable. A save completion confirms only the changes included in that write. If the player has already rewound and discarded a different tile, keep the new changes pending until their own save succeeds. The earlier discard remains available for 复盘.
+**Saving across 悔棋.** Serialize local writes per game. Update the active branch and resume position in `game.json` only after the corresponding lines in `events.jsonl` are durable. A save completion confirms only the changes included in that write. If the player has already rewound and discarded a different tile, keep the new changes pending until their own save succeeds. The earlier discard remains available for 复盘. Store the last durable event sequence across all branches separately from the active replay cursor. On restart, read only through that committed sequence. Report damage within it and isolate any unfinished tail before appending.
 
-**Training games.** Stream compressed batches to the [cloud game archive](../training/cloud-infrastructure.md#cloud-game-archive) throughout training. Build the index by run, game ID, preset and policy version from the outgoing records. The archive survives independently of the rented machine. All replay, extraction and restore checks can wait until after training.
+**Training games.** Stream compressed batches to the [cloud game archive](../training/cloud-infrastructure.md#cloud-game-archive) throughout training. Build the index by run, game ID, ruleset and policy version from the outgoing records. The archive survives independently of the rented machine. All replay, extraction and restore checks can wait until after training.
 
 ### Keeping a run after training
 
-After every run, keep a verified copy of the full archive on a local hard drive or equivalent persistent storage. Store the compressed files, index, run configuration, format description, code tables, resolved presets and a manifest together. Include file sizes, checksums, game counts, policy versions and the compatible reader and engine versions. Keep enough information to rebuild the index offline.
+After every run, keep a verified copy of the full archive on a local hard drive or equivalent persistent storage. Store the compressed files, index, run configuration, format description, code tables, resolved rulesets and a manifest together. Include file sizes, checksums, game counts, policy versions and the compatible reader and engine versions. Keep enough information to rebuild the index offline.
 
-Verify the local copy against the manifest and replay sample games from each preset offline. Keep the data usable without access to the training provider. Drive type and cloud retention period remain open.
+Verify the local copy against the manifest and replay sample games from each ruleset offline. Keep the data usable without access to the training provider. Drive type and cloud retention period remain open.
 
 ### Positions for future training
 
-For the [mid-game training experiment](../training/playing-model.md#starting-from-saved-positions), use the shared engine offline to replay selected training games up to a decision and save a compact starting state. Exclude player histories, evaluation games and held-out deals. Keep all continuations from one deal in the same data split.
+For [scenario training](../training/playing-model.md#starting-from-saved-positions), replay dedicated [games between tree-search bots](tree-search-bot.md#training-opponent), verified exercise deals or earlier training games up to a decision. Exclude player histories, evaluation games and held-out deals. Keep all continuations from one deal in the same data split.
 
-Preserve the preset and engine versions, hands, remaining wall, public action history, active seats, scores, turn and pending restrictions. Verify that the restored position reproduces each seat's observations and legal actions. Keep private tiles and future draws inside the simulator.
+For [stage 1](../training/playing-model.md#stage-1-hand-building-exercises), keep a separate training index linking each position to the skill, exercise family, learner seat and split. Group related examples and near misses together. The sampler reads this index. The policy receives only the engine's seat input.
+
+Read the indexed game with `ReplayJsonl::read_game`. Use `Game::replay` to stop immediately before the chosen decision, or before the whole window for simultaneous claims. Write one versioned `SavedPosition` per line in `positions.jsonl`. Use `read_position` and `Game::resume_from` for repeated starts without decoding the original game again.
+
+Preserve format, ruleset and engine versions, all hands, the fixed wall and cursors, visible history, starting roster, active seats, scores, turn, pending obligations and restrictions. Verify observations and action lists against the original boundary. Keep private tiles and future draws inside the simulator. The saved position contains no later events, original response or final result.
 
 Give each new continuation its own game ID and link it to the source run, game, hand, branch and decision. Include the starting state or a copy of the shared starting-state file in the new archive so the continuation remains replayable offline.
 
 ### Measuring storage
 
-During the [cloud pilot](../training/cloud-infrastructure.md#what-the-budget-buys), compare ordinary JSON Lines and compact event records under the same compression on identical games. Measure total bytes per game including the index and metadata, write overhead, lookup time and replay fidelity for each preset. If storage is still excessive, test packed binary events behind the same readable export. Keep all replay information in every comparison.
+During the [cloud pilot](../training/cloud-infrastructure.md#what-the-budget-buys), compare ordinary JSON Lines and compact event records under the same compression on identical games. Measure total bytes per game including the index and metadata, write overhead, lookup time and replay fidelity for each ruleset. If storage is still excessive, test packed binary events behind the same readable export. Keep all replay information in every comparison.
 
 Illustrative disk usage for 18 million games in one run, using decimal units. These are scenarios, not measured compression rates. Model weights and additional backup copies need separate space.
 
@@ -134,6 +143,8 @@ Illustrative disk usage for 18 million games in one run, using decimal units. Th
 | 10 KB | 180 GB | 720 GB |
 
 ## Checks before relying on the format
+
+**New game and resume.** Leave game A mid-turn. Open 开始对局, back out and verify that no record was created. Start game B with different settings and verify it has a distinct game ID. Restart offline, open 对局复盘 and browse an earlier turn of A. Choose 继续对局 and verify A resumes at its saved decision with its original opponents and wall. Confirm B remains independently resumable and the main button still reads 开始对局.
 
 1. Replay the same full game on web and macOS Electron. Verify every legal choice, observation, payment and settlement against the shared engine. Repeat with a recorded GPU game once self-play exists.
 2. Find a game by training run and game ID. Pause before a 碰, inspect the original tile arrangement in 神视角 and switch to the opponent's view. Verify that the opponent sees only permitted information.
