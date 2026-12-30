@@ -1,5 +1,60 @@
-temp/
-tmp/
+# OS and editor metadata
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+
+# Local scratch, workflow handoff, logs, and QA artifacts
+/temp/
+/tmp/
+/.local/
+*.log
+playwright-report/
+test-results/
+
+# Environment and local secrets
+.env
+.env.local
+.env.*.local
+
+# Python
 __pycache__/
-*.pyc
+*.py[cod]
 .pytest_cache/
+.venv/
+venv/
+
+# Node / pnpm / TypeScript / Electron
+node_modules/
+.pnpm-store/
+*.tsbuildinfo
+/dist/
+/out/
+/release/
+
+# Rust / Cargo
+/target/
+*.profraw
+
+# C / C++ / CMake / Skia builds
+/build/
+cmake-build-*/
+*.o
+*.obj
+
+# Android / iOS
+.gradle/
+local.properties
+*.apk
+*.aab
+Pods/
+DerivedData/
+*.xcuserstate
+
+# Model weights, training checkpoints, and local archives
+*.pt
+*.pth
+*.onnx
+*.safetensors
+*.ckpt
