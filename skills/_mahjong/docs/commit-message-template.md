@@ -1,0 +1,1 @@
+../../commit-and-push/references/commit-message-template.md
