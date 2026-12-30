@@ -66,20 +66,49 @@ skills/
 │   │   └── pull-request-template.md
 │   └── scripts/
 │       ├── conventional_commits.py   # Symlink to scripts/conventional_commits.py
-│       └── repository_context.py
+│       ├── repository_context.py
+│       └── submodule_state.py
 ├── commit-and-push/
 │   ├── SKILL.md
 │   └── references/
 │       └── commit-message-template.md
-└── pr/
+├── pr/
+│   ├── SKILL.md
+│   ├── references/
+│   │   └── pr-template.md
+│   └── scripts/
+│       ├── pr_format_check.py
+│       ├── pr_goal_context.py
+│       └── tests/
+│           └── pr_format_check_test.py
+├── split-pr/
+│   ├── SKILL.md
+│   ├── guide.md
+│   ├── references/
+│   │   └── split-plan-format.md
+│   └── scripts/
+│       ├── split_plan.py
+│       ├── split_plan_git.py
+│       ├── split_plan_model.py
+│       ├── split_plan_stack.py
+│       └── tests/
+├── worktree-new/
+│   ├── SKILL.md
+│   ├── guide.md
+│   ├── references/
+│   │   └── repo-profile-format.md
+│   └── scripts/
+│       ├── repo_inference.py
+│       ├── repo_profile.py
+│       ├── repo_support.py
+│       ├── worktree_new.py
+│       └── tests/
+└── worktree-close/
     ├── SKILL.md
-    ├── references/
-    │   └── pr-template.md
+    ├── guide.md
     └── scripts/
-        ├── pr_format_check.py
-        ├── pr_goal_context.py
+        ├── worktree_remove.py
         └── tests/
-            └── pr_format_check_test.py
 tools/
 ├── install_skills.py
 └── tests/
