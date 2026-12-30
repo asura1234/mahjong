@@ -28,7 +28,7 @@ Mahjong adds a question that’s easy to miss once everyone turns their tiles ov
 
 Say the mahjong AI breaks up what looks like the best part of my hand. Show me what I’m counting on if I keep it. Point to the tiles on the table I overlooked. Then show me a nearly identical position where keeping it is right. Let me try to spot what changed.
 
-The first trainer can skip moves we can’t explain. In the long run, those are the ones I’m most curious about. Can an agent figure out what makes a bizarre move work, test its explanation against other hands and teach the idea to a regular player?
+The moves I can’t explain are the ones I’m most curious about. I want a commentator who can see how the playing model rated the options and say “Here’s my best guess.” Can I challenge that guess, try the alternative and learn to spot the same opportunity in a different hand?
 
 I want the teacher to explain a brilliant read better than the narrator of 《闘牌伝説アカギ》. I want to interrupt halfway through and ask, “Wait, why would he throw that tile?” Then let me play the other seat and see whether I’d throw it too.
 
