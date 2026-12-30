@@ -1,6 +1,6 @@
 # Market research for a Mahjong trainer
 
-25 December 2026 · Mainland China focus · Public sources and storefront snapshot
+25 December 2026 · Mainland China focus · Variant rankings updated 29 December 2026
 
 ## Commercial verdict
 
@@ -14,6 +14,8 @@
 | Do 60后 and 70后 in 二三线城市 pay repeatedly for it? | No public source reviewed breaks down coaching purchases or renewals by birth cohort, city tier, retirement and disposable income together. | Unproven |
 
 The strongest unresolved question is whether someone who has played for 30 years can **learn to make better decisions unaided**. Existing products already explain individual hands. I found no independently measured evidence in this sample that their users improved over time on unfamiliar hands under their own local rules. That distinction matters for the [trainer’s success metric](../goals.md).
+
+For table design, see the [variant popularity rankings and three-seat comparison](#which-rules-are-popular-in-china).
 
 ## The intended audience in China
 
@@ -44,27 +46,67 @@ The units matter. A person can use several apps, belong to a league and play at 
 
 ## Which rules are popular in China?
 
-**四川麻将 has the strongest evidence of broad appeal in this sample. Hubei is unusually visible even among smaller cities.** No credible current survey found in this review assigns national percentages to individual rules. Three different sources help separate broad reach from local intensity.
+**四川麻将 has the strongest evidence of broad demand in this sample.** It appears in the busiest group of 欢乐麻将 rooms, leads the historical regional app comparison and tops the mainland storefront sample. The evidence groups 血战到底 and 血流成河 together. Their relative popularity remains unknown.
 
-1. **Observed app audiences.** [Analysys, March 2019, p. 23](https://pdf.dfcfw.com/pdf/H3_AP201906171335414530_1.pdf#page=23) measured 4.095m monthly users for 熊猫四川麻将, 69% from Sichuan or Chongqing. 大唐麻将 had 3.871m, 59% from Shanxi. 微乐贵阳捉鸡 had 3.335m, 51% from Guizhou. 微乐吉林麻将 had 1.784m, 85% from Jilin. These are historical app audiences. The shares show where each app’s users lived, not how many residents played that rule.
-2. **Choices inside one app.** A [2022 游戏日报 observation of 欢乐麻将 lobbies](https://game.xiaomi.com/viewpoint/1359077112_1641349663420_13) described 大众麻将 and 四川麻将 as usually busiest, with 武汉 and 广东 among several other busy rooms. The writer acknowledged promotion bias. 大众麻将 and competitive 国标麻将 are distinct labels here.
-3. **Local presence.** In [iResearch’s October 2023 business count](https://pdf.dfcfw.com/pdf/H3_AP202311081609281546_1.pdf#page=32), four of the top ten cities were in Hubei. 孝感 led with 635, followed by 武汉 with 594. 荆州 had 446 and 黄冈 394. The source counts company registrations mentioning Mahjong, including businesses other than playing venues. It does not reveal which rules are played inside.
+![Regional app audiences in China and the split of three-seat and four-seat rank records in Mahjong Soul](mahjong-popularity.svg)
+
+### Which variants attract the most play?
+
+The closest direct comparison comes from a [游戏日报 observation of 欢乐麻将 in January 2022](https://game.xiaomi.com/viewpoint/1359077112_1641349663420_13). The author compared the number of people online in different rooms. The two groups below preserve the reported order. Within each group, the source gives no reliable order or player counts. Featured rooms may attract extra traffic.
+
+| Popularity in this lobby | Variants and regional families |
+| --- | --- |
+| 1 · Usually busiest | 大众麻将、四川麻将 |
+| 2 · Other busy rooms | 武汉麻将、广东麻将、东北麻将、河北麻将、山东麻将、上海麻将、陕西麻将 |
+
+大众麻将 is the app’s lobby label. It cannot stand in for competitive 国标麻将. A room missing from this list has no measured rank here.
+
+**Historical comparison by monthly active users.** Among the three explicitly regional titles in the chart, [Analysys, March 2019, p. 23](https://pdf.dfcfw.com/pdf/H3_AP201906171335414530_1.pdf#page=23) puts 熊猫四川麻将 first at 4.095 million, 微乐贵阳捉鸡 second at 3.335 million and 微乐吉林麻将 third at 1.784 million. Their respective home regions accounted for 69%, 51% and 85% of each app’s users. The same report lists 大唐麻将 at 3.871 million, with 59% of users in Shanxi. Its audience cannot be assigned to one Shanxi ruleset. The report also lists a second 捉鸡 app. Users can overlap, so we keep the titles separate.
+
+### Is a three-seat table worth building?
+
+**Recommendation for the prototype.** Keep one four-seat layout for 四川血战到底、广东鸡平胡、国标 and 四人立直. Leave seat count explicit in the [ruleset design](../product/rulesets.md#table-setup). A player who finishes early in 血战到底 keeps their place at the table. The remaining three seats continue in place.
+
+| Format in the Mahjong Soul sample | Rank records | Share of records |
+| --- | ---: | ---: |
+| 1 · 三麻 | 1,905,365 | 51.8% |
+| 2 · 四麻 | 1,774,802 | 48.2% |
+| Total | 3,680,167 | 100% |
+
+The [21 October 2026 牌譜屋 analysis](https://renaiyajun.info/mahjong-soul-rank-distribution/) summed rank records across server groups. One account can have a rank in each format. Coverage misses beginners and has no recent-activity cutoff. The pie describes the records only. It cannot estimate the share of players who exclusively play 三麻, hands played, or demand among older adults in smaller Chinese cities. A separate [analysis of 天鳳 鳳凰卓 logs](https://note.com/coedog/n/nd1f36eb03dc0) found more than twice as many three-player East–South games in 2024 as in 2017. That is evidence of growth in one advanced online room.
+
+| Table decision | Examples | Design implications |
+| --- | --- | --- |
+| Keep four seats | 四川血战到底、广东鸡平胡、国标、四人立直 | Reuse seat locations. Adapt call prompts, scoring, indicators and the display of seats that have finished. |
+| Keep four seats and test tile spacing | [台湾十六张](https://www.hefenmahjong.com/zh-hant/rules/taiwanese), [Singapore animal tiles](https://mahjongsingapore.blogspot.com/2010/02/animal-tiles-and-their-use.html) | Check room for longer hands, exposed flowers and bonus tiles. |
+| Evaluate a separate three-seat layout | [湖北卡五星](https://mahjong-manual.readthedocs.io/zh-cn/latest/variants/hubei.html), [日本三麻](https://maru-jan.com/guide/table/game_3ma_rule.html), [Malaysian three-player Mahjong](https://www.sloperama.com/mahjongg/malaysian.html) | Choose opponent positions, remap discard areas and call directions, and check three-seat settlement and replay. |
+
+The most useful follow-up for the mainland audience is the share who normally play **only** a three-seat variant. Ask which game they played most in the last 30 days, how many seats it used and whether they also play four-seat Mahjong. Report answers separately for Hubei and the other target regions. Until then, the cost of deferring three seats in lost users is unknown.
 
 ### Regional storefront snapshot
 
-One mainland Apple listing per example, with displayed **rating counts** rounded where Apple rounds them. Each link leads to the sampled app. These are cumulative reactions to products of different ages, often containing several modes. The Guizhou example shows why a small rating count on one app tells us little about the entire rule family.
+**Mainland App Store ranking by rating count, checked 29 December 2026.** This ranks 14 sampled apps by cumulative ratings, a rough measure of visibility. Each row names the rules advertised. Apps differ in age, marketing, supported modes and audience overlap. Apple rounds large counts. The ranking cannot separate usage by mode or include Android, mini-programs and offline tables.
 
-| Region | Observed rules and local variations | Sample app | Ratings |
-| --- | --- | --- | ---: |
-| Sichuan and Chongqing | 血战到底, 血流成河, 换三张 and 红中 variants appear across [several products](https://game.xiaomi.com/viewpoint/1543958016_1774408104917_149). The sample also includes non-Sichuan modes. | [指尖四川麻将](https://apps.apple.com/cn/app/指尖四川麻将/id891616303) | ~220,000 |
-| Guangdong | 推倒胡, 100张 and 红中王 | [雀神广东麻将](https://apps.apple.com/cn/app/雀神广东麻将-小程序官方版/id1539373908) | ~33,000 |
-| Wuhan | 七皮四赖, 红中杠 and 红中发财杠. The same app also offers 卡五星. | [武汉麻将](https://apps.apple.com/cn/app/武汉麻将-卡五星血战血流麻将全集/id1480355770) | 1,377 |
-| Other Hubei cities | 卡五星 with separate options for 襄阳, 孝感, 随州, 十堰 and 宜城 | [决战卡五星](https://apps.apple.com/cn/app/决战卡五星-官方版/id1147496306) | 1,310 |
-| Changsha and Hunan | 长沙麻将 shares a regional audience with [红中 and 转转](https://game.xiaomi.com/game/62235453). | [小吆湖南麻将](https://apps.apple.com/cn/app/小吆湖南麻将-经典长沙麻将/id1620282696) | 827 |
-| Jilin | Local friend rooms and regional modes | [科乐吉林麻将](https://apps.apple.com/cn/app/科乐吉林麻将/id1171345565) | 565 |
-| Shanghai | 敲麻, 百搭 and 清混碰 | [申城麻将](https://apps.apple.com/cn/app/申城麻将/id1501625781) | 201 |
-| Guiyang | 贵阳捉鸡 | [欢聚麻将](https://apps.apple.com/cn/app/欢聚麻将-贵州捉鸡麻将全集/id1622964385) | 63 |
-| Hangzhou | 杭麻 has its own [graded competitions](https://www.hzzx.gov.cn/cshz/content/2024-01/08/content_8671619.htm). | [杭麻馆](https://apps.apple.com/cn/app/杭麻馆/id6503023952) | 10 |
+| Rank | Variant or family | Sample app | Ratings | Coverage |
+| ---: | --- | --- | ---: | --- |
+| 1 | 四川麻将 | [指尖四川麻将](https://apps.apple.com/cn/app/指尖四川麻将/id891616303) | ~220,000 | 血战到底、血流成河 and [other modes](https://game.xiaomi.com/viewpoint/1543958016_1774408104917_149) |
+| 2 | 广东麻将 | [雀神广东麻将](https://apps.apple.com/cn/app/雀神广东麻将-小程序官方版/id1539373908) | ~34,000 | 推倒胡、100张、红中王 |
+| 3 | 日本立直 / 川麻 | [雀姬麻将](https://apps.apple.com/cn/app/雀姬麻将/id1448486874) | ~10,000 | Includes 红中血流 alongside 立直 |
+| 4 | 国标麻将 | [国标麻将13张](https://apps.apple.com/cn/app/国标麻将13张/id551252620) | 2,474 | Marketed as 国标. Exact competition edition unverified |
+| 5 | 武汉麻将 | [武汉麻将](https://apps.apple.com/cn/app/武汉麻将-卡五星血战血流麻将全集/id1480355770) | 1,377 | 七皮四赖、红中杠、红中发财杠 and 卡五星 |
+| 6 | 湖北卡五星 | [决战卡五星](https://apps.apple.com/cn/app/决战卡五星-官方版/id1147496306) | 1,310 | 襄阳、孝感、随州、十堰、宜城 |
+| 7 | 哈尔滨麻将 | [星辰哈尔滨麻将](https://apps.apple.com/cn/app/星辰哈尔滨麻将-经典单机版/id1546689312) | 833 | 吃听、碰听、宝牌 |
+| 8 | 长沙麻将 | [小吆湖南麻将](https://apps.apple.com/cn/app/小吆湖南麻将-经典长沙麻将/id1620282696) | 828 | Hunan also has [红中 and 转转](https://game.xiaomi.com/game/62235453) |
+| 9 | 吉林麻将 | [科乐吉林麻将](https://apps.apple.com/cn/app/科乐吉林麻将/id1171345565) | 581 | Regional modes and friend rooms |
+| 10 | 福建麻将 | [相约麻将](https://apps.apple.com/cn/app/相约麻将-最全十三水玩法/id1456106352) | 396 | 福州、厦门、泉州 and other cities, plus card games |
+| 11 | 上海麻将 | [申城麻将](https://apps.apple.com/cn/app/申城麻将/id1501625781) | 206 | 敲麻、百搭、清混碰 |
+| 12 | 贵阳捉鸡 | [欢聚麻将](https://apps.apple.com/cn/app/欢聚麻将-贵州捉鸡麻将全集/id1622964385) | 64 | A different app from the one in the MAU chart |
+| 13 | 宁波麻将 | [宁波麻将](https://apps.apple.com/cn/app/宁波麻将-宁波本地百万牌友/id1448322657) | 28 | 三百搭、七百搭、血流七百搭 |
+| 14 | 杭州麻将 | [杭麻馆](https://apps.apple.com/cn/app/杭麻馆/id6503023952) | 10 | 杭麻 also has [graded competitions](https://www.hzzx.gov.cn/cshz/content/2024-01/08/content_8671619.htm) |
+
+**Why the rankings differ.** 贵阳捉鸡 ranks second in the historical comparison and twelfth in the rating sample. The two measures cover different products, periods and behaviors. Hong Kong, Taiwan, Singapore, Malaysia, Vietnam and Korea lack comparable variant-level counts here. A single Asia-wide league table would overstate the evidence.
+
+**Local presence.** In [iResearch’s October 2023 business count](https://pdf.dfcfw.com/pdf/H3_AP202311081609281546_1.pdf#page=32), four of the top ten cities were in Hubei. 孝感 led with 635, followed by 武汉 with 594. 荆州 had 446 and 黄冈 394. The source counts company registrations mentioning Mahjong, including businesses other than playing venues. It does not identify which rules people play.
 
 Competitive Mahjong has a different audience. The [2026 China Mahjong Open](https://ori.hangzhou.com.cn/ornews/content/2026-11/19/content_9374049.htm) drew over 400 entrants across 国标, 立直 and 四川 events, including a new Sichuan pairs event. [家乡互动’s annual report, §9.2](https://www.hkexnews.hk/listedco/listconews/sehk/2026/0428/2026042804396_c.pdf) also records approval of local competition rules for 沈阳, 上海, 长沙, 武汉, 南京 and 南昌. Recognition is useful evidence that a rule has an organized community. It says little about which game a household plays.
 
