@@ -14,7 +14,7 @@ My main measure is how many costly mistakes I make per 100 scored decisions in f
 
 - Practice my in-laws’ house rules against opponents I can keep up with. Move up a difficulty when I’m ready.
 - Learn 牌型 one puzzle at a time. I want to spot every tile I can 胡, work out what to discard and ask the teacher follow-up questions until I can explain the hand myself.
-- Play a few games to find out where I stand. Keep my starting score and progress on my device so I can see whether playing with the teacher gets me to 筑根, 心转手 and eventually 上层.
+- Play a few games to find out where I stand. Keep my starting score and progress on my device so I can see whether playing with the teacher gets me to 筑基, 心转手 and eventually 上层.
 - Work toward 上层 with help from the strongest coach I can build. After a lesson, recognize the same pattern in a different hand and make the decision on my own.
 - Give my in-laws an Android game they can enjoy offline, even if I never release it in an app store.
 

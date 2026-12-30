@@ -22,9 +22,13 @@ I’d like to get there in three steps. First the AI tells me what to play from 
 
 ### 1. 拍照问牌
 
-I take a photo from my seat and ask “这手打哪张？” The app fills in [自摆牌型](requirements.md#自摆牌型) with the tiles it recognized in my hand, the exposed sets and the discards. I can tap a misread tile to fix it and fill in anything the photo can’t show, like which suit I chose for 定缺.
+I take a photo from my seat and ask “这手打哪张？” This feature can require an internet connection. A separate hosted vision model locates the visible tiles in the photo and fills in [自摆牌型](requirements.md#自摆牌型) with my hand, exposed sets and discards. It flags uncertain tiles so I can tap to correct them. I confirm the ruleset and fill in any missing facts that affect the decision, like which suit I chose for 定缺.
 
-Once I confirm the position, highlight the suggested discard in the photo. Let me tap another tile and ask the teacher “那打这张呢？” If I only photograph my hand, explain what I can draw to improve it and leave opponent risk open.
+If the discards are scattered, count the visible copies of each tile. Use [ordered piles by seat](../training/playing-model.md#two-ways-to-observe-discards) only when we can tell who played each tile and in what order within their pile. If I only photograph my hand, offer hand improvement analysis and leave opponent risk open.
+
+Once I confirm the position, the existing playing model recommends a move. Highlight the suggested discard in the photo. Let me tap another tile and ask the teacher “那打这张呢？”
+
+**Possible pricing.** Charge once per assisted turn, when I receive a usable recommendation. Show the price before I upload. Retakes, corrections and retries for that same decision share one charge. An unreadable photo, a failed request or cancellation before delivery costs nothing. Asking for advice on my next turn starts a new request. Keep this separate from the teacher’s conversation limits. The price is open.
 
 ### 2. 实时看牌
 
@@ -46,11 +50,13 @@ I’d love to bring it to 春节 one year and hear someone say “三缺一，�
 
 ## Would anyone watch four AI players play mahjong?
 
-If I ever want more people to discover the game, I could stream matches between models and give an AI commentator the microphone.
+I’d like a **观战模式** where I can watch four bots play and leave a **24/7 livestream** running. The [all-bot table](../engineering/architecture.md#seat-assignment) plays at a pace viewers can follow, shows the 金豆 settlement and automatically deals the next game. Keep a running leaderboard so someone joining halfway through can see who’s ahead.
 
+- **All hands visible** — Show every player’s concealed tiles, draws and exposed sets to viewers and the commentator by default. Keep the remaining 牌山 face down. A viewer can follow one seat to guess along with the player, then switch back to all four hands.
+- **Fair play** — The broadcast gets a read-only view. Each bot still receives only [its own permitted information](../engineering/game-engine.md#seat-access-and-bot-inputs). Commentary and spectator controls can never influence a bot’s decisions.
 - **A match with a story** — Can the latest version beat the one I trained last month? What happens when a model that reads tile movements meets one that likes to bluff?
-- **Live commentary** — Pick a decision worth watching, point out the clues and give viewers a moment to make their own call. Let ordinary turns go by in silence.
-- **Two ways to watch** — Follow one seat and guess along with the player, or see all four hands and watch a trap develop. Keep the commentator’s extra information out of the players’ decisions.
+- **Live commentary** — Give an LLM the visible hands and recent events. Let it spot a turning point and write a short line for the audio engine to speak via text-to-speech. For example, “西家在等三万，东家刚好摸到一张。你们看，他会打吗？” Leave room for tile calls and table sounds. Skip a line if the action has already moved on.
+- **Running overnight** — Set an hourly budget for commentary and speech. If either service goes offline or the budget runs out, keep the match and stream going with table sounds alone. After a restart, resume from the last saved position and pick up commentary at the current turn.
 - **The replay** — Go back to the moment that changed the hand. Show what the player could see then, even if the audience already knows how it ended.
 
 The first stream I’d want to watch is “这台麻将 AI 能看懂你理牌，能不能骗它？” The fun would be seeing viewers guess when the bluff worked.
