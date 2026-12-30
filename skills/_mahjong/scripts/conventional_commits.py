@@ -1,0 +1,1 @@
+../../../scripts/conventional_commits.py
