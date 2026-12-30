@@ -34,6 +34,7 @@ def read_policy(repo: Path) -> dict:
         "commit_style": None,
         "gate_command": None,
         "require_exact_head_gate": False,
+        "submodule_update": "recursive",
     }
     resolved_repo = repo.resolve()
     for relative in POLICY_FILES:
@@ -48,6 +49,14 @@ def read_policy(repo: Path) -> dict:
         for key in POLICY_KEYS:
             if key in raw:
                 policy[key] = raw[key]
+        submodules = raw.get("submodules")
+        if submodules is not None:
+            if not isinstance(submodules, dict):
+                raise ValueError(f"invalid [submodules] table in {relative}")
+            if "update" in submodules:
+                if submodules["update"] not in {"recursive", "none"}:
+                    raise ValueError("submodules.update must be 'recursive' or 'none'")
+                policy["submodule_update"] = submodules["update"]
         commit_style = policy["commit_style"]
         if commit_style is not None and (
             not isinstance(commit_style, str) or not commit_style.strip()
