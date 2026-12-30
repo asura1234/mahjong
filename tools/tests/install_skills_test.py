@@ -54,7 +54,7 @@ class InstallSkillsTest(unittest.TestCase):
             self.assertFalse(registry.exists(), f"repo skills shadow user copies: {registry}")
 
     def test_canonical_entrypoints_stay_within_line_budget(self) -> None:
-        for skill in ("commit-and-push", "pr"):
+        for skill in ("commit-and-push", "pr", "split-pr", "worktree-new", "worktree-close"):
             entrypoint = ROOT / "skills" / skill / "SKILL.md"
             self.assertTrue(entrypoint.is_file())
             self.assertLessEqual(len(entrypoint.read_text(encoding="utf-8").splitlines()), 250)
