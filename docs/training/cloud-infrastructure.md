@@ -2,13 +2,13 @@
 
 **Hard ceiling — ¥10,000 total** across all playing-model training attempts, evaluation, storage, transfers, taxes and currency costs. Coaching and web hosting are separate operating costs. Use direct cloud providers only.
 
-**Run limit — five training runs in total.** The three- and four-run scenarios below must fit within this limit and the cost ceiling. Count a pilot that trains a new model toward the limit. Saving checkpoints and running evaluation tournaments do not start new training runs. Select [four generalist models](playing-model.md#training-run-comparison) from the resulting checkpoints.
+**Run limit — five training runs in total.** The three- and four-run scenarios below must fit within this limit and the cost ceiling. Count a pilot that trains a new model toward the limit. Saving checkpoints and running evaluation tournaments do not start new training runs. Budget for [four difficulty checkpoints](playing-model.md#difficulty-from-self-play-checkpoints) from one continuous run. Additional runs compare training strategies.
 
 ## What the budget buys
 
 - [MahJax](https://huggingface.co/nissymorimori/mahjax-baselines) reports 18 million four-player riichi games in 16 hours on eight A100s. That is 128 GPU-hours at roughly 313 completed games per second across the node.
 - Its 5.6M parameters tell us little about end-to-end cost. Measure GPU simulation, feature encoding, inference, training updates and checkpointing together. Include time spent waiting for host coordination and data transfers.
-- Plan for [three or four generalist training runs](playing-model.md#training-run-comparison) if pilot throughput permits. Matching specialists across four rulesets remains unproven. Compare strength gained per yuan and cost per million completed games within each preset.
+- Plan for [three or four generalist training runs](playing-model.md#training-run-comparison) if pilot throughput permits. Matching specialists across four rulesets remains unproven. Compare strength gained per yuan and cost per million completed games within each ruleset.
 - Run [routine benchmarks on the Mac mini](playing-model.md#mac-mini-benchmarks). Download selected checkpoints and release the training node without waiting for local tournaments. Cloud evaluation is a contingency if measured local throughput falls short.
 - Forecast archive size from measured compressed bytes per game and expected game counts. Budget for uploads, storage over the planned retention period and post-run retrieval and transfer to a local drive.
 
@@ -52,7 +52,7 @@ These scenarios use the existing planning assumption of $16 per eight-GPU node-h
 | 3 × 16 h, mixed baseline, 四川 first and reverse order | 48 | ¥5,529.60 | ¥470.40 |
 | 4 × 16 h | 64 | ¥7,372.80 | ¥1,372.80 over |
 
-Use the pilot to measure billable setup time, games per second by preset and strength over time. Prefer four runs if 12 hours including setup and checkpointing produces useful comparisons. If progress needs longer, use three 16-hour runs. If neither works, reduce the experiment scope or run count. The published riichi workload does not establish how long our shared model needs.
+Use the pilot to measure billable setup time, games per second by ruleset and strength over time. Prefer four runs if 12 hours including setup and checkpointing produces useful comparisons. If progress needs longer, use three 16-hour runs. If neither works, reduce the experiment scope or run count. The published riichi workload does not establish how long our shared model needs.
 
 ## Proposed spending controls
 
