@@ -199,7 +199,7 @@ def _resolve_on_path(command: str, env: dict, cwd: Path) -> str | None:
     raw_path = env["PATH"] if "PATH" in env else os.defpath
     for entry in raw_path.split(os.pathsep):
         directory = cwd / entry if entry else cwd
-        found = shutil.which(command, path=str(directory))
+        found = shutil.which(str(directory / command))
         if found is not None:
             return found
     return None

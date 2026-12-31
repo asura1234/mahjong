@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import unittest
 from unittest.mock import patch
 
 from provision_policy_test import Base
@@ -94,6 +95,27 @@ class RustToolchainTests(Base):
                 self.assertEqual(
                     (self.repo / "native/probed").read_text().strip(), env["RUSTC"]
                 )
+
+    @unittest.skipUnless(os.pathsep == ":", "POSIX PATH separator")
+    def test_cargo_binds_first_rustc_proxy_in_cwd_with_colon(self):
+        cwd = "native:debug"
+        self.write(f"{cwd}/rust-toolchain", "1.83.0\n")
+        fallback = self.tools()
+        for entry in ("tools", ""):
+            with self.subTest(entry=entry):
+                env = {"PATH": os.pathsep.join([entry, str(fallback)])}
+                proxy = self.write(
+                    Path(cwd) / entry / "rustup", "#!/bin/sh\necho rustc 1.82.0\n"
+                )
+                proxy.chmod(0o755)
+                proxy.with_name("rustc").symlink_to("rustup")
+                with self.assertRaisesRegex(ValueError, r"found 1\.82\.0"):
+                    self.verify(env, cwd=cwd, argv=["cargo", "build"])
+                self.assertNotIn("RUSTC", env)
+
+                proxy.write_text("#!/bin/sh\necho rustc 1.83.0\n")
+                self.verify(env, cwd=cwd, argv=["cargo", "build"])
+                self.assertEqual(env["RUSTC"], str(proxy.parent.resolve() / "rustc"))
 
     def test_empty_path_entries_select_compiler_in_recipe_cwd(self):
         self.write("native/rust-toolchain", "1.83.0\n")

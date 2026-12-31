@@ -204,3 +204,17 @@ class RustCommandChecks(Base):
             self.assertFalse(marker.exists())
         else:
             self.assertEqual(marker.read_text().strip(), "rustc 1.83.0")
+
+    @unittest.skipUnless(os.pathsep == ":", "POSIX PATH separator")
+    def test_bare_rustc_honors_relative_path_in_cwd_with_colon(self):
+        self.write("rust-toolchain", "1.83.0\n")
+        tools = self.repo / "native:debug" / "tools"
+        tools.mkdir(parents=True)
+        (tools / "rustc").symlink_to(self.other / "rustc")
+        with self.assertRaisesRegex(ValueError, r"found 1\.82\.0"):
+            self.provision_step(
+                ["rustc", "--version"],
+                cwd="native:debug",
+                bins=[self.root],
+                PATH=os.pathsep.join(["tools", str(self.bin), os.environ["PATH"]]),
+            )
