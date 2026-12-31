@@ -284,7 +284,7 @@ impl ResolvedRuleset {
 
 /// Versioned, canonical public description of a resolved ruleset for the playing model.
 ///
-/// Independent of display name, ruleset ID, or clause ordering.
+/// Independent of display name, ruleset ID, and the order of independent clauses.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RuleFeatures {
     pub schema_version: u32,
@@ -342,6 +342,34 @@ pub struct GameplayFeatures {
 fn normalize_set<T: Ord>(values: &mut Vec<T>) {
     values.sort_unstable();
     values.dedup();
+}
+
+fn normalize_wildcards(configs: &mut Vec<WildcardConfig>) {
+    // The solver takes the first matching base face. Indicator rules can
+    // match the entire active wildcard pool, including fixed faces.
+    fn overlaps(a: &WildcardConfig, b: &WildcardConfig) -> bool {
+        a.dynamic_indicator.is_some()
+            || b.dynamic_indicator.is_some()
+            || a.wildcards
+                .iter()
+                .any(|x| b.wildcards.iter().any(|y| x.base_kind() == y.base_kind()))
+    }
+
+    // Each rule follows every earlier overlap. Independent rules at the
+    // same depth can be sorted without changing first-match precedence.
+    let mut ranked: Vec<(usize, WildcardConfig)> = Vec::with_capacity(configs.len());
+    for mut config in configs.drain(..) {
+        normalize_set(&mut config.wildcards);
+        let depth = ranked
+            .iter()
+            .filter(|(_, prior)| overlaps(prior, &config))
+            .map(|(depth, _)| depth + 1)
+            .max()
+            .unwrap_or(0);
+        ranked.push((depth, config));
+    }
+    ranked.sort_by_cached_key(|(depth, config)| (*depth, canonical_bytes(config)));
+    configs.extend(ranked.into_iter().map(|(_, config)| config));
 }
 
 fn normalize_shape(shape: &mut HandPattern) {
@@ -409,10 +437,7 @@ impl RuleFeatures {
             normalize_set(&mut config.bonus_tiles);
         }
         data.bonuses.sort_unstable();
-        for config in &mut data.wildcards {
-            normalize_set(&mut config.wildcards);
-        }
-        data.wildcards.sort_by_cached_key(canonical_bytes);
+        normalize_wildcards(&mut data.wildcards);
         data.declarations.sort_by_cached_key(canonical_bytes);
         for pattern in &mut data.patterns {
             normalize_set(&mut pattern.excludes);
@@ -431,7 +456,7 @@ impl RuleFeatures {
         data.clauses.sort_by_cached_key(canonical_bytes);
     }
 
-    /// Compute the schema digest even if a caller reordered public feature lists.
+    /// Compute the schema digest after normalizing order-independent feature lists.
     pub fn compute_canonical_hash(&self) -> String {
         let mut copy = self.clone();
         copy.canonical_hash.clear();
@@ -463,4 +488,55 @@ pub enum RuleError {
     InvalidReferenceWin,
     #[error("invalid rule parameter: {0}")]
     InvalidParameter(String),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Dragon, IndicatorSpec, Suit, TileKind, WildcardConstraint};
+
+    #[test]
+    fn independent_wildcards_can_move_across_overlapping_rules() {
+        let fixed = |face| WildcardConfig {
+            wildcards: vec![face],
+            constraint: WildcardConstraint::AnyPlayable,
+            dynamic_indicator: None,
+            max_per_hand: None,
+            no_wildcard_bonus_fan: None,
+        };
+        let five = fixed(TileKind::suited(Suit::Wan, 5));
+        let red = WildcardConfig {
+            constraint: WildcardConstraint::SuitedOnly,
+            ..fixed(TileKind::red_five(Suit::Wan))
+        };
+        let dragon = fixed(TileKind::Dragon(Dragon::White));
+        let canonical = |mut configs: Vec<WildcardConfig>| {
+            normalize_wildcards(&mut configs);
+            configs
+        };
+        let expected = canonical(vec![five.clone(), red.clone(), dragon.clone()]);
+        assert_eq!(
+            expected,
+            canonical(vec![dragon.clone(), five.clone(), red.clone()])
+        );
+        assert_eq!(
+            expected,
+            canonical(vec![five.clone(), dragon.clone(), red.clone()])
+        );
+        assert_ne!(expected, canonical(vec![red, dragon.clone(), five]));
+        assert_eq!(expected, canonical(expected.clone()));
+
+        let indicator = WildcardConfig {
+            wildcards: vec![],
+            dynamic_indicator: Some(IndicatorSpec::WildcardNextRank {
+                flower_fallback: None,
+            }),
+            constraint: WildcardConstraint::HonorOnly,
+            ..dragon.clone()
+        };
+        assert_ne!(
+            canonical(vec![indicator.clone(), dragon.clone()]),
+            canonical(vec![dragon, indicator])
+        );
+    }
 }
