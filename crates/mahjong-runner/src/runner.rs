@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mahjong_core::input::{build_draw_discard_input, build_policy_input, build_tree_search_input};
 use mahjong_core::{Game, SeatAccess};
@@ -195,6 +195,12 @@ struct PendingDispatch {
 enum Deadline {
     Watchdog,
     Response,
+}
+
+struct WorkerReply {
+    id: DispatchId,
+    finished: Instant,
+    action: Option<Result<Action, BotError>>,
 }
 
 #[inline]
@@ -623,13 +629,10 @@ impl Runner {
         Ok(())
     }
 
-    fn run_bot_game_with<B>(
+    fn run_bot_game_with(
         &mut self,
-        bots: &SeatMap<B>,
-        clock: &dyn Clock,
         verify_every_step: bool,
-        request_kind: impl Fn(&B) -> RequestKind,
-        drive_dispatch: impl Fn(&B, &mut Self, Dispatch, &dyn Clock) -> Result<Transition, RunError>,
+        mut drive_next: impl FnMut(&mut Self, Vec<DecisionKey>) -> Result<Transition, RunError>,
         mut on_decision: impl FnMut(u64),
     ) -> Result<GameRunSummary, RunError> {
         let seat_count = self.game.ruleset().seat_count();
@@ -652,8 +655,9 @@ impl Runner {
 
         let mut decisions: u64 = 0;
 
+        let mut status = self.game.status();
         loop {
-            match self.game.status() {
+            match status {
                 GameStatus::Finished(result) => {
                     if !verify_every_step {
                         conservation.check(&self.game, decisions);
@@ -668,41 +672,22 @@ impl Runner {
                     });
                 }
                 GameStatus::Waiting(keys) => {
-                    if keys.is_empty() {
-                        return Err(RunError::NoProgress);
-                    }
-                    for key in keys {
-                        let bot = bots.get(key.seat).ok_or(RunError::InvalidSeats)?;
-                        let dispatch =
-                            self.dispatch_with_kind(key, request_kind(bot), clock.now())?;
-                        let id = dispatch.id;
-                        let transition = match drive_dispatch(bot, self, dispatch, clock) {
-                            Ok(transition) => transition,
-                            Err(err) => {
-                                // Bot failures can occur before reply or expiry consumes the dispatch.
-                                self.active_dispatches.remove(&id);
-                                return Err(err);
-                            }
-                        };
-                        decisions += 1;
-                        on_decision(decisions);
+                    let transition = drive_next(self, keys)?;
+                    decisions += 1;
+                    on_decision(decisions);
 
-                        for event in &transition.events {
-                            if let EventKind::Won { seat, .. } = event.kind {
-                                if let Some(count) = seat_wins.get_mut(seat) {
-                                    *count += 1;
-                                }
+                    for event in &transition.events {
+                        if let EventKind::Won { seat, .. } = event.kind {
+                            if let Some(count) = seat_wins.get_mut(seat) {
+                                *count += 1;
                             }
                         }
-
-                        if verify_every_step {
-                            conservation.check(&self.game, decisions);
-                        }
-
-                        if matches!(transition.status, GameStatus::Finished(_)) {
-                            break;
-                        }
                     }
+
+                    if verify_every_step {
+                        conservation.check(&self.game, decisions);
+                    }
+                    status = transition.status;
                 }
             }
         }
@@ -720,12 +705,14 @@ impl Runner {
     {
         self.validate_bot_only_seats(|s| bots.contains_key(s), bots.len())?;
         self.run_bot_game_with(
-            bots,
-            clock,
             verify_every_step,
-            SeatBot::request_kind,
-            |bot, runner, dispatch, clock| {
-                let action = bot.choose_request(&dispatch.request)?;
+            |runner, keys| {
+                let key = keys.into_iter().next().ok_or(RunError::NoProgress)?;
+                let bot = bots.get(key.seat).ok_or(RunError::InvalidSeats)?;
+                let dispatch = runner.dispatch_with_kind(key, bot.request_kind(), clock.now())?;
+                let action = bot.choose_request(&dispatch.request).inspect_err(|_| {
+                    runner.active_dispatches.remove(&dispatch.id);
+                })?;
                 runner.reply(dispatch.id, action, clock.now())
             },
             on_decision,
@@ -750,9 +737,9 @@ impl Runner {
 
     /// Drive a full bot-only game to completion with preemptive per-decision timeout supervision.
     ///
-    /// Each seat owns a worker. Each dispatch has a separate reply channel so an expired
-    /// response cannot satisfy a later request. A rules deadline expires the claim, while
-    /// a watchdog failure or worker disconnect preserves the pending game decision.
+    /// Each seat owns a worker. Optional claims share a response window and are sent
+    /// before waiting for any reply. Dispatch IDs isolate late results from later turns.
+    /// A watchdog failure or worker disconnect preserves the pending game decision.
     pub fn run_bot_game_supervised(
         &mut self,
         bots: SeatMap<SeatBot>,
@@ -760,50 +747,112 @@ impl Runner {
         verify_every_step: bool,
     ) -> Result<GameRunSummary, RunError> {
         self.validate_bot_only_seats(|s| bots.contains_key(s), bots.len())?;
+        let (replies, inbox) = mpsc::channel();
         let workers = bots.map_values(|_, bot| {
             let kind = bot.request_kind();
-            let (tx, rx) = mpsc::channel::<(Request, mpsc::Sender<Result<Action, BotError>>)>();
+            let (tx, rx) = mpsc::channel::<(DispatchId, Request)>();
+            let replies = replies.clone();
             std::thread::spawn(move || {
-                for (request, reply) in rx {
-                    let _ = reply.send(bot.choose_request(&request));
+                for (id, request) in rx {
+                    // Other workers keep the inbox open, so report a panic for this ID.
+                    let action = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        bot.choose_request(&request)
+                    }));
+                    let failed = action.is_err();
+                    let reply = WorkerReply {
+                        id,
+                        finished: Instant::now(),
+                        action: action.ok(),
+                    };
+                    if replies.send(reply).is_err() || failed {
+                        break;
+                    }
                 }
             });
             (kind, tx)
         });
-        self.run_bot_game_with(
-            &workers,
-            clock,
+        drop(replies);
+
+        let mut pending = Vec::new();
+        let result = self.run_bot_game_with(
             verify_every_step,
-            |(kind, _)| *kind,
-            |(_, worker), runner, dispatch, clock| {
-                let id = dispatch.id;
-                let (at, deadline) = runner.active_dispatches[&id]
-                    .deadline
-                    .ok_or(RunError::InvalidSeats)?;
-                let now = clock.now();
-                if now >= at {
-                    return runner.handle_deadline(id, deadline, now);
+            |runner, keys| {
+                if pending.is_empty() {
+                    for key in keys {
+                        let (kind, worker) = workers.get(key.seat).ok_or(RunError::InvalidSeats)?;
+                        let dispatch = runner.dispatch_with_kind(key, *kind, clock.now())?;
+                        let id = dispatch.id;
+                        pending.push(id);
+                        let decision = &runner.active_dispatches[&id];
+                        let (at, _) = decision.deadline.ok_or(RunError::InvalidSeats)?;
+                        if clock.now() < at && worker.send((id, dispatch.request)).is_err() {
+                            return runner.handle_deadline(id, Deadline::Watchdog, clock.now());
+                        }
+                        if !is_optional_claim_phase(decision.phase) {
+                            break;
+                        }
+                    }
                 }
 
-                let (tx, rx) = mpsc::channel();
-                if worker.send((dispatch.request, tx)).is_err() {
-                    return runner.handle_deadline(id, Deadline::Watchdog, clock.now());
-                }
-                let result = rx.recv_timeout(at.saturating_sub(clock.now()));
-                let end = clock.now();
-                match result {
-                    Err(mpsc::RecvTimeoutError::Timeout) => {
-                        runner.handle_deadline(id, deadline, end)
-                    }
-                    _ if end >= at => runner.handle_deadline(id, deadline, end),
-                    Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        runner.handle_deadline(id, Deadline::Watchdog, end)
-                    }
-                    Ok(action) => runner.reply(id, action?, end),
-                }
+                let (id, transition) = runner.wait_for_worker(&pending, &inbox, clock)?;
+                pending.retain(|&other| other != id);
+                Ok(transition)
             },
             |_| {},
-        )
+        );
+        // A failed dispatch aborts this run, including its unanswered siblings.
+        for id in pending {
+            self.active_dispatches.remove(&id);
+        }
+        result
+    }
+
+    fn wait_for_worker(
+        &mut self,
+        pending: &[DispatchId],
+        inbox: &mpsc::Receiver<WorkerReply>,
+        clock: &dyn Clock,
+    ) -> Result<(DispatchId, Transition), RunError> {
+        let (at, first, deadline) = pending
+            .iter()
+            .filter_map(|&id| {
+                let (at, deadline) = self.active_dispatches[&id].deadline?;
+                Some((at, id, deadline))
+            })
+            .min_by_key(|&(at, id, _)| (at, id))
+            .ok_or(RunError::NoProgress)?;
+
+        loop {
+            let waiting_since = Instant::now();
+            let now = clock.now();
+            let reply = match inbox.recv_timeout(at.saturating_sub(now)) {
+                Ok(reply) if pending.contains(&reply.id) => reply,
+                Ok(_) => continue, // A late result from an earlier window.
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    return Ok((first, self.handle_deadline(first, deadline, clock.now())?));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Ok((
+                        first,
+                        self.handle_deadline(first, Deadline::Watchdog, clock.now())?,
+                    ));
+                }
+            };
+            // A reply may already have been queued while we committed another seat's action.
+            let received = if reply.finished < waiting_since {
+                now.saturating_sub(waiting_since.duration_since(reply.finished))
+            } else {
+                clock.now()
+            };
+            if received >= at {
+                return Ok((first, self.handle_deadline(first, deadline, received)?));
+            }
+            let transition = match reply.action {
+                Some(action) => self.reply(reply.id, action?, received)?,
+                None => self.handle_deadline(reply.id, Deadline::Watchdog, received)?,
+            };
+            return Ok((reply.id, transition));
+        }
     }
 }
 
@@ -982,6 +1031,41 @@ mod tests {
             .as_ref()
             .is_some_and(|key| key.seat == first.seat)
             && matches!(e.kind, EventKind::Attempted(Action::Draw))));
+    }
+
+    #[test]
+    fn failed_claim_worker_cancels_sibling_watchdogs_without_expiring_claims() {
+        let (mut runner, keys) = first_claim_window(RunLimits {
+            bot_timeout: Duration::from_millis(300),
+            response_limit: Duration::from_secs(1),
+            ..RunLimits::default()
+        });
+        let before = runner.game().snapshot();
+        let bots = runner
+            .game()
+            .ruleset()
+            .seat_count()
+            .seats()
+            .map(|seat| {
+                let bot = if seat == keys[1].seat {
+                    SeatBot::scripted(crate::controller::ScriptedBot::new([]))
+                } else {
+                    SeatBot::draw_discard(FaultInjectingBot::new(
+                        DrawDiscardBot::new(),
+                        FaultMode::Sleep(Duration::from_millis(500)),
+                        0,
+                    ))
+                };
+                (seat, bot)
+            })
+            .collect();
+
+        assert_eq!(
+            runner.run_bot_game_supervised(bots, &MonotonicClock::new(), false),
+            Err(RunError::BotFailed(BotError::NoLegalAction))
+        );
+        runner.check_progress(Duration::from_secs(2)).unwrap();
+        assert_eq!(runner.game().snapshot(), before);
     }
 
     #[test]
