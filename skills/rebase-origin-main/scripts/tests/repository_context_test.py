@@ -1,4 +1,4 @@
-"""Generic policy/default lookup must use the target repo, not the skill home."""
+"""Generic policy/default/template lookup must use the target repo, not the skill home."""
 import importlib.util
 import json
 from pathlib import Path
@@ -41,7 +41,7 @@ class RepositoryContextTest(unittest.TestCase):
             admission = [sys.executable, str(CONTEXT), '--base', 'HEAD', '--require-ignored', 'temp/review-pr/feature']
             unignored = subprocess.run(admission, cwd=nested, text=True, capture_output=True)
             self.assertEqual(unignored.returncode, 2)
-            self.assertIn('must be git-ignored before writes', unignored.stderr)
+            self.assertIn('must be ignored before writes', unignored.stderr)
             (repo / '.git/info/exclude').write_text('temp/\n')
             admitted = subprocess.run(admission, cwd=nested, text=True, capture_output=True)
             self.assertEqual(admitted.returncode, 0, admitted.stderr)
@@ -103,16 +103,20 @@ class RepositoryContextTest(unittest.TestCase):
             self.assertEqual(protected.returncode, 2)
             self.assertIn('protected branch', protected.stderr)
 
-    def test_target_policy_overrides_bundled_defaults(self):
+    def test_review_template_uses_target_override_with_bundled_fallback(self):
+        self.assertTrue(CONTEXT.exists(), 'repository policy accessor is missing')
+        spec = importlib.util.spec_from_file_location('repository_context', CONTEXT)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
         with tempfile.TemporaryDirectory() as directory:
             repo = Path(directory)
-            subprocess.run(["git", "init", "-q", str(repo)], check=True)
-            args = [sys.executable, str(CONTEXT), "--repo", str(repo), "--optional-base"]
-            self.assertEqual(json.loads(subprocess.check_output(args))["policy"]["submodule_update"], "recursive")
-            policy = repo / ".mahjong/repo.toml"
-            policy.parent.mkdir()
-            policy.write_text('[submodules]\nupdate="none"\n')
-            self.assertEqual(json.loads(subprocess.check_output(args))["policy"]["submodule_update"], "none")
+            bundled = repo / 'bundled.md'
+            bundled.write_text('bundled')
+            self.assertEqual(module.plan_template(repo, bundled), bundled)
+            target = repo / 'docs/templates/plan-template.md'
+            target.parent.mkdir(parents=True)
+            target.write_text('target')
+            self.assertEqual(module.plan_template(repo, bundled), target)
 
 
 if __name__ == '__main__':

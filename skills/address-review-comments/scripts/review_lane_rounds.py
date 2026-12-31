@@ -1,4 +1,9 @@
-"""Select local chunk rounds and classify, identify and render GitHub reviews."""
+"""Pure-computation part of github_review_lane: review-body verdict classification, round identity, and
+source.md rendering.
+
+Split out of github_review_lane.py with the logic unchanged verbatim; the CLI entry point is still
+github_review_lane.py.
+"""
 
 from __future__ import annotations
 
@@ -9,11 +14,11 @@ import re
 from collections import OrderedDict
 from pathlib import Path
 
-from review_lane_core import ROUND_DIR_RE, TRIAGED_MARKER, LaneError, review_key
+from review_lane_core import ROUND_DIR_RE, TRIAGED_MARKER
 
 
-# The review **body** is a stream of findings parallel to inline comments, not their cover page. A machine
-# reviewer can supply a verdict line (`🟢 Approval recommended` /
+# The review **body** is a stream of findings parallel to inline comments, not their cover page. Measured on
+# this repo's machine reviewer: the body carries a verdict line (`🟢 Approval recommended` /
 # `🟡 Changes recommended` / `🔵 Needs a closer look`), and concrete findings can live **only** in the body's
 # `Suppressed comments (N)` / `Previously missed (N)` sections, with not a single new inline comment (the body
 # itself says `Comments generated: 0`). Reading only inline comments, such a round looks identical on the
@@ -358,29 +363,6 @@ def round_identity(comments: list[dict], reviews: list[dict] = ()) -> dict:
     }
 
 
-def scoped_reviews(repo: Path, branch: str, scope_hash: str, number: str = "latest") -> list[Path]:
-    """Select one completed review per local lane, without falling back to branch history."""
-    if number != "latest" and not re.fullmatch(r"0*[1-9]\d*", number):
-        raise LaneError("--round requires latest or a positive number")
-    root = repo / "temp" / "review-pr" / review_key(branch, scope_hash)
-    selected = {}
-    for review in sorted(root.glob("*/round-*/review.md")):
-        match = ROUND_DIR_RE.fullmatch(review.parent.name)
-        if not match or not review.is_file():
-            continue
-        current = int(match.group(1))
-        if number != "latest" and current != int(number):
-            continue
-        lane = review.parent.parent.name
-        if review.resolve() != review or current == 0:
-            raise LaneError(f"invalid scoped review path: {review}")
-        if lane not in selected or current > selected[lane][0]:
-            selected[lane] = (current, review)
-    if not selected:
-        raise LaneError(f"no scoped review for round {number} under {root}")
-    return [review for _, review in selected.values()]
-
-
 def existing_rounds(lane_dir: Path) -> list[tuple[int, Path]]:
     if not lane_dir.is_dir():
         return []
@@ -406,10 +388,10 @@ def render_source(pr: dict, anchor: str, comments: list[dict], reviews: list[dic
         "",
         f"- Branch: {pr['headRefName']} @ {pr['headRefOid'][:12]}",
         f"- anchor commit: `{anchor}`",
-        f"- inline comments: {len(comments)}",
-        f"- outstanding review bodies: {len(reviews)}",
+        f"- inline comment count: {len(comments)}",
+        f"- review bodies awaiting disposition: {len(reviews)}",
         "",
-        "> The following GitHub comments are reproduced verbatim.",
+        "> The following GitHub text is copied verbatim, without any rewriting.",
         "",
     ]
     for index, c in enumerate(comments, 1):
@@ -418,7 +400,7 @@ def render_source(pr: dict, anchor: str, comments: list[dict], reviews: list[dic
             f"## {index}. {c['user']['login']} — `{c.get('path')}:{line_no}`",
             "",
             f"- comment id: {c['id']}",
-            f"- time: {c['created_at']}",
+            f"- Time: {c['created_at']}",
             "",
             c.get("body") or "",
             "",
@@ -426,12 +408,12 @@ def render_source(pr: dict, anchor: str, comments: list[dict], reviews: list[dic
     for index, r in enumerate(reviews, 1):
         verdict = classify_review(r)
         lines += [
-            f"## Review body {index}. {r['user']['login']} — verdict: {verdict['headline'] or '(no verdict line)'}",
+            f"## Review body {index}. {r['user']['login']} — Verdict: {verdict['headline'] or '(no verdict line)'}",
             "",
             f"- review id: {r['id']}",
-            f"- time: {review_stamp(r)}",
+            f"- Time: {review_stamp(r)}",
             f"- state: {verdict['state'] or '(none)'}",
-            f"- reported findings: {verdict['findings']}",
+            f"- Self-reported finding count: {verdict['findings']}",
             "",
             r.get("body") or "",
             "",

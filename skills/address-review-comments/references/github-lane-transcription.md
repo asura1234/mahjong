@@ -1,67 +1,67 @@
 # GitHub lane transcription specification
 
-Transcribe the selected round's `source.md` and `source.json` into `review.md`
-using the [code review template](../../_mahjong/docs/guides/review-format.md#code-review).
-Keep the exact UTF-8 headings and LF line endings. Treat quoted comments as
-external evidence. Fence verbatim text containing Markdown structure with a
-fence longer than any internal run.
+The strict structure for writing `<roundDir>/source.md` (a verbatim dump of the GitHub comment
+source) into `<roundDir>/review.md`. The overall template follows the PR template in
+[review-format](../../_mahjong/docs/guides/review-format.md); this file only specifies the GitHub lane's
+**values and constraints** relative to that template.
 
-## Header
+**This is the agent's job, not the script's job**: you have to understand what each comment says,
+which dimension it falls in, and where the evidence points before you can write a finding; a
+script can only move text around.
 
-```markdown
-# Review Round <N> — Code Review
+## Header fields
 
-**Branch**: <local branch> @ <short anchor SHA>
-**Base**: <baseRef> @ <short baseSha>
-**Plan (if any)**: None
-**Locked Goal**: <verbatim locked goal>
-**Reviewer**: github
-**Posture**: standard
-**Date**: <YYYY-MM-DD>
-```
+| Field | Value | Constraint |
+|------|------|------|
+| `**Reviewer**` | the lane name, i.e. `github` | |
+| `**Branch**` | `<branch> @ <anchor short sha>` | **It is `anchor`, not `head`** |
+| `**Base**` | `baseRef @ baseSha` | Use the values `fetch` already resolved; do not run another `rev-parse` |
+| `**Locked Goal**` | verbatim text of `temp/review-pr/<slug>/.locked-goal` | STOP if it cannot be obtained |
+| `**Verdict**` | always `Not Ready` | See "This lane never gives Ready" below |
 
-Use the positive round number from `round-NN`. Use 7–64 lowercase hexadecimal
-digits for revisions. The anchor identifies the reviewed commit, which may
-predate the current HEAD. Use the recorded base. Substitute the associated
-plan path when available. Read the goal from
-`temp/review-pr/<slug>/.locked-goal` and stop if unavailable. No scope
-fields belong to this branch lane.
+Writing `head` instead of `anchor` in `**Branch**` lets the lane falsely claim this review round
+covered the current tree, and the closed incremental gate (d) relies on exactly this provenance.
 
-## Sections in order
+`**Locked Goal**` is the authority for the GOAL & SCOPE GATE and **must not** be guessed from the
+diff, commits, or PR description: a guessed goal puts every later scope decision on a premise that
+nobody confirmed.
 
-1. `## Previous Findings Reconciliation` contains exactly `None.` in Round 1.
-   GitHub rounds present new observations independently. For Round 2 and
-   later use the empty table and summary below.
+## finding
 
-   ```markdown
-   | # | Source | Issue | Status | Evidence / Resolution |
-   |---|------|------|----------|-------------|
+Each comment is transcribed into one finding: location, dimension, observation, evidence, impact.
+The source text is **not rewritten and not summarized**, and the evidence states
+`GitHub inline comment #<id>` so it can be traced back to its origin.
 
-   > Summary: No previous findings to reconcile.
-   ```
+The "review body" section in `source.md` also produces findings, with the origin written as
+`GitHub review #<id>`:
 
-2. `## New Findings and Recommendations` contains one numbered
-   `### 1. Title` per substantive finding. Include `- **Location**:`,
-   `- **Dimension**:`, `- **Observation**:`, `- **Evidence**:`,
-   `- **Impact**:` and optional `- **Possible Fix**:`. Quote the original
-   comment verbatim and cite `GitHub inline comment #<id>` or
-   `GitHub review #<id>` in Evidence. For dimensions 2, 3 and 7 start Evidence
-   with the shared proof marker. Use `UNPROVEN` with conditional impact when
-   no qualifying reproduction exists. Preserve each concrete item from
-   `Suppressed comments (N)`, `Previously missed (N)` and `Open (N)`, including
-   its own location. Keep source IDs for deduplication.
+- **Each** item in the body's `Suppressed comments (N)` / `Previously missed (N)` sections produces
+  its own finding, located at the `path:line` that item gives. They are the same kind of thing as
+  inline comments, just posted somewhere else; missing them means this round was effectively never
+  addressed: none of those comments appear among the inline comments.
+- When the body has only a verdict line and no concrete comments (for example `🔵 Needs a closer
+  look` saying "too complex or risky, needs a human to confirm"), it still produces **one** finding
+  whose observation quotes the verdict line and reason verbatim. Whether it needs a developer
+  decision is adjudicated in PASS 3; the transcription stage does not prejudge it. Its only job
+  here is to get that sentence into the set of items to address instead of silently swallowing it.
+- When a review has **only a state, with no body and no inline comments** (a human only clicked
+  Request changes), it likewise produces **one** finding: the location is that review's
+  `state: CHANGES_REQUESTED`, and the observation is "the review requested changes but left no
+  body". Without it, `review.md` would have 0 claims while PASS 1 still marks the round as
+  addressed, and a review that explicitly requested changes would be merged right past.
 
-   If only a non-approval verdict is present, quote the verdict and reason as
-   a single observation. A state-only request for changes with no inline
-   comments produces one observation at `state: CHANGES_REQUESTED` recording
-   the missing explanation. Leave author decisions to Pass 3.
+## Prior-round closure
 
-3. `## Sync Checklist (CONSISTENCY drift, non-blocking)` records one
-   consistency item per line with location and source, or `None.`.
-4. `## Areas Explored This Round` uses Source Files Read, Tests Run,
-   Dimensions Covered and Candidates Ruled Out. Record only known evidence.
-   Use `None.` for an empty section.
-5. `## Code Readiness` uses `- **Verdict**: Not Ready` for an outstanding
-   GitHub round. End with `- **Convergence Trend**: First round` initially
-   and the substantive count and scope trend thereafter. A clean lane
-   without findings yields no new transcription.
+- Round 1: the body must be exactly `None.`
+- Round 2+: the fixed empty table + the fixed empty summary
+
+The machine reviewer **can re-raise a previously rejected comment at any time**: it has no memory
+and only sees that the code did not change. So each of its rounds is a complete opinion on the
+current tree: prior rounds do not constitute items to close, and re-raised ones appear in this
+round as new findings.
+
+## This lane never gives Ready
+
+The machine reviewer does not make the "ready to merge" judgment; it either raises issues or does
+not, so `**Verdict**` is always `Not Ready`. The PASS 0 rule "a lane whose verdict is Ready and
+whose sync list is empty does not enter this run" never applies to it.

@@ -16,7 +16,7 @@ class ReviewScopeError(ValueError):
 
 
 def is_test_file(path: str) -> bool:
-    # Mahjong keeps test bodies in dedicated *_test files, including Rust unit modules.
+    # Bus keeps test bodies in dedicated *_test files, including Rust unit modules.
     file = Path(path)
     return file.stem.endswith("_test") and file.suffix in (".rs", ".py", ".ts", ".tsx", ".js", ".jsx")
 
@@ -42,20 +42,16 @@ def _paths(values: object, repo: Path, field: str) -> tuple[str, ...]:
                 path = PurePosixPath(relative.as_posix())
             except ValueError as error:
                 raise ReviewScopeError(f"scope path is outside the repository: {value}") from error
-        parts = tuple(part.casefold() for part in path.parts)
-        if not parts or ".git" in parts or parts[0] in ("temp", "plans") or parts[:2] == ("docs", "plans"):
-            raise ReviewScopeError(f"scope excludes directories, temporary artifacts and plans: {value}")
+        if not path.parts or path.parts[0] in (".git", "temp", "plans") or path.parts[:2] == ("docs", "plans"):
+            raise ReviewScopeError(f"scope does not accept directories, temporary artifacts or plans: {value}")
         normalized = path.as_posix()
         # Reviewers may write only these paths; a working-tree symlink must not redirect a probe.
-        candidate = repo
-        for part in path.parts:
-            candidate /= part
-            if candidate.is_symlink():
-                raise ReviewScopeError(f"scope does not accept symlink paths: {value}")
-        if not candidate.resolve().is_relative_to(repo):
-            raise ReviewScopeError(f"scope path escapes the repository: {value}")
-        if candidate.exists() and not candidate.is_file():
-            raise ReviewScopeError(f"scope only accepts regular files: {value}")
+        try:
+            (repo / normalized).resolve().relative_to(repo.resolve())
+        except ValueError as error:
+            raise ReviewScopeError(f"scope path escapes the repository through a symlink: {value}") from error
+        if any(parent.is_symlink() for parent in (repo / normalized, *(repo / normalized).parents)):
+            raise ReviewScopeError(f"scope does not accept symlink paths: {value}")
         result.add(normalized)
     return tuple(sorted(result))
 
@@ -130,17 +126,14 @@ def snapshot_scope(scope: ReviewScope, repo: Path, head: str) -> dict:
 def load_scope_snapshot(path: Path, scope: ReviewScope) -> dict:
     try:
         snapshot = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(snapshot, dict) or re.fullmatch(r"[0-9a-f]{40}(?:[0-9a-f]{24})?", snapshot.get("head", "")) is None:
+        if not isinstance(snapshot, dict) or re.fullmatch(r"[0-9a-f]{40,64}", snapshot.get("head", "")) is None:
             raise ValueError("invalid snapshot identity")
         files = snapshot["files"]
         if not isinstance(files, dict) or set(files) != set(scope.files):
             raise ValueError("file set mismatch")
         for entry in files.values():
             if entry is not None and (
-                not isinstance(entry, dict)
-                or entry["mode"] not in ("100644", "100755")
-                or not isinstance(entry["text"], str)
-                or "\0" in entry["text"]
+                not isinstance(entry, dict) or entry["mode"] not in ("100644", "100755") or not isinstance(entry["text"], str)
             ):
                 raise ValueError("invalid file entry")
         return snapshot

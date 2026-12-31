@@ -1,4 +1,9 @@
-"""Fetch GitHub review signals and publish authorized branch replies and triage."""
+"""GitHub reads/writes for github_review_lane: fetch comments/reviews, coverage and verdict queries,
+post the ledger back, and per-finding replies.
+
+Split out of github_review_lane.py with the logic unchanged verbatim; the CLI entry point is still
+github_review_lane.py.
+"""
 
 from __future__ import annotations
 
@@ -7,9 +12,8 @@ import os
 from collections import OrderedDict
 from pathlib import Path
 
-from review_lane_core import REPLIED_MARKER, SECRET_RE, LaneError, _gh, require_branch_lane
+from review_lane_core import REPLIED_MARKER, SECRET_RE, LaneError, _gh
 from review_lane_rounds import classify_review, review_is_clean, review_stamp, write_triaged_marker
-from root_provenance import provenance_scope
 
 
 def pr_view(pr: str) -> dict:
@@ -91,7 +95,7 @@ def review_coverage(pr: str) -> dict:
     head = data["headRefOid"]
     # The author is not a reviewer. Replying to a review comment creates a new review **in the author's name**,
     # so after a few rounds of disposition the author becomes a "re-reviewer who reviewed >= 2 commits", forever
-    # hanging in `pendingReviewers`, and `coveredAtHead` is forever false — the merge workflow then waits for an event that
+    # hanging in `pendingReviewers`, and `coveredAtHead` is forever false — merge-pr then waits for an event that
     # by definition never happens. Measured on this PR: 18 reviews under the author's name, covering 6 commits,
     # all from verdict replies.
     author = (data.get("author") or {}).get("login")
@@ -234,31 +238,21 @@ def post_triage(pr: str, triage: Path, round_dir: Path | None = None) -> dict:
     place as the code, so the next round (human or machine) can see that reason.
     """
 
-    require_branch_lane(triage)
-    if round_dir is not None:
-        require_branch_lane(round_dir)
-        if not round_dir.is_dir():
-            raise LaneError(f"round directory does not exist: {round_dir}")
     if not triage.is_file():
         raise LaneError(f"triage ledger does not exist: {triage}")
     text = triage.read_text(encoding="utf-8")
     if not text.strip():
         raise LaneError(f"triage ledger is empty: {triage}")
 
-    try:
-        scope_hash = provenance_scope(text)
-    except ValueError as error:
-        raise LaneError(str(error)) from error
-    if scope_hash is not None:
-        raise LaneError("GitHub lanes cannot post scoped triage")
-    if SECRET_RE.search(text):
-        raise LaneError("ledger contains a possible credential or local absolute path. Redact before posting.")
+    hits = sorted({m.group(0) for m in SECRET_RE.finditer(text)})
+    if hits:
+        raise LaneError(f"possible credentials or local absolute paths in ledger, refusing to post to a public PR: {hits[:5]}. Redact before retrying")
 
     limit = 65536
     if len(text.encode("utf-8")) > limit:
         raise LaneError(
-            f"ledger exceeds the {limit}-byte comment limit. Split by disposition "
-            "without truncating REJECT or FLAG."
+            f"ledger exceeds the GitHub single-comment limit ({limit} characters). Split it into multiple comments by disposition. "
+            "Do not truncate — that always cuts off the trailing REJECT/FLAG"
         )
 
     comment = _gh("pr", "comment", pr, "--body-file", str(triage)).strip()
@@ -267,6 +261,8 @@ def post_triage(pr: str, triage: Path, round_dir: Path | None = None) -> dict:
     # The marker is written only after posting succeeds: if posting fails (credential hit, too long, gh failure)
     # this round simply didn't finish, and it must not leave behind a file claiming it did.
     if round_dir is not None:
+        if not round_dir.is_dir():
+            raise LaneError(f"round directory does not exist: {round_dir}")
         marker = write_triaged_marker(round_dir, {"pr": pr, "comment": comment, "triage": str(triage)})
         result["triagedMarker"] = str(marker)
     return result
@@ -275,17 +271,21 @@ def post_triage(pr: str, triage: Path, round_dir: Path | None = None) -> dict:
 def reply_to_finding(pr: str, comment_id: str, body: Path, round_dir: Path | None = None) -> dict:
     """Reply with a verdict inside **that finding's own thread**.
 
-    Keep the decision on its inline thread. A standalone ledger is an independent PR comment.
+    Measured (PR #899, all 18 threads hit): after replying to a review comment, the machine reviewer marks that
+    finding as resolved — including ones with **no corresponding fix commit** and `outdated == false`. In other
+    words, an "author rejection" can be received by it, and the channel is a thread reply.
+
+    Posting a standalone PR comment (the ledger) can't achieve this: that is an issue comment, not on any review
+    thread, and the machine reviewer won't read it. The ledger still has to be posted, but that is for humans and
+    for leaving an audit trail, not a means of getting the verdict to the reviewer.
     """
 
-    require_branch_lane(body)
-    if round_dir is not None:
-        require_branch_lane(round_dir)
     text = body.read_text(encoding="utf-8")
     if not text.strip():
         raise LaneError(f"reply body is empty: {body}")
-    if SECRET_RE.search(text):
-        raise LaneError("reply contains a possible credential or local absolute path. Redact before posting.")
+    hits = sorted({m.group(0) for m in SECRET_RE.finditer(text)})
+    if hits:
+        raise LaneError(f"possible credentials or local absolute paths in reply, refusing to post to a public PR: {hits[:5]}. Redact before retrying")
     # Persist "this one has already been replied to" per item. `triaged.json` is only written at the very last
     # step of the round, so rerunning after any reply or ledger post fails midway would **reply again** to the ones
     # that already succeeded, piling up duplicate verdicts on the review thread.

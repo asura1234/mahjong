@@ -2,8 +2,6 @@
 import json
 import subprocess
 import sys
-import unittest
-import tempfile
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / 'submodule_state.py'
@@ -46,47 +44,45 @@ def add_child(tmp_path, bare, url):
     return parent, parent / 'child'
 
 
-class RemoteTipFetchRepositoryTest(unittest.TestCase):
-    def test_review_ref_ancestor_fetch_does_not_partial_clone_the_child(self):
-        tmp_path = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        source, bare = review_remote(tmp_path)
-        git(bare, 'config', 'uploadpack.allowFilter', 'true')
-        pin, tip = publish_review(source, bare)
-        parent, child = add_child(tmp_path, bare, bare.as_uri())
-        git(child, 'fetch', '-q', 'origin', pin)
-        git(child, 'checkout', '-q', pin)
-        git(parent, 'add', 'child')
-        git(parent, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'pin')
-        assert subprocess.run(['git', '-C', str(child), 'cat-file', '-e', tip],
-                              capture_output=True).returncode != 0
-        before = git(child, 'config', '--get', 'core.repositoryformatversion')
-        result = subprocess.run([sys.executable, str(SCRIPT), 'check', '--repo', str(parent)],
-                                capture_output=True, text=True)
-        after = git(child, 'config', '--get', 'core.repositoryformatversion')
-        promisor = subprocess.run(['git', '-C', str(child), 'config', '--local', '--list'],
-                                  capture_output=True, text=True).stdout
-        assert result.returncode == 0, result.stdout + result.stderr
-        assert pin not in json.loads(result.stdout)[0]['unpushed']
-        assert before == after == '0', promisor
-        assert 'promisor=true' not in promisor
+def test_review_ref_ancestor_fetch_does_not_partial_clone_the_child(tmp_path):
+    source, bare = review_remote(tmp_path)
+    git(bare, 'config', 'uploadpack.allowFilter', 'true')
+    pin, tip = publish_review(source, bare)
+    parent, child = add_child(tmp_path, bare, bare.as_uri())
+    git(child, 'fetch', '-q', 'origin', pin)
+    git(child, 'checkout', '-q', pin)
+    git(parent, 'add', 'child')
+    git(parent, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'pin')
+    assert subprocess.run(['git', '-C', str(child), 'cat-file', '-e', tip],
+                          capture_output=True).returncode != 0
+    before = git(child, 'config', '--get', 'core.repositoryformatversion')
+    result = subprocess.run([sys.executable, str(SCRIPT), 'check', '--repo', str(parent)],
+                            capture_output=True, text=True)
+    after = git(child, 'config', '--get', 'core.repositoryformatversion')
+    promisor = subprocess.run(['git', '-C', str(child), 'config', '--local', '--list'],
+                              capture_output=True, text=True).stdout
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert pin not in json.loads(result.stdout)[0]['unpushed']
+    assert before == after == '0', promisor
+    assert 'promisor=true' not in promisor
 
-    def test_path_remote_confirms_review_ref_ancestor_whose_tip_is_absent(self):
-        tmp_path = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        source, bare = review_remote(tmp_path)
-        parent, child = add_child(tmp_path, bare, str(bare))
-        pin, tip = publish_review(source, bare)
-        assert subprocess.run(['git', '-C', str(child), 'cat-file', '-e', tip],
-                              capture_output=True).returncode != 0
-        git(child, 'fetch', '-q', 'origin', pin)
-        git(child, 'checkout', '-q', pin)
-        git(parent, 'add', 'child')
-        git(parent, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'pin')
-        before = git(child, 'config', '--get', 'core.repositoryformatversion')
-        result = subprocess.run([sys.executable, str(SCRIPT), 'check', '--repo', str(parent)],
-                                capture_output=True, text=True)
-        after = git(child, 'config', '--get', 'core.repositoryformatversion')
-        promisor = subprocess.run(['git', '-C', str(child), 'config', '--local', '--list'],
-                                  capture_output=True, text=True).stdout
-        states = json.loads(result.stdout)
-        assert result.returncode == 0 and pin not in states[0]['unpushed'], result.stdout + result.stderr
-        assert before == after == '0' and 'promisor=true' not in promisor, promisor
+
+def test_path_remote_confirms_review_ref_ancestor_whose_tip_is_absent(tmp_path):
+    source, bare = review_remote(tmp_path)
+    parent, child = add_child(tmp_path, bare, str(bare))
+    pin, tip = publish_review(source, bare)
+    assert subprocess.run(['git', '-C', str(child), 'cat-file', '-e', tip],
+                          capture_output=True).returncode != 0
+    git(child, 'fetch', '-q', 'origin', pin)
+    git(child, 'checkout', '-q', pin)
+    git(parent, 'add', 'child')
+    git(parent, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-qm', 'pin')
+    before = git(child, 'config', '--get', 'core.repositoryformatversion')
+    result = subprocess.run([sys.executable, str(SCRIPT), 'check', '--repo', str(parent)],
+                            capture_output=True, text=True)
+    after = git(child, 'config', '--get', 'core.repositoryformatversion')
+    promisor = subprocess.run(['git', '-C', str(child), 'config', '--local', '--list'],
+                              capture_output=True, text=True).stdout
+    states = json.loads(result.stdout)
+    assert result.returncode == 0 and pin not in states[0]['unpushed'], result.stdout + result.stderr
+    assert before == after == '0' and 'promisor=true' not in promisor, promisor

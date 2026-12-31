@@ -1,5 +1,17 @@
 #!/usr/bin/env python3
-"""Claim isolated reviewer lanes and discover same-mode triage ledgers."""
+"""The shared part of the `/review-pr` and `/review-plan` prologues: lane ownership, round claiming, triage ledger discovery.
+
+Both skills' prologues do the same thing — claim an isolated lane for this review, find its completed
+rounds, and fish out the ledgers the author side has already triaged — except one is anchored on the
+branch diff and the other on the plan file. This part used to live as one copy each in
+`skills/review-pr/scripts/review_round.py` and `skills/review-plan/scripts/review_round_support.py`,
+with 10 top-level symbols byte-for-byte identical.
+
+Two copies inevitably drift, and drift here fails silently: a wrong lane ownership raises no error, it
+only makes some reviewer read someone else's PREV_REVIEWS, so "cross-round reconciliation" is done
+against the wrong history. Wrong ledger discovery lets already-rejected findings reappear, or conversely
+suppresses code findings with plan-mode triage.
+"""
 
 from __future__ import annotations
 
@@ -13,7 +25,7 @@ REPO_ROOT = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], capture
 TRIAGE_MODE_FIELD_RE = re.compile(
     r"(?im)^\s*(?:\*\*)?(?:review type|review mode|mode)(?:\*\*)?\s*:\s*(plan|pr|code)\b"
 )
-TRIAGE_MODE_TITLE_RE = re.compile(r"(?im)^#.*?\(\s*(plan|pr|code)\s+mode\)")
+TRIAGE_MODE_TITLE_RE = re.compile(r"(?im)^#.*?\(\s*(plan|pr|code)\s+mode")
 TRIAGE_MODE_ALIASES = {"plan": "plan", "pr": "pr", "code": "pr"}
 
 # default and default-N are the bare-call family the script claims automatically for "single reviewer /
@@ -35,8 +47,8 @@ def git(*args: str) -> subprocess.CompletedProcess:
 def triage_mode(path: Path) -> str | None:
     """Read the review mode an author-response ledger explicitly declares; unknown formats fail closed."""
     try:
-        content = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+        content = path.read_text()
+    except OSError:
         return None
     preamble = content.split("\n## ", 1)[0]
     match = TRIAGE_MODE_FIELD_RE.search(preamble) or TRIAGE_MODE_TITLE_RE.search(preamble)

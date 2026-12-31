@@ -2,16 +2,11 @@
 name: rebase-origin-main
 description: Rebase the current feature branch onto origin's default branch or a caller-provided base, triage conflicts by severity, then force-with-lease push with an explicit refspec. Use when the user asks to "rebase", "sync the default branch", "update to the latest default branch", "rebase onto a base", or "resolve conflicts and push". Agent-agnostic (claude / cursor / codex); Git plus target-prescribed dependency resync.
 ---
-
+Resolve `SKILL_DIR` to the directory containing this loaded SKILL.md; keep the working directory in the target repository.
 # Rebase onto the integration base
 
-Resolve `SKILL_DIR` to the directory containing this file. Work in the target
-repository. The local scripts for repository context and submodule safety link
-to `../_mahjong/scripts/` and are bundled with the installed skill.
-
-Rebase the current feature branch onto origin's default or the caller's
-`--base <ref-or-commit>`. Use an explicit lease for an existing remote branch.
-
+Rebase the current branch onto the latest origin default branch (or the caller's `--base <ref-or-commit>`), resolve conflicts, then force push.
+Pure git; runnable by any AI agent.
 
 ```
 -- Guard: refuse detached HEAD, main/master, and the origin default branch.
@@ -29,7 +24,7 @@ Rebase the current feature branch onto origin's default or the caller's
 INPUT = [--base <ref-or-commit>]
 repo = `git rev-parse --show-toplevel`; run Git commands in repo.
 Run `python3 "$SKILL_DIR/scripts/repository_context.py" --repo "<repo>" --base HEAD`.
-Read context.policy; STOP on failure. Use .mahjong/repo.toml and target instructions for conflict and verification policy.
+Read context.policy; STOP on failure. bus_adapter = policy.gate_command == "just ci".
 default_ref = `git symbolic-ref --quiet refs/remotes/origin/HEAD` if available.
 Use only the full `refs/remotes/origin/` prefix to derive a protected branch; never --short.
 
@@ -37,7 +32,6 @@ rebase_root = the single existing path from
   `git rev-parse --git-path rebase-merge` / `git rev-parse --git-path rebase-apply`
 
 IF rebase_root exists:
-  Require head-name to start with refs/heads/ or STOP on detached HEAD.
   branch = strip `refs/heads/` from `<rebase_root>/head-name`
   IF branch empty
     ERROR "A rebase is in progress, but it has no named branch (rebase on a detached HEAD). Finish it manually."
@@ -57,14 +51,13 @@ ELSE:
 -- The protected-branch guard applies equally to both entry paths. The resume path also ends in the
 --   final force push; checking only inside ELSE would let "a rebase paused on master" bypass the guard
 --   and rewrite a protected branch directly.
-Run `python3 "$SKILL_DIR/scripts/rebase_base.py" --repo "<repo>" --base HEAD --check-branch "<branch>"`.
+Run `python3 "<SKILL_DIR>/scripts/rebase_base.py" --repo "<repo>" --base HEAD --check-branch "<branch>"`.
 IF it fails: STOP with stderr; the same guard protects fresh and paused invocations.
 
 IF rebase_root exists:
   base = contents of `<rebase_root>/onto`, verified as a commit.
   IF --base was supplied:
-    Resolve with rebase_base.py --repo "<repo>" --base "<caller base>" without --refresh-default.
-    STOP if resolution fails or differs from onto. Keep the base of a paused rebase fixed.
+    Resolve it with the command below and STOP if it differs from onto; never change a paused rebase's base.
   Run `python3 "$SKILL_DIR/scripts/submodule_state.py" check --repo "<repo>" --before "<pre_rebase_head>"`.
   STOP on dirty, unpushed or unrecorded child work before continuing the paused operation.
   Continue at `RESOLVE CONFLICTS` using the existing paused index/worktree.
@@ -80,8 +73,8 @@ HEAD are checked against remote ref tips; other local branches stay conservative
 by remote-tracking refs. The check fetches tips only into a temporary object store with the
 child's objects as an alternate, never changes the child's config or format, and fails closed.
 Do not use the parent branch's publication as evidence that a child commit was published.
-`git fetch origin` and STOP if the fetch fails.
-Run `python3 "$SKILL_DIR/scripts/rebase_base.py" --repo "<repo>"`, adding
+`git fetch origin`
+Run `python3 "<SKILL_DIR>/scripts/rebase_base.py" --repo "<repo>"`, adding
 `--base "<caller base>"` only when supplied, and always add `--refresh-default --check-branch "<branch>"`.
 This discovers origin's live default with `git ls-remote --symref origin HEAD` and rechecks protection.
 It persists the full symbolic origin/HEAD name so subsequent local guards protect the same default.
@@ -101,8 +94,7 @@ pre_rebase_head = `git rev-parse HEAD`
 
 `git rebase <base>`
 
-IF rebase failed without a conflict, STOP and report the error.
-IF no conflicts, skip to SYNC INITIALIZED SUBMODULES
+IF no conflicts → skip to SYNC INITIALIZED SUBMODULES
 
 ========== RESOLVE CONFLICTS ==========
 
@@ -111,7 +103,15 @@ dropped_shared_infra = []
 FOR EACH conflicted file (`git diff --name-only --diff-filter=U`)
   Read the file to understand both sides
 
-  IF the target policy explicitly requires taking this conflict from the integration base:
+  IF bus_adapter AND file is `Cargo.lock`:
+    -- Preserve Bus's existing lockfile rule only inside its profile-selected adapter.
+    `git checkout --ours -- Cargo.lock`
+    `cargo metadata --format-version 1 > /dev/null`
+    -- Re-add only manifest-required entries; never cargo update or hand-merge the lockfile.
+    `git add Cargo.lock`
+    append Cargo.lock to dropped_shared_infra
+
+  ELSE IF the target policy explicitly requires taking this conflict from the integration base:
     IF file is a submodule gitlink:
       Run `python3 "$SKILL_DIR/scripts/submodule_state.py" take-base-gitlink --repo "<repo>" --path "<file>"`.
       -- This records stage 2 directly; checkout-ours + add can incorrectly record the child's old HEAD.
@@ -126,7 +126,7 @@ FOR EACH conflicted file (`git diff --name-only --diff-filter=U`)
   ELSE (same function/method modified by both sides, signature changes, logic conflicts,
         delete-vs-modify, uncertain)
     Show conflict content to developer
-    Ask the developer how to resolve it.
+    AskUserQuestion — how to resolve?
     Apply developer's choice
     `git add <file>`
 
@@ -134,7 +134,7 @@ FOR EACH conflicted file (`git diff --name-only --diff-filter=U`)
 REPEAT until rebase completes
 
 -- After taking <base>'s shared infra, this branch's commit may become entirely empty. git drops it
---   by default (a commit that only bumped a dependency pin, once taken as <base>, no longer appears in log
+--   by default (a commit that only bumped Cargo.lock, once taken as <base>, no longer appears in log
 --   after the rebase completes).
 --   If git instead stops and asks for confirmation, use `git rebase --skip`; do not create an empty commit.
 
@@ -149,15 +149,14 @@ Report any error and STOP before push.
 
 ========== PUSH ==========
 
-Verify the checked-out branch is still <branch> and run any target-required checks. STOP on failure.
-IF `refs/remotes/origin/<branch>` does not exist
-  -- Use a normal push. If the remote exists and rejects it, stop and fetch before retrying.
+IF `origin/<branch>` does not exist
+  -- The branch was never pushed; there is nothing on the remote to erase, so no force and no divergence check.
   `git push -u origin <branch>:<branch>`
   Skip the rest of this section.
 
-remote_tip = `git rev-parse --verify refs/remotes/origin/<branch>`
+remote_tip = `git rev-parse origin/<branch>`
 
--- Do not use `git rev-list --count HEAD..origin/<branch>` to detect divergence. A rebase always rewrites
+-- ⚠️ Do not use `git rev-list --count HEAD..origin/<branch>` to detect divergence. A rebase always rewrites
 --   your own commits, so after **every** rebase of a pushed branch that count is > 0, and what it contains is
 --   exactly your own pre-rewrite versions. Measured (scratch repo, two scenarios):
 --     A remote has only your own rewritten commits → that count = 2 (pure false positive, fires on every rebase)

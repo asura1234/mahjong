@@ -20,7 +20,6 @@ from review_artifact_text import (
 )
 from review_artifact_types import (
     EMPTY_PREVIOUS_SUMMARY,
-    EMPTY_SECTION,
     EXPECTED_H2_TITLES,
     EXPLORATION_HEADING_TITLE,
     FIELD_RE,
@@ -56,7 +55,18 @@ def _parse_title(lines: list[tuple[int, str]], path: Path) -> tuple[ReviewMode, 
 
 
 def _parse_header_fields(text: str, lines: list[tuple[int, str]], path: Path) -> dict[str, str]:
-    """Keep multiline values, including fenced text, until the next field or H2."""
+    """
+    Parse the header's `**key**: value` fields. **A value may continue on following lines**: a field
+    extends until the next field line, the first H2, or the end of the header.
+
+    Earlier this skipped every line not matching `FIELD_RE` with `continue`, so a wrapped value was
+    **silently truncated to its first line** with no error. The cost in practice: two review lanes wrote
+    the same "locked goal", one as a single line and the other with normal Markdown wrapping plus a bullet
+    list; the latter lost 14 lines, leaving only the opening half-sentence, was then compared verbatim
+    with the former, and finally stopped on a `locked goal conflict` that hid the real cause — the real
+    problem being that the locked goal (the authority of the GOAL & SCOPE GATE) had already been quietly
+    cut by more than half; a single-lane run hits it too, it just does not report an error.
+    """
     fields: dict[str, str] = {}
     raw_lines = text.splitlines()
     key: str | None = None
@@ -101,8 +111,6 @@ def _target_and_lane(
     path: Path,
 ) -> tuple[Mapping[str, str], str]:
     if mode == "plan":
-        if "Scope Hash" in fields or "Scope File" in fields:
-            raise ReviewArtifactError(f"only a code review can declare a scope: {path}")
         return {"plan": _require_field(fields, "Plan", path)}, _require_field(fields, "Reviewer", path)
     if mode == "pr":
         target = {
@@ -159,7 +167,7 @@ def _validate_previous_section(
 ) -> str | None:
     body = _body(text, heading, path)
     if round_number == 1:
-        if body != EMPTY_SECTION:
+        if body != "None.":
             raise ReviewArtifactError(f"Round 1 reconciliation must contain only 'None.': {path}")
         return None
     lines = [line for _, line in outside_fence_lines(body, path) if line.strip()]
@@ -177,9 +185,9 @@ def _validate_previous_section(
         raise ReviewArtifactError(f"Round 2+ invalid reconciliation header or separator: {path}")
     data_lines = table_lines[2:]
     if not data_lines and summaries[0] != EMPTY_PREVIOUS_SUMMARY:
-        raise ReviewArtifactError(f"Round 2+ empty table requires the exact empty summary: {path}")
+        raise ReviewArtifactError(f"Round 2+ empty reconciliation table requires the exact empty summary: {path}")
     if data_lines and summaries[0] == EMPTY_PREVIOUS_SUMMARY:
-        raise ReviewArtifactError(f"Round 2+ nonempty table cannot use the empty summary: {path}")
+        raise ReviewArtifactError(f"Round 2+ nonempty reconciliation table cannot use the empty summary: {path}")
     seen_numbers: set[int] = set()
     seen_sources: set[str] = set()
     for line in data_lines:
@@ -230,8 +238,8 @@ def _finding_ids(body: str, path: Path) -> tuple[str, ...]:
 def parse_review_artifact(path: Path) -> ReviewArtifact:
     resolved = path.expanduser().resolve()
     try:
-        text = resolved.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as error:
+        text = resolved.read_text()
+    except OSError as error:
         raise ReviewArtifactError(f"cannot read review file: {resolved}") from error
     lines = outside_fence_lines(text, resolved)
     mode, round_number = _parse_title(lines, resolved)
@@ -249,7 +257,7 @@ def parse_review_artifact(path: Path) -> ReviewArtifact:
     expected = EXPECTED_H2_TITLES[mode]
     if actual != expected:
         raise ReviewArtifactError(
-            f"{mode} review missing or out-of-order sections: {resolved}, expected={expected}, actual={actual}"
+            f"{mode} review required sections are incomplete or out of order: {resolved}, expected={expected}, actual={actual}"
         )
 
     sections = {heading.title: heading for heading in headings}
@@ -264,14 +272,14 @@ def parse_review_artifact(path: Path) -> ReviewArtifact:
     try:
         verdict_body = _body(text, headings[-1], resolved)
     except ReviewArtifactError as error:
-        raise ReviewArtifactError(f"{mode} review requires exactly one legal verdict: {resolved}") from error
+        raise ReviewArtifactError(f"{mode} review requires exactly one legal final verdict: {resolved}") from error
     verdicts = [
         match.group("verdict")
         for _, line in outside_fence_lines(verdict_body, resolved)
         if (match := VERDICT_RE.fullmatch(line)) is not None
     ]
     if len(verdicts) != 1 or verdicts[0] not in LEGAL_VERDICTS[mode]:
-        raise ReviewArtifactError(f"{mode} review requires exactly one legal verdict: {resolved}")
+        raise ReviewArtifactError(f"{mode} review requires exactly one legal final verdict: {resolved}")
     return ReviewArtifact(
         path=resolved,
         mode=mode,
@@ -334,7 +342,7 @@ def render_chat_response(artifact: ReviewArtifact) -> str:
         if heading.title == EXPLORATION_HEADING_TITLE:
             continue
         if heading.title == PREVIOUS_HEADING_TITLE:
-            body = artifact.previous_summary or EMPTY_SECTION
+            body = artifact.previous_summary or "None."
             parts.append(artifact.text[heading.start : heading.body_start] + "\n" + body + "\n\n")
             continue
         parts.append(artifact.text[heading.start : heading.end])

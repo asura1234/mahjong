@@ -15,9 +15,8 @@ SUBSTANTIVE_HEADING = "## New Findings and Recommendations"
 SYNC_HEADING = "## Sync Checklist (CONSISTENCY drift, non-blocking)"
 PREVIOUS_HEADING_TITLE = "Previous Findings Reconciliation"
 EXPLORATION_HEADING_TITLE = "Areas Explored This Round"
-EMPTY_SECTION = "None."
 TITLE_RE = re.compile(
-    r"^# Review Round (?P<round>[1-9]\d*) — "
+    r"^# Review Round (?P<round>\d+) — "
     r"(?P<label>Plan Review|Code Review)\s*$"
 )
 FIELD_RE = re.compile(r"^\*\*(?P<key>[^*]+)\*\*:(?P<value>.*)$")
@@ -39,15 +38,21 @@ PREVIOUS_STATUSES = frozenset(
         "disputed",
     }
 )
-_SHARED_TITLES = (
-    PREVIOUS_HEADING_TITLE,
-    SUBSTANTIVE_HEADING.removeprefix("## "),
-    SYNC_HEADING.removeprefix("## "),
-    EXPLORATION_HEADING_TITLE,
-)
 EXPECTED_H2_TITLES: Mapping[ReviewMode, tuple[str, ...]] = {
-    "plan": (*_SHARED_TITLES, "Plan Readiness"),
-    "pr": (*_SHARED_TITLES, "Code Readiness"),
+    "plan": (
+        PREVIOUS_HEADING_TITLE,
+        "New Findings and Recommendations",
+        "Sync Checklist (CONSISTENCY drift, non-blocking)",
+        EXPLORATION_HEADING_TITLE,
+        "Plan Readiness",
+    ),
+    "pr": (
+        PREVIOUS_HEADING_TITLE,
+        "New Findings and Recommendations",
+        "Sync Checklist (CONSISTENCY drift, non-blocking)",
+        EXPLORATION_HEADING_TITLE,
+        "Code Readiness",
+    ),
 }
 # A multi-purpose PR gets its own Abandon spelling so an orchestrator can route it to
 # split-pr instead of treating it like an unsalvageable Abandon.

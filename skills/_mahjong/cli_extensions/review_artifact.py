@@ -17,7 +17,6 @@ if str(SCRIPT_DIR) not in sys.path:
 
 import review_artifact_parser as _parser_module
 import review_artifact_types as _types_module
-from review_scope import ReviewScopeError, load_review_scope
 from review_artifact_parser import (
     parse_review_artifact,
     render_chat_response,
@@ -61,8 +60,6 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     render.add_argument("--review-file", type=Path, required=True)
     render.add_argument("--output", type=Path, required=True)
-    render.add_argument("--scope", type=Path, metavar="FILE_LIST|chunk.json",
-                        help="verify Scope Hash against this manifest from the repository root")
     return parser
 
 
@@ -74,16 +71,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         if output == review_file:
             raise ReviewArtifactError("output must not overwrite the input review file")
         artifact = parse_review_artifact(review_file)
-        if args.scope is not None:
-            manifest = args.scope.expanduser().resolve()
-            if output == manifest:
-                raise ReviewArtifactError("output must not overwrite the scope manifest")
-            scope = load_review_scope(manifest, Path.cwd())
-            if artifact.target.get("scope_hash") != scope.scope_hash:
-                raise ReviewArtifactError("Scope Hash does not match --scope")
         rendered = render_chat_response(artifact)
         atomic_write(output, rendered)
-    except (ReviewArtifactError, ReviewScopeError, OSError, UnicodeError) as error:
+    except (ReviewArtifactError, OSError) as error:
         sys.stderr.write(f"review-artifact error: {error}\n")
         return 2
     sys.stdout.write(rendered)

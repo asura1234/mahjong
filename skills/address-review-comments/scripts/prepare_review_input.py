@@ -9,23 +9,39 @@ import re
 import subprocess
 import sys
 from dataclasses import dataclass
-from datetime import datetime
 from pathlib import Path
 from typing import Mapping, Sequence
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-if str(SCRIPT_DIR) not in sys.path:
-    sys.path.insert(0, str(SCRIPT_DIR))
 
-from review_lane_core import LaneError, check_run_path, local_branch, review_key
-from review_lane_rounds import scoped_reviews
+REPO_ROOT = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"], check=False, capture_output=True, text=True).stdout.strip() or Path.cwd()).resolve()
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "_mahjong"))
+
+_PREPARATION_PREFIX = "<!-- address-review-comments-preparation-v1 "
+_PREPARATION_SUFFIX = " -->"
 
 
-REPO_ROOT = Path(
-    subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True).stdout.strip()
-    or Path.cwd()
-).resolve()
-sys.path.insert(0, str(SCRIPT_DIR.parents[1] / "_mahjong"))
+def preparation_identity_line(
+    mode: str,
+    input_kind: str,
+    target: Mapping[str, str],
+) -> str:
+    """The identity line carried by the sanitized output: mode / input kind / target identity.
+
+    It is provenance for humans and the main agent to read, **no longer a machine contract**: the
+    `claim_verification_support` that used to parse it was deleted together with the per-claim
+    verification protocol, and nothing in the repo reads it now. mode/target consistency is decided
+    directly by this script when merging multiple inputs, without reading this line back. The format is
+    still pinned by prepare_review_input_test.py; before changing it, first confirm no downstream has
+    started parsing it again.
+    """
+
+    encoded = json.dumps(
+        {"mode": mode, "input_kind": input_kind, "target": dict(target)},
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return f"{_PREPARATION_PREFIX}{encoded}{_PREPARATION_SUFFIX}"
 
 from cli_extensions.review_artifact import (  # noqa: E402
     SUBSTANTIVE_HEADING,
@@ -38,25 +54,6 @@ from cli_extensions.review_artifact import (  # noqa: E402
     validate_compatible,
 )
 from cli_extensions.review_scope import ReviewScopeError, load_review_scope  # noqa: E402
-
-
-_PREPARATION_PREFIX = "<!-- address-review-comments-preparation-v1 "
-_PREPARATION_SUFFIX = " -->"
-
-
-def preparation_identity_line(
-    mode: str,
-    input_kind: str,
-    target: Mapping[str, str],
-) -> str:
-    """Serialize the canonical mode, input kind and validated target for author triage."""
-    encoded = json.dumps(
-        {"mode": mode, "input_kind": input_kind, "target": dict(target)},
-        ensure_ascii=False,
-        sort_keys=True,
-        separators=(",", ":"),
-    )
-    return f"{_PREPARATION_PREFIX}{encoded}{_PREPARATION_SUFFIX}"
 
 
 PreparationError = ReviewArtifactError
@@ -138,7 +135,11 @@ class _SourceBlock:
 def _source_tag(block: _SourceBlock) -> str:
     artifact = block.artifact
     finding_ids = ",".join(artifact.finding_ids) if artifact.finding_ids else "none"
-    # Free-form input cannot establish incremental round provenance.
+    # free-form has no round identity, so write n/a truthfully and do not forge a round number:
+    # provenance is the basis for adjudication.
+    # The criterion is how the block was constructed, not the lane string: the lane comes from free text,
+    # and guessing by prefix would erase the real round of a structured lane that happens to be named
+    # external:… into n/a.
     round_label = "n/a" if block.is_free_form else str(artifact.round_number)
     return (
         f"> **Source**: mode={artifact.mode} | lane={artifact.lane} | "
@@ -189,7 +190,7 @@ def _load_free_form(
             f"free-form review is not UTF-8 text: {path}"
         ) from error
     if not text.strip():
-        raise PreparationError(f"free-form review is empty: {path}")
+        raise PreparationError(f"free-form review content is empty: {path}")
     return ReviewArtifact(
         path=path,
         mode=mode,
@@ -245,11 +246,11 @@ def prepare_review_input(
     free_form_paths = _dedupe_paths(free_form_files or [])
     if not structured_paths and not free_form_paths:
         raise PreparationError(
-            "provide at least one --review-file or --free-form-file"
+            "must provide at least one --review-file or --free-form-file"
         )
     if mode is not None and mode not in _VALID_MODES:
         raise PreparationError(
-            f"unknown review mode: {mode} (choose {'/'.join(_VALID_MODES)})"
+            f"unknown review mode: {mode} (options: {'/'.join(_VALID_MODES)})"
         )
 
     # The free-form mode must be declared explicitly by the caller, mixed input included: deriving it
@@ -257,7 +258,7 @@ def prepare_review_input(
     # silently produce mode=plan, and adjudication would then pick the wrong guide and landing rules.
     if free_form_paths and mode is None:
         raise PreparationError(
-            "free-form review requires explicit --mode "
+            "free-form review has no parseable identity. You must explicitly provide --mode "
             "plan|pr"
         )
 
@@ -265,7 +266,7 @@ def prepare_review_input(
         structured = tuple(parse_review_artifact(path) for path in structured_paths)
     except ReviewArtifactError as error:
         raise PreparationError(
-            f"{error}. For legacy reviews, "
+            f"{error}. Pre-migration review records must be provided as free-form input: "
             "use --free-form-file <path> --mode plan|pr"
         ) from error
     if structured:
@@ -281,7 +282,7 @@ def prepare_review_input(
     else:
         if mode is None:
             raise PreparationError(
-                "free-form review requires explicit --mode "
+                "free-form review has no parseable identity. You must explicitly provide --mode "
                 "plan|pr"
             )
         resolved_mode = mode
@@ -289,15 +290,14 @@ def prepare_review_input(
 
     if scope_file is not None:
         if resolved_mode != "pr":
-            raise PreparationError("--scope accepts pr mode only")
+            raise PreparationError("--scope only accepts pr mode")
         try:
             scope = load_review_scope(scope_file, REPO_ROOT)
         except (ReviewScopeError, OSError, UnicodeError) as error:
             raise PreparationError(str(error)) from error
         if structured and target.get("scope_hash") != scope.scope_hash:
-            raise PreparationError("--scope does not match structured review (scope mismatch or branch mode)")
-        if not structured:
-            target["scope_file"] = str(scope_file)
+            raise PreparationError("--scope does not match the structured review scope (or the review is in branch mode)")
+        target = dict(target)
         target.update(
             scope_hash=scope.scope_hash,
             scope_files=json.dumps(list(scope.files), ensure_ascii=False),
@@ -309,8 +309,8 @@ def prepare_review_input(
     label_list = list(labels or [])
     if label_list and len(label_list) != len(free_form_paths):
         raise PreparationError(
-            f"--label count ({len(label_list)}) differs from --free-form-file count "
-            f"({len(free_form_paths)})"
+            f"--label count ({len(label_list)}) does not match the --free-form-file count"
+            f" ({len(free_form_paths)})"
         )
     free_form = tuple(
         _load_free_form(
@@ -335,11 +335,11 @@ def prepare_review_input(
         lane = block.artifact.lane
         if not block.is_free_form and lane.startswith(FREE_FORM_LANE_PREFIX):
             raise PreparationError(
-                f"structured review lane uses reserved prefix "
+                f"structured review lane must not use the reserved prefix "
                 f"{FREE_FORM_LANE_PREFIX}: {lane}"
             )
         if lane in seen_lanes:
-            raise PreparationError(f"duplicate review lane: {lane}")
+            raise PreparationError(f"duplicate lane in review, cannot distinguish sources: {lane}")
         seen_lanes.add(lane)
 
     return PreparedReviewInput(
@@ -378,24 +378,14 @@ def _build_parser() -> argparse.ArgumentParser:
         default=[],
         help="Source label for free-form input (e.g. copilot / codex / a person's name), matched in order; defaults to the file name",
     )
-    output = parser.add_mutually_exclusive_group(required=True)
-    output.add_argument("--output", type=Path, help="Explicit sanitized output path")
-    output.add_argument("--start-run", action="store_true", help="Create an isolated timestamped run and write sanitized.md")
-    parser.add_argument("--scope", type=Path, metavar="FILE_LIST|chunk.json",
-                        help="Same file list or chunk manifest used by review-pr (pr mode only)")
-    parser.add_argument("--round", metavar="latest|N",
-                        help="Discover a scoped round per lane, without explicit input files")
+    parser.add_argument("--output", type=Path, required=True, help="Sanitized output path")
+    parser.add_argument("--scope", type=Path, help="Same fixed file list / chunk manifest used by review-pr (pr mode only)")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     try:
-        if args.round is not None:
-            if args.scope is None or args.review_file or args.free_form_file or args.mode == "plan":
-                raise PreparationError("--round requires --scope in PR mode without explicit review files")
-            scope = load_review_scope(args.scope, REPO_ROOT)
-            args.review_file = scoped_reviews(REPO_ROOT, local_branch(REPO_ROOT), scope.scope_hash, args.round)
         prepared = prepare_review_input(
             args.review_file,
             args.free_form_file,
@@ -403,26 +393,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             args.label,
             args.scope,
         )
-        scope_hash = prepared.target.get("scope_hash")
-        if args.round is not None and scope_hash != scope.scope_hash:
-            raise PreparationError("scope changed during discovery")
-        if args.start_run:
-            branch = local_branch(REPO_ROOT)
-            if prepared.mode == "pr" and prepared.target.get("branch", branch) != branch:
-                raise PreparationError("review branch differs from the local branch")
-            root = REPO_ROOT / "temp" / "address-review-comments" / review_key(branch, scope_hash)
-            output = root / datetime.now().strftime("%Y%m%d-%H%M%S") / "sanitized.md"
-        else:
-            output = args.output.expanduser().resolve()
-        check_run_path(output, REPO_ROOT, scope_hash)
+        output = args.output.expanduser().resolve()
         if output in prepared.review_files:
-            raise PreparationError("output must not overwrite input review file")
+            raise PreparationError("output must not overwrite the input review file")
         if args.scope is not None and output == args.scope.expanduser().resolve():
-            raise PreparationError("output must not overwrite input scope manifest")
-        if args.start_run:
-            output.parent.mkdir(parents=True, exist_ok=False)
+            raise PreparationError("output must not overwrite the input scope manifest")
         atomic_write(output, prepared.content)
-    except (PreparationError, ReviewScopeError, LaneError, UnicodeError, OSError) as error:
+    except (PreparationError, OSError) as error:
         sys.stderr.write(f"prepare-review-input error: {error}\n")
         return 2
     sys.stdout.write(f"{output}\n")

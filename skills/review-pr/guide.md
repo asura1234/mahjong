@@ -1,193 +1,227 @@
-# Review PR guide
+# Review PR Guide
 
-Use the [Code Review Guide](../_mahjong/docs/guides/code-review-guide.md) for the nine
-dimensions, severity and admission criteria. The [Review Format](../_mahjong/docs/guides/review-format.md)
-defines the English artifact. [SKILL.md](SKILL.md) gives the execution order.
+This guide holds only the workflow principles of `/review-pr`. Code-review dimensions, severity, architecture judgment, and nitpicking
+boundaries are defined in one place by the [Code Review Guide](../_mahjong/docs/guides/code-review-guide.md); report fields and order are defined in one place by
+the [Review Format](../_mahjong/docs/guides/review-format.md).
 
-## Work in the author's checkout
+## Use the feature author's worktree
 
-Resolve helpers relative to the installed skill. Read the target repository's conventions,
-test commands and applicable architecture contracts in the author's feature worktree.
-Follow [Parallel writes](../_mahjong/orchestration/parallel-writes.md#reviews-and-investigations)
-for ownership and build access, including delegated work. Keep reports, logs and patches
-in the ignored round directory. Never create a review checkout or run a repository gate.
-The target's `.mahjong/repo.toml` can describe an author or CI gate. It grants no review
-permission to run that command or assume a particular language, framework or harness.
+Workspace selection and builds follow the
+[read-only workspace policy](../_mahjong/orchestration/parallel-writes.md#reviews-and-investigations),
+including for subagents. Reports, logs and patches go in ignored round artifacts.
 
-## Keep one viewpoint per lane
+## A lane is one independent viewpoint
 
-Use a stable, distinct `--reviewer <lane>` for each parallel reviewer. Read only that
-lane's `PREV_REVIEWS`. The author reconciles independent reports by location and root cause.
+Only when the same reviewer uses a stable lane across rounds can it reconcile its own history. When multiple models review in parallel, each reviewer
+uses a distinct and stable `--reviewer <name>`, and none reads another's `review.md`. The value of different models comes from independent
+viewpoints, not from three reports finding the same problems; the author merges legitimate overlap by location and semantic root cause.
 
-A bare call can continue a single default-family lane. An in-flight directory without
-`review.md` sends a concurrent bare call to the next available lane, such as `default-2`.
-A numbered lane with existing history continues incrementally. Multiple completed lanes
-or a completed named lane make a bare call ambiguous. Use the exact prior lane for
-continuation. A named lane resumes an unfinished round, so never share a name between
-active reviewers. Changing `--devils-advocate` preserves the lane and round history.
+When unambiguous, a bare invocation uses the `default` lane. Concurrent bare invocations may be temporarily isolated by the script into `default-2`, `default-3`;
+once multiple or named lanes exist, you must pass back the same reviewer name the script lists.
 
-## Protect the locked goal
+## Lock the goal; do not change the assignment for the developer
 
-The branch slug replaces every character outside `[A-Za-z0-9_-]` with `-`.
-`temp/review-pr/<branch_slug>/` contains `.locked-goal`, `.locked-non-goals` and optional
-`.locked-origin`. The author prepares them with `_mahjong/cli_extensions/pr_goal_context.py`.
-Keep them directly under the branch for every target. The prologue uses
-`require_ignored_artifacts` before writing. Stop on tracked or unignored state.
-Leave lock contents and the target's ignore policy unchanged.
+With an associated plan, `## Goal`, `## Non-Goals`, and `## Archived Decisions` are review inputs, not content for the reviewer
+to redesign. Without a plan, the goal must come from the developer's one-sentence answer and cannot be guessed from the diff, commits, or PR description.
 
-A linked plan supplies the exact `## Goal` and `## Non-Goals` and optional
-`## Archived Decisions`. Stop if either required value differs from the locks.
-Without a plan, use the developer's recorded goal and non-goals. Never infer them
-from code, commit messages or the PR description. Compare the goal with the originating
-request when available. If the goal exceeds that request, quote both and leave the
-decision to the developer. Only first-party evidence invalidating a decision's premise
-warrants a premise challenge. Keep the settled decision in force pending a ruling.
+A reviewer may report an implementation that deviates from the goal or archived decisions, but may not demand an expanded goal, a move toward a non-goal, or
+overturn an archived decision with its own approach. Only when new source evidence truly disproves a decision's factual premise is the challenge escalated to the developer.
 
-Exclude `plans/**` and `docs/plans/**` from the branch snapshot, delta, findings, sync,
-and single-purpose assessment. Read an explicitly linked plan only as review context.
-A branch diff consisting solely of plan changes has no code to review.
+Before investigation, proof, delegation, and output, uniformly apply code-review-guide "goal-relevance admission". Dimension 6 is the only exception:
+it must write out-of-goal diff as a scope comment by cumulative slice size, but does not authorize deep review of that slice. `XS` / `S` go into the sync list,
+`M` and larger go into new problems, recommend `split-pr`, and yield the split Abandon; a Good Samaritan inclusion permit adds no follow-up repair obligation.
+Diff coverage and round boundaries can only further narrow the scope of other dimensions.
 
-Before investigating, delegating, testing or writing a finding, identify a requirement
-or necessary invariant under the locked goal and explain the concrete consequence.
-For an independent out-of-goal branch change, dimension 6 alone identifies its purpose,
-cumulative size across commits and affected paths. Record `XS` / `S` in the sync checklist
-without requiring a split. For `M` or larger, recommend `split-pr` in Possible Fix and
-use the split verdict when it alone warrants abandonment. Never split or revert as reviewer.
+## The plan is input, not a code-review target
 
-## Whole-file chunks and incremental rounds
+Committed changes under `plans/**` or `docs/plans/**` are all excluded from code-review scope; they do not enter the diff snapshot,
+delta, touched-file set, findings, sync list, or PR single-purpose judgment. Only an explicitly associated `--plan` is read,
+and only as input for locked goal, non-goals, and archived decisions; the reviewer does not review,
+comment on, or demand fixes to the plan file itself. When the branch has no other committed changes after excluding both plan directories,
+the `review-pr` prologue should fail for having no reviewable code.
 
-In branch mode Round 1 checks the entire committed non-plan diff across all nine
-dimensions. Read eligible touched files in full. Use direct callers and contracts to
-judge impact. Record unfinished areas explicitly under `## Areas Explored This Round`.
+## Round 1 establishes coverage; Round 2+ consumes the delta
 
-`--scope <FILE_LIST|chunk.json>` selects complete committed files, including code unchanged
-from the base. The locked assignment must cover the whole chunk. Pass the same manifest
-to `address-review-comments`. A line list, a JSON array and a JSON object with `files`
-and optional `test_files` all go through `load_review_scope(path, repo)`. The sorted,
-deduplicated repository paths and exact probe permissions determine `SCOPE_HASH`.
-Paths in `test_files` join `files`. Omission infers dedicated `*_test` files, while
-`test_files: []` forbids all test writes even if test files are reviewed.
+Round 1 first identifies the diff's relationship to the goal, reads every eligible touched file in full, checks all 9 dimensions, and records uncovered areas explicitly in the ledger.
+Upstream/downstream reading serves goal-related judgment and does not expand into a general audit of touched modules.
 
-Scope state lives in `temp/review-pr/<branch_slug>/scopes/<SCOPE_HASH>/<reviewer>/`.
-`SCOPE_FILE` points to the canonical `scope.json` in the hash directory shared by lanes.
-Each `round-NN/scope-snapshot.json` (`SCOPE_SNAPSHOT`) stores file modes and whole UTF-8
-contents read from pinned Git blobs. A missing declared probe has no committed contents.
-Round 1 needs at least one present file and all files outside the allowlist. Read the
-snapshot in full across all nine dimensions. Cite only chunk paths in findings and sync.
-Outside files are read-only evidence. For dimension 6 check the assignment boundary.
-Historical chunk content does not establish a second PR purpose.
+With `--scope`, the assignment is a fixed set of whole committed files, including unchanged production
+code. The production-review Goal admits all their contents; Round 1 covers all 9 dimensions there.
+The canonical file list and exact test allowlist identify the chunk, independently of manifest path
+or ordering. Branch and chunk histories, and histories of different chunks, stay isolated. Round 2+
+uses this lane's prior whole-file snapshot and the author's committed per-file delta; rebases or
+uncommitted reviewer probes alone do not produce a delta. Direct dependencies remain read-only context,
+and findings reference chunk files. The same closed-world rule below applies to both target kinds.
 
-Round 2+ compares the last completed snapshot in this lane to the current snapshot.
-`scope_patch(previous, current)` produces a per-file `DIFF_DELTA` including deletions,
-mode changes and committed probes. An unchanged rebase or dirty probe produces no
-content delta. A missing or corrupt scope snapshot stops review. Never substitute
-a branch diff or another lane's history. Branch rounds compare non-plan diff snapshots.
+Round 2+ is a CLOSED WORLD:
 
-In either mode, restrict incremental work to four sources.
+- first check goal relevance of open prior-round problems, then reconcile;
+- identify and review goal-related changes in this round's delta;
+- check upstream/downstream contract contradictions or regressions directly introduced by the delta;
+- cover an area once only when the ledger explicitly proves Round 1 missed it.
 
-1. Recheck goal relevance and reconcile unresolved prior findings.
-2. Review newly introduced changes in the eligible delta.
-3. Check contract failures or regressions directly caused by the delta.
-4. Finish coverage explicitly left open in Round 1.
-
-Keep original titles and source IDs for open issues. Do not rescan covered unchanged
-code. An empty delta still requires reconciliation. Round count alone never justifies
-escalating the verdict.
+Incremental rounds do not rescan covered, unchanged code and do not rely on fresh territory to sustain finding counts. Convergence comes from monotonically
+shrinking scope, not from a hard cap on rounds.
 
 ## Write behavioral suspicion as a test first, then as a finding
 
-Only runtime claims in dimensions 2, 3 and 7 permit reviewer test writes. Establish the
-locked requirement, concrete consequence, reachable input and round eligibility first.
-For all other dimensions, use source evidence without proof markers. Check the actual
-contract and callers before assuming existing behavior is wrong.
+**Scope**: proof targets only **claims about runtime behavior** — dimensions 2 correctness, 3 security, 7 bug.
+Other dimensions are judged by reading source; evidence lists only `path:line` and the source observation, writes no probe, and does not mark
+`PROVEN` / `UNPROVEN`. All proof, investigation, and output first pass code-review-guide "goal-relevance admission",
+then this round's coverage boundary; dimension 6 is the only exception, doing only purpose / cumulative-size classification on out-of-goal diff.
 
-### Focused tests
+**Proving is strongly encouraged**: before writing a dimension 2 / 3 / 7 finding, prove it on this round's HEAD by one of
+two routes — a red probe test, or a failing real TUI run with its report (next section); for user-visible TUI behavior the
+TUI run is the preferred proof. Try to prove every behavioral suspicion first, then decide whether to write it as a finding. A red proof simultaneously
+gives the root cause, reproduction, and repair acceptance criterion, none of which a paper suspicion has; a behavioral suspicion that cannot be proven usually
+has not been thought through. Run probes narrowly (Rust with `just test-one <filter>`, a skill's Python tests with
+`python3 -m pytest <test file>::<test name>`), with scope locked to the area of this suspicion;
+not limited to tests you added — related existing tests may run too. Quality gates — lint, format check, coverage,
+build — and the unfiltered full test suite all belong to CI and `gate-and-fix`; the reviewer does not run them.
 
-Agree exact writable test paths and intended cases with the author. Check for existing
-probes and obtain exclusive access before writing. Restrict every scoped write to
-`SCOPE_TEST_FILES`. If it is `none`, stay read-only. A missing test harness connection
-gives no authority to edit production modules, configuration, dependencies or build files.
-Never change source to force a failure, delete another probe or weaken an assertion.
+**Write access covers only test files**: you may create test files or add your own cases to existing test files. Production code,
+config, build scripts, and docs are never touched; adjusting the implementation to make a test red manufactures evidence, and the hypothesis fails.
+In scope mode those writes are further limited to the exact `SCOPE_TEST_FILES` allowlist, including
+declared new dedicated test files; a missing harness connection does not authorize production wiring.
+Do not write tests to pad numbers either — a probe must have a meaningful failure mode and turn red when the implementation is wrong; asserting the harness's own output
+or a just-configured mock is not proof.
 
-Use a dedicated test file and add only your own cases. Choose names describing behavior,
-without a model, lane, round or date. Reuse a suitable existing case. Prefer an assertion
-that a plausible bug would break. A mock repeating its own configuration proves nothing.
-Review added tautological tests under dimension 9 using source evidence.
+Review added tests under [code-review-guide "Never pad coverage with a tautology"](../_mahjong/docs/guides/code-review-guide.md#verification-boundary-prove-behavior-suspicions-with-tests-do-not-run-quality-gates); dimension 9 owns the finding and severity mapping.
 
-Use the target's documented narrow runner. For a Python unittest module, for example,
-`python3 -m unittest discover -s <test-dir> -p "<module>_test.py" -k <case>`
-can select one case. Verify it actually ran against the reviewed commit. A setup failure,
-a dirty implementation or a filter selecting zero cases cannot prove the claim.
+**Probe lifecycle**:
 
-### Isolated reproduction
+- follow the [probe test lifecycle](../_mahjong/docs/guides/code-review-guide.md#probe-test-lifecycle)
+  for coordination, evidence and handoff;
+- file and case names follow code-review-guide "probe test naming and ownership"; first make clear which
+  files you may write, never overwrite or delete someone else's probe, never delete or weaken existing assertions; lane / round are recorded only in the review
+  artifact, not in test names;
+- red → write a finding in the corresponding dimension, with the first evidence item
+  `PROVEN: <test name @ relative test file path> — <failed assertion>`;
+- green → withdraw the suspicion and open no finding; record the saved patch and result in review.md
+  "Areas Explored This Round / Tests Run";
+- never leave only a red test without writing a finding.
 
-For behavior observable only in the application, use the target's documented isolated
-acceptance harness at the reviewed head with disposable data and agreed build outputs.
-Prefer the author's matching build. Verify the starting state and reproduce the exact
-operation. Never use live accounts, shared data or a developer session. Respect harness
-refusals. If isolation or the exact build is unavailable, record the limitation.
-Keep a report with steps, expected and actual results and trace or screenshot paths in
-the round directory. Stop every session you started even on failure. Remove only your
-own disposable runtime resources and preserve evidence and shared outputs.
+### Prove user-visible behavior by driving the real TUI
 
-### Proof and handoff
+When the claim is about what a user sees or does in the TUI (layout, keys, clicks, focus, styling, opens, sounds),
+prefer proving it by driving the PR's HEAD through the real terminal over reasoning about it, or writing a unit test that mirrors the code.
+Use the target repository's documented isolated acceptance harness. Its actual state, screenshots and
+scoped logs must prove the suspicion; a launch alone proves nothing. Never operate a developer's live session.
+The following adapter applies only when the target profile's gate_command is `just ci` (Bus).
+It complements probes, never replaces one where a probe can show the failure. Two ways, both on a scratch Bus the driver starts:
 
-A failing assertion or observed failing step establishes a finding only when the
-expectation is grounded in the contract. Begin Evidence with the applicable marker.
+- drive it directly with the author's already-built dev binary (`bus --dev tui <verb> --name <session> …`) per `docs/tui-driver.md`, saving the session's run folder
+  (`start --run-dir <round dir>/tui/sessions`); the report is that folder's `trace.ndjson`, `shots/` and `effects.ndjson`,
+  plus a `<round dir>/tui/<session>.md` you write listing the steps, expected vs seen, and the screenshot you opened;
+- or write a small ad-hoc QA doc in the format of `tests/e2e-tui/app.md` at `<round dir>/tui/qa.md` and run
+  `/e2e-test <round dir>/tui/qa.md`. That skill takes only the doc and `--cases`, so add `--runs-root <round dir>/tui` yourself
+  to its `e2e_report.py init` call; the report then lands at `<round dir>/tui/<run>/report.md`, its sessions under `<run>/sessions/`.
+  If that skill would create its own build target instead of reusing the owner's binary, use the direct driver route above.
 
-- `PROVEN: <test name> @ <relative test path> — <failed assertion>`
-- `PROVEN: <case/step> @ <relative report path> — <expected vs observed>`
+`<round dir>` is this round's `STATE_DIR/round-NN/`. Whether to run the TUI is your judgment; these rules are mandatory for every run:
 
-Cite the root cause. For a bug include a reproduction, a concrete repair and the
-regression expectation. A passing run withdraws that suspicion. Record green cases in
-`Areas Explored This Round` under `Tests Run`. Leave no red probe without a finding.
-If neither route can verify a credible suspicion, start Evidence with `UNPROVEN` and
-state the impact conditionally. This alone cannot block Ready, trigger another round
-or justify changing verified behavior.
+- use the author's exact-head dev binary from a private copy outside `target/debug`, and an absolute scratch
+  `BUS_TUI_ROOT` of your own (e.g. `/tmp/bus-tui-<lane>`). If a dev build is needed, coordinate with the author
+  to build in its existing target through the room slot; do not use `./run tui` to create a second target;
+- unset `BUS_DATA_DIR` as /e2e-test does, or point it at a scratch dir outside your `BUS_TUI_ROOT` (the driver refuses one
+  inside its target); it never names the live data dir. Unset every other inherited `BUS_*` and `HERDR_*` variable before any command;
+- never point anything at the running Bus, its data dir, or `target/debug`; a driver refusal is final, never worked around;
+- ad-hoc QA docs live only under `<round dir>/tui/`; never edit `tests/e2e-tui/app.md` or any other committed doc;
+- when done, `stop` every session you started (also after failures); preserve required evidence and remove only your
+  disposable runtime files/private binary. Never delete the author's shared target.
 
-Save a patch containing only your additions, including new test files, with the commands
-and red or green output in ignored round artifacts. Identify retained files and cases
-for the author. Preserve other writers' work. The author reruns the evidence and decides
-whether each probe is `adopted` or `unadopted`. See the
-[probe lifecycle](../_mahjong/docs/guides/code-review-guide.md#probe-test-lifecycle).
+A failing step proves the finding; its first evidence item is
+`PROVEN: <case/step or session step @ relative run report path> — <expected vs seen>`, and the screenshot, trace,
+and effects paths follow as further evidence. A passing run withdraws the suspicion like a green probe, with one line in
+"Areas Explored This Round / Tests Run". A run that cannot reach the step (build broken, setup impossible) proves nothing.
 
-## Author decisions
+### Mark what stays unproven
 
-Read all entries in `TRIAGE_LEDGER` for PR mode under this branch or exact scope,
-oldest first by modification time. Each ledger covers a single run. Never mix in task,
-plan, branch-wide or other chunk decisions for a scoped review. The latest disposition
-for the same location and semantic cause wins.
+A suspicion neither route proved may still be reported, clearly marked so the author can weigh it: the first evidence item is
+`UNPROVEN`, with no explanation and no list of what was tried; phrase it as "cannot rule out X", and write the impact conditionally.
+`UNPROVEN` does not block Ready, does not trigger a new round, and cannot alone justify changing verified existing behavior.
+The author triages it like any other finding but weighs it below proven ones.
+It is not an escape hatch: what a probe or a TUI run can prove should be proven first.
+(Full criteria in code-review-guide "verification boundary" and guardrail 5.)
 
-- `APPLY` requires independent verification of the repair after checking relevance.
-- `REJECT` stands unless new evidence invalidates the stated premise.
-- `FLAG` stays with the developer. Avoid duplicating a decision awaiting a ruling.
-- `HOUSEKEEPING` records internal consolidation. Follow the canonical claim.
+A review round's quality is measured not by finding count but by how many behavioral suspicions received goal-related evidence or were ruled out;
+do not reward continued pursuit by number of red tests.
 
-The [response guide](../_mahjong/docs/guides/review-response-guide.md) governs author
-triage. No disposition expands the goal, chunk or incremental boundary.
+## The triage ledger is the memory of author dispositions
 
-## Delegation and independent coverage
+`TRIAGE_LEDGER` must be read in full and applied oldest to newest. A newer disposition of the same root problem overrides an older one.
 
-Where available and authorized, assign a few narrow dimension groups within a lane.
-In a full review also use one independent fresh-eyes pass. Supply identical committed
-content, locked goal, non-goals, decisions, assignment and verification limits. Withhold
-the checklist and prior findings from fresh eyes so they can challenge assumptions
-independently. They still read the entire behavioral proof section above. Each helper
-returns raw candidates. The main reviewer verifies claims against source, consolidates
-overlap, closes helpers and writes one report. Incremental help stays within the delta
-and open items. Never repeat full fan-out on unchanged material.
+- `rejected`: do not reopen under new clothing; challenge only when new evidence disproves the factual premise.
+- `applied`: first recheck goal relevance, then verify it was really fixed; out-of-scope items close per the admission rules, and a prior APPLY does not modify the goal.
+- `flagged`: the developer is deciding; do not copy it into another finding.
 
-`--devils-advocate` actively seeks counterexamples. Test the strongest counterargument
-with equal care. Keep the same scope, proof criteria and readiness rules.
+This keeps different lanes independent while never repeatedly asking the author to handle the same already-decided thing.
 
-## Report and deliver
+## Fan-out increases coverage, not report count
 
-Keep findings anonymous, specific and evidence-based. Leave severity internal to the
-verdict. Use `None.` for empty sections. Keep the full reconciliation and explored areas
-in `review.md`. Run `review_artifact.py render-response` from the target root, adding
-`--scope "$SCOPE_FILE"` for chunks. Validation checks the scope hash, title, sections,
-reconciliation and verdict. The renderer preserves the header, omits exploration and
-replaces the reconciliation table with its summary. Return stdout verbatim.
+Subagents are a narrow division of labor inside one reviewer lane, not extra reviewers. Choose the fewest necessary
+dimension groups by the actual diff; small diffs do not parallelize for parallelism's sake.
 
-Follow the [Mahjong communication guide](../_mahjong/docs/mahjong-communication-guide.md#verdicts-and-results)
-for authorized handoff with the reviewed head, artifact path and any scope identity.
+Subagents may return only raw candidates. The main agent must go back to real source to verify, deduplicate, discard nitpicks, and produce
+the single `review.md`. All subagents are released before the report is produced; the next round decides afresh from the delta whether dispatch is needed.
+
+Fresh-eyes and platform built-in review serve as supplementary candidate sources only in full rounds; they cannot replace guide-driven
+review, nor reopen covered areas in incremental rounds.
+
+### Fresh-eyes is the source of viewpoint; dimension groups are the source of coverage
+
+Dimension groups set out with the same checklist and find what the checklist anticipates. Problems the checklist cannot name
+are bumped into only by an agent that has not read it — so fresh-eyes is not a nice-to-have supplement; it is this round's
+only viewpoint not framed by the checklist, and it must be dispatched.
+
+For the same reason, it is invalidated once it reads the **dimension list**: an agent that has read the list goes confirming the list item by item instead of looking at the code.
+The ground truth it receives must be verbatim identical to the other groups, with the only difference falling on "no checklist" —
+otherwise there is no telling whether a difference it finds comes from viewpoint or from input.
+
+What is forbidden is the checklist, not discipline. It must still read this guide's "Write behavioral suspicion as a test first, then as a finding" section:
+the proof boundary is written only there, and the next paragraph describes exactly why it most needs that boundary.
+code-review-guide, architecture-principles, the dimension list, and any prior-round review are never read.
+
+But "no checklist" means **it decides what to look at**, not that "it decides what counts as proof".
+It is at once this round's highest-value and highest-variance source: most likely to find real problems the checklist does not cover, and also most likely to produce
+the broad, confident speculation — and the latter is exactly what turns review into a second source of entropy. The proof boundary is not loosened by a word.
+
+## Adversarial posture raises proof pressure without lowering fairness
+
+`--devils-advocate` means actively seeking counterexamples and verifying claims outside the code, while still bound by the same goal, scope, proof standard, and
+readiness rules. Suspicion is not default rejection; a counterargument also needs evidence. Switching posture creates no new lane,
+nor turns an incremental round back into a full round.
+
+## A finding is evidence, not a sales pitch
+
+Reports must be agent-anonymous. A finding states only location, observation, evidence, impact, and optional remediation, never writing
+"blocking", "recommend adopting", P0/P1, or the source model. Severity is used only to compute the single final verdict.
+
+Do not write the exploration process, praise, first-person retrospectives, or "what else should I do". With no substantive problem, `New Findings and Recommendations`
+is strictly `None.`; candidates tried but not upheld enter at most the file-only `Areas Explored This Round`.
+
+The sync list usually carries wording drift; dimension 6 `XS` / `S` out-of-goal code slices are an explicit exception. The "other" dimension still
+must satisfy formal goal relevance and materiality admission and cannot shelter implementation details, style nits, or candidates excluded by other rules.
+
+The full prior-round reconciliation table stays in `review.md` as the audit record; chat shows only the one-sentence summary generated by the renderer.
+`Areas Explored This Round` likewise serves only later reviewers and does not enter chat. Other sections are preserved verbatim.
+
+## The renderer enforces the output protocol
+
+The agent's responsibility ends at writing a legal, complete `review.md`. The chat body is validated and deterministically generated by
+`cli_extensions/review_artifact.py render-response`:
+
+- validates the title, fixed sections, order, ledger, and verdict;
+- removes the file-only `Areas Explored This Round`;
+- condenses the full prior-round reconciliation table into its existing summary;
+- preserves all other content verbatim.
+
+So the skill no longer asks the model to hand-execute the same "output discipline". The final reply returns the renderer output verbatim.
+
+## Target artifact handoff
+
+Keep forge's exact `temp/review-pr/<branch-slug>/.locked-goal`, `.locked-non-goals` and
+`.locked-origin` handoff; review-pr does not create, move or reinterpret those locks. Its prologue
+uses shared `require_ignored_artifacts(repo, paths)` on the output root and lock paths before any
+round writes. Unignored or tracked state is a configuration failure, with existing locks preserved.
+The caller configures the target's ignore policy; this skill never edits it or invents a second path.

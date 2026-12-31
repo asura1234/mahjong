@@ -50,8 +50,10 @@ def outside_fence_lines(text: str, path: Path | None = None) -> list[tuple[int, 
 
 
 _LIST_MARKER_RE = re.compile(r"^[ \t]*[-*+][ \t]+", re.MULTILINE)
-# Preserve layout-insensitive comparison for scripts without inter-word spaces.
+# CJK ideographs and kana. A line break between these characters is not a word boundary.
 _CJK = "\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff"
+# Full-width punctuation: \u3002\u3001\uff1b\uff1a\uff01\uff1f\uff08\uff09\u300c\u300d\u300e\u300f etc. They carry their own typographic spacing, so
+# adjacent whitespace never carries information.
 _CJK_PUNCT = "\u3000-\u303f\uff01-\uff60\uffe0-\uffe6"
 _CJK_ANY = _CJK + _CJK_PUNCT
 _CJK_LINE_JOIN_RE = re.compile(rf"(?<=[{_CJK_ANY}])\s+(?=[{_CJK_ANY}])|(?<=[{_CJK_PUNCT}])\s+|\s+(?=[{_CJK_PUNCT}])")
@@ -65,7 +67,37 @@ _BACKTICK_SPAN_RE = re.compile(r"(?<!`)(`+)(?s:.*?)(?<!`)\1(?!`)")
 
 
 def _normalized_for_comparison(value: str) -> str:
-    """Ignore prose layout and list markers, preserving wording and literal whitespace."""
+    """
+    The relaxed form used when comparing header values across lanes: erase leading list markers and all whitespace differences.
+
+    Used only for **comparison**; it does not change the original text stored in `target` that later
+    rendering and triage cite. The relaxation is deliberately narrow: two lanes each re-serialize the
+    same locked goal, so their line breaks and list markers necessarily differ, but their wording and
+    order do not; two lanes that really wrote different goals are still stopped.
+
+    A line break between CJK characters must collapse to the **empty string**, not a space: Chinese has
+    no inter-word spaces, and the newline between `output options:` and `"Export Timeline Project"` simply does not
+    exist in the other lane's single-line form. Whitespace next to full-width punctuation likewise — one
+    lane splits paragraphs with a bullet list, the other appends the same sentence right after `\u3002`; the
+    only difference is layout. Turning all of it into a space conjured 14 differences between the two
+    lanes of that run, and that is exactly where it got stuck in practice.
+
+    What is still kept is the space between CJK and Latin text (`the spine`): that is a real word
+    boundary, and both lanes write it.
+
+    **Backtick spans are exempt as a whole**: their content is literal — file names, identifiers,
+    commands — and whitespace there is meaningful, not layout. Normalizing indiscriminately would make
+    `` `final cut.fcpxml` `` and `` `finalcut.fcpxml` `` compare equal, silently letting through a real conflict
+    such as "the two lanes locked different artifact names". Prose stays relaxed; literals are compared
+    verbatim.
+
+    Whitespace adjacent to a literal is still treated as layout (see the implementation below):
+    `` episode `X` ``, `` episode`X` `` and a line break at this point are equivalent. Only the whitespace
+    **inside** a literal is preserved. The remaining conservative edge is a line break inside a span —
+    that is judged a conflict; a false positive stops on the spot, visibly and fixably, whereas a false
+    negative silently accepts two different goals, and the locked goal is precisely the authority of
+    the GOAL & SCOPE GATE.
+    """
     segments = _split_literals(value)
     rendered: list[str] = []
     for index, (is_literal, text) in enumerate(segments):
@@ -73,7 +105,11 @@ def _normalized_for_comparison(value: str) -> str:
             rendered.append(text)
             continue
         prose = _normalize_prose(text)
-        # Ignore layout around code spans. Preserve the exact text inside them.
+        # Whitespace next to a literal is only layout: the same sentence may be written in another
+        # lane as `` episode `X` ``, `` episode`X` `` or broken across lines here. All three must normalize to the
+        # same form. This step cannot be left to `_CJK_LINE_JOIN_RE` — its lookarounds need characters
+        # on both sides of the break, and the character on the slice-boundary side belongs to the
+        # adjacent segment, so it cannot match.
         if index > 0:
             prose = prose.lstrip()
         if index < len(segments) - 1:

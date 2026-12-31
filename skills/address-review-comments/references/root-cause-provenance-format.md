@@ -1,54 +1,11 @@
 # Canonical root provenance
 
-The author serializes the decisions from Pass 3 using the claim IDs and
-source assertions from Pass 1. Each entry in `canonical-claims.json` has
-exactly three fields. The array may be empty.
+The address-review-comments skill owns this mapping. It serializes main's existing canonical root decisions after PASS 1 deduplication and PASS 3 adjudication. It never adds ratings, performs another deduplication, or changes an outcome.
 
-```json
-[
-  {"claim_id":"C1","outcome":"APPLY","sources":["rules@1:2"]},
-  {"claim_id":"C2","outcome":"FLAG","sources":[]}
-]
-```
+The source JSON is an array of objects with exactly `claim_id`, `outcome`, and `sources`. Copy IDs and outcomes from the canonical triage; copy source assertions from sanitized review provenance. Outcomes are APPLY/REJECT/FLAG/WITHDRAWN. Empty sources mean unavailable reviewer attribution; never invent one. Sync-only wording corrections are not additional substantive bug roots.
 
-Allowed outcomes are `APPLY`, `REJECT`, `FLAG` and `WITHDRAWN`. Each claim ID
-must begin a top-level item such as `- C1 — ...` in the corresponding triage
-section. Use `## WITHDRAWN` only for a recorded withdrawal. HOUSEKEEPING
-records internal consolidation. Sync-only wording corrections do not create
-additional substantive roots. Never assign ratings or deduplicate again.
+A reviewer source is `lane@round:finding-id`. A runner source is `run@relative-report.json#exact-failing-test-id`. Scope comes from the adjudication's existing scope header. The consumer must verify referenced evidence and omit ambiguous links. A withdrawal serializes an existing withdrawal, not a new author rating.
 
-Use `lane@round:finding-id` for attributable reviewer assertions and
-`run@relative-report.json#exact-failing-test-id` for runner evidence.
-Omit ambiguous links and use an empty array when attribution is unavailable.
-Never manufacture a finding ID or round for free-form input.
+Run `python3 <skill>/scripts/root_provenance.py --claims <canonical-claims.json> --triage <triage.md> --output <provenance.md>`. The input triage's existing outcome section must contain each claim ID as a top-level item. Append the emitted block unchanged to triage.md. The deterministic projector rejects duplicate claims/sources, unknown fields, unknown outcomes, and outcome disagreement. Main still owns all grouping and dispositions.
 
-Run from the repository root. For a chunk append
-`--scope <FILE_LIST|chunk.json>` with the same manifest used during preparation.
-The ledger starts with `**Mode**: pr` followed by
-`**Scope Hash**: <SCOPE_HASH>` for a chunk. Omit the scope header and argument
-for branch and plan runs.
-
-```sh
-python3 "$SKILL_DIR/scripts/root_provenance.py" \
-  --claims "$RUN_ROOT/canonical-claims.json" --triage "$RUN_ROOT/triage.md" \
-  --output "$RUN_ROOT/provenance.md"
-```
-
-Stop on invalid fields, duplicate IDs or sources, unknown outcomes,
-disagreement with triage or scope mismatch. Append the generated block
-unchanged. The example above produces this block.
-
-```markdown
-## Root cause provenance
-
-| claim_id | outcome | sources |
-|---|---|---|
-| C1 | APPLY | ["rules@1:2"] |
-| C2 | FLAG | [] |
-```
-
-Use `parse_provenance(text)` to validate and read the table. It returns
-`None` when absent. JSON source cells preserve opaque test IDs with commas
-or escaped pipes. The reader also accepts older comma-separated cells.
-Use `provenance_scope(text)` to obtain the adjudication namespace. Verify
-each linked source against that namespace before using it.
+The public consumer API is `parse_provenance(text)`. It validates the owning section and returns canonical claim objects, or None when absent. Its public `provenance_scope(text)` accessor reads and validates the existing scoped-adjudication header; consumers use that namespace when resolving source assertions. The section has `claim_id | outcome | sources` columns under `## Root cause provenance`. The projector emits sources as a JSON array, preserving opaque failing IDs containing commas or pipes. Existing comma-separated source cells remain readable. No consumer defines another version of this contract.

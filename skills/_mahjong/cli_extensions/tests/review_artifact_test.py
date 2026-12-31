@@ -1,169 +1,441 @@
-"""Exercise the documented English templates and both sides of the chunk boundary."""
+"""Tests for shared review artifact validation and deterministic chat rendering."""
 
-import hashlib
-import json
-from pathlib import Path
-import re
+from __future__ import annotations
+
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
-
-CLI = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(CLI))
-import review_artifact as artifact
-import review_round_common as rounds
-import review_scope as scopes
+from pathlib import Path
 
 
-class ReviewArtifactTest(unittest.TestCase):
-    def setUp(self):
-        self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
-        self.path = self.root / "review.md"
-        self.manifest = self.root / "chunk.json"
-        self.manifest.write_text('{"files":["scoring.py"],"test_files":["scoring_test.py"]}')
-        self.scope = scopes.load_review_scope(self.manifest, self.root)
-        guide = (CLI.parent / "docs/guides/review-format.md").read_text(encoding="utf-8")
-        self.code, _, self.plan, self.empty, self.finding = re.findall(
-            r"```markdown\n(.*?)```", guide, re.DOTALL
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "cli_extensions" / "review_artifact.py"
+
+
+def _previous_round(round_number: int) -> str:
+    if round_number == 1:
+        return "None."
+    return """| # | Source | Issue | Status | Evidence / Resolution |
+|---|------|------|----------|-------------|
+| 1 | R1-1 | previous issue | satisfactory | fixed |
+
+> Summary: R1-1 satisfactory."""
+
+
+EMPTY_PREVIOUS_ROUND = """| # | Source | Issue | Status | Evidence / Resolution |
+|---|------|------|----------|-------------|
+
+> Summary: No previous findings to reconcile."""
+
+
+def _plan_review(round_number: int = 2) -> str:
+    return f"""# Review Round {round_number} — Plan Review
+
+**Plan**: docs/plans/demo.md
+**Reviewer**: default
+**Posture**: standard
+**Date**: 2026-07-23
+
+## Previous Findings Reconciliation
+
+{_previous_round(round_number)}
+
+## New Findings and Recommendations
+
+### 1. PLAN_FINDING
+- **Location**: plan location
+- **Observation**: plan observation
+- **Evidence**: plan evidence
+- **Impact**: plan impact
+- **Possible Fix / Options**: plan fix
+
+## Sync Checklist (CONSISTENCY drift, non-blocking)
+
+- PLAN_SYNC
+
+## Areas Explored This Round
+
+- PLAN_EXPLORATION_NOISE
+
+## Plan Readiness
+
+- **Verdict**: Not Ready
+- **Suggested Status**: review-plan-in-progress
+- **Convergence Trend**: R1 1 → R2 1
+"""
+
+
+def _pr_review(round_number: int = 2) -> str:
+    return f"""# Review Round {round_number} — Code Review
+
+**Branch**: feature/demo @ abc1234
+**Base**: origin/master @ def5678
+**Plan (if any)**: docs/plans/demo.md
+**Locked Goal**: Fix only the demo behavior.
+**Reviewer**: default
+**Posture**: standard
+**Date**: 2026-07-23
+
+## Previous Findings Reconciliation
+
+{_previous_round(round_number)}
+
+## New Findings and Recommendations
+
+### 1. PR_FINDING
+- **Location**: src/demo.py:1
+- **Dimension**: 4. Correctness
+- **Observation**: PR_OBSERVATION
+- **Evidence**: PR_EVIDENCE
+- **Impact**: PR_IMPACT
+- **Possible Fix**: PR_FIX
+
+```text
+## Areas Explored This Round
+FENCED_HEADING_MUST_SURVIVE
+```
+
+## Sync Checklist (CONSISTENCY drift, non-blocking)
+
+- PR_SYNC
+
+## Areas Explored This Round
+
+- PR_EXPLORATION_NOISE
+
+## Code Readiness
+
+- **Verdict**: Not Ready
+- **Convergence Trend**: R1 1 → R2 1
+"""
+
+
+def _run_cli(review: Path, output: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [
+            sys.executable,
+            str(SCRIPT),
+            "render-response",
+            "--review-file",
+            str(review),
+            "--output",
+            str(output),
+        ],
+        capture_output=True,
+        text=True,
+    )
+
+
+def _write(path: Path, content: str) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+    return path
+
+
+class _TempDirTestCase(unittest.TestCase):
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def tmp_path(self, name: str) -> Path:
+        path = self.root / name
+        path.mkdir()
+        return path
+
+
+class DeterministicRenderingTests(_TempDirTestCase):
+    def test_all_modes_preserve_developer_context_and_collapse_only_bookkeeping(self) -> None:
+        cases = [
+            (
+                "plan",
+                _plan_review(),
+                "**Plan**: docs/plans/demo.md",
+                "PLAN_FINDING",
+                "PLAN_SYNC",
+                "- **Verdict**: Not Ready",
+            ),
+            (
+                "pr",
+                _pr_review(),
+                "**Plan (if any)**: docs/plans/demo.md",
+                "PR_FINDING",
+                "PR_SYNC",
+                "- **Verdict**: Not Ready",
+            ),
+        ]
+        for name, content, context, finding, sync, verdict in cases:
+            with self.subTest(mode=name):
+                review = _write(self.tmp_path(name) / "round-02" / "review.md", content)
+                output = review.with_name("chat-response.md")
+
+                result = _run_cli(review, output)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rendered = output.read_text()
+                self.assertEqual(result.stdout, rendered)
+                for expected in (
+                    context,
+                    finding,
+                    sync,
+                    verdict,
+                    "> Summary: R1-1 satisfactory.",
+                ):
+                    self.assertIn(expected, rendered)
+                self.assertNotIn("| R1-1 |", rendered)
+                self.assertNotIn("previous issue", rendered)
+                self.assertNotIn("EXPLORATION_NOISE", rendered)
+
+    def test_pr_round_two_matches_exact_golden_response(self) -> None:
+        review = _write(self.root / "round-02" / "review.md", _pr_review())
+        output = review.with_name("chat-response.md")
+
+        result = _run_cli(review, output)
+
+        expected = """# Review Round 2 — Code Review
+
+**Branch**: feature/demo @ abc1234
+**Base**: origin/master @ def5678
+**Plan (if any)**: docs/plans/demo.md
+**Locked Goal**: Fix only the demo behavior.
+**Reviewer**: default
+**Posture**: standard
+**Date**: 2026-07-23
+
+## Previous Findings Reconciliation
+
+> Summary: R1-1 satisfactory.
+
+## New Findings and Recommendations
+
+### 1. PR_FINDING
+- **Location**: src/demo.py:1
+- **Dimension**: 4. Correctness
+- **Observation**: PR_OBSERVATION
+- **Evidence**: PR_EVIDENCE
+- **Impact**: PR_IMPACT
+- **Possible Fix**: PR_FIX
+
+```text
+## Areas Explored This Round
+FENCED_HEADING_MUST_SURVIVE
+```
+
+## Sync Checklist (CONSISTENCY drift, non-blocking)
+
+- PR_SYNC
+
+## Code Readiness
+
+- **Verdict**: Not Ready
+- **Convergence Trend**: R1 1 → R2 1
+"""
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, expected)
+        self.assertEqual(output.read_text(), expected)
+
+    def test_pr_finding_proof_marks_render_verbatim(self) -> None:
+        for name, evidence in (
+            (
+                "tui-run",
+                "- **Evidence**: PROVEN: APP-07 step 3 @ temp/review-pr/feature-demo/default/round-02/tui/run/report.md"
+                " — expected the draft kept, saw an empty composer",
+            ),
+            ("unproven", "- **Evidence**: UNPROVEN"),
+        ):
+            with self.subTest(evidence=name):
+                review = _write(
+                    self.tmp_path(name) / "round-02" / "review.md",
+                    _pr_review().replace("- **Evidence**: PR_EVIDENCE", evidence),
+                )
+                output = review.with_name("chat-response.md")
+
+                result = _run_cli(review, output)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(evidence, result.stdout)
+
+    def test_pr_split_abandon_verdict_survives_rendering(self) -> None:
+        verdict = "- **Verdict**: Abandon (dimension 6: multi-purpose, split with split-pr)"
+        review = _write(
+            self.root / "round-02" / "review.md",
+            _pr_review().replace("- **Verdict**: Not Ready", verdict),
         )
-        self.scoped = self.code.replace(
-            "**Reviewer**:",
-            f"**Scope Hash**: {self.scope.scope_hash}\n**Scope File**: scope.json\n**Reviewer**:",
+        output = review.with_name("chat-response.md")
+
+        result = _run_cli(review, output)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(verdict, output.read_text())
+
+    def test_round_one_keeps_canonical_no_previous_findings(self) -> None:
+        review = _write(self.root / "round-01" / "review.md", _plan_review(1))
+        output = review.with_name("chat-response.md")
+
+        result = _run_cli(review, output)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        rendered = output.read_text()
+        self.assertIn("## Previous Findings Reconciliation\n\nNone.\n\n## New Findings and Recommendations", rendered)
+        self.assertNotIn("PLAN_EXPLORATION_NOISE", rendered)
+
+    def test_round_two_empty_previous_ledger_is_valid_for_all_modes(self) -> None:
+        for name, content in (("plan", _plan_review()), ("pr", _pr_review())):
+            with self.subTest(mode=name):
+                review = _write(
+                    self.tmp_path(name) / "round-02" / "review.md",
+                    content.replace(_previous_round(2), EMPTY_PREVIOUS_ROUND),
+                )
+                output = review.with_name("chat-response.md")
+
+                result = _run_cli(review, output)
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                rendered = output.read_text()
+                self.assertIn("> Summary: No previous findings to reconcile.", rendered)
+                self.assertNotIn("| # | Source |", rendered)
+
+
+class RenderFailureTests(_TempDirTestCase):
+    def test_empty_previous_ledger_rejects_nonempty_summary(self) -> None:
+        contradictory_ledger = EMPTY_PREVIOUS_ROUND.replace(
+            "> Summary: No previous findings to reconcile.",
+            "> Summary: R1-1 satisfactory.",
         )
+        for name, content in (("plan", _plan_review()), ("pr", _pr_review())):
+            with self.subTest(mode=name):
+                review = _write(
+                    self.tmp_path(name) / "round-02" / "review.md",
+                    content.replace(_previous_round(2), contradictory_ledger),
+                )
+                output = review.with_name("chat-response.md")
 
-    def parse(self, text):
-        self.path.write_text(text, encoding="utf-8")
-        return artifact.parse_review_artifact(self.path)
+                result = _run_cli(review, output)
 
-    def render(self, output, scope):
-        return subprocess.run(
-            [sys.executable, str(CLI / "review_artifact.py"), "render-response",
-             "--review-file", str(self.path), "--scope", str(scope), "--output", str(output)],
-            cwd=self.root, text=True, capture_output=True,
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("empty reconciliation table", result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_nonempty_previous_ledger_rejects_empty_summary(self) -> None:
+        for name, content in (("plan", _plan_review()), ("pr", _pr_review())):
+            with self.subTest(mode=name):
+                review = _write(
+                    self.tmp_path(name) / "round-02" / "review.md",
+                    content.replace(
+                        "> Summary: R1-1 satisfactory.",
+                        "> Summary: No previous findings to reconcile.",
+                    ),
+                )
+                output = review.with_name("chat-response.md")
+
+                result = _run_cli(review, output)
+
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("nonempty reconciliation table", result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_invalid_or_truncated_artifact_fails_without_overwriting_output(self) -> None:
+        cases = [
+            (
+                lambda text: text.replace(
+                    "\n> Summary: R1-1 satisfactory.\n",
+                    "\n",
+                ),
+                "summary",
+            ),
+            (
+                lambda text: text.replace(
+                    "> Summary: R1-1 satisfactory.",
+                    "> Summary: R1-1 satisfactory.\n\n> Summary: duplicate.",
+                ),
+                "summary",
+            ),
+            (
+                lambda text: text.replace("- **Verdict**: Not Ready", ""),
+                "final verdict",
+            ),
+            (
+                lambda text: text.replace(
+                    "## Areas Explored This Round\n\n- PR_EXPLORATION_NOISE\n\n",
+                    "",
+                ),
+                "required section",
+            ),
+        ]
+        for index, (mutation, match) in enumerate(cases):
+            with self.subTest(case=index):
+                review = _write(
+                    self.tmp_path(f"case-{index}") / "round-02" / "review.md",
+                    mutation(_pr_review()),
+                )
+                output = review.with_name("chat-response.md")
+                output.write_text("KEEP\n")
+
+                result = _run_cli(review, output)
+
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(match, result.stderr)
+                self.assertEqual(output.read_text(), "KEEP\n")
+
+    def test_output_cannot_overwrite_review_artifact(self) -> None:
+        review = _write(self.root / "round-02" / "review.md", _pr_review())
+
+        result = _run_cli(review, review)
+
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("must not overwrite", result.stderr)
+        self.assertEqual(review.read_text(), _pr_review())
+
+    def test_malformed_previous_ledger_fails_without_hiding_it(self) -> None:
+        cases = [
+            (
+                "| # | Source | Issue | Status | Evidence / Resolution |",
+                "| # | malformed |",
+                "header",
+            ),
+            (
+                "|---|------|------|----------|-------------|",
+                "|---|---|",
+                "separator",
+            ),
+            (
+                "| 1 | R1-1 | previous issue | satisfactory | fixed |",
+                "| 1 | R1-1 | previous issue | unknown | fixed |",
+                "status",
+            ),
+            (
+                "| 1 | R1-1 | previous issue | satisfactory | fixed |",
+                "| 1 | R1-1 | previous issue | satisfactory |",
+                "column count",
+            ),
+        ]
+        for index, (old, new, match) in enumerate(cases):
+            with self.subTest(case=index):
+                review = _write(
+                    self.tmp_path(f"case-{index}") / "round-02" / "review.md",
+                    _pr_review().replace(old, new),
+                )
+                output = review.with_name("chat-response.md")
+
+                result = _run_cli(review, output)
+
+                self.assertEqual(result.returncode, 2)
+                self.assertIn(match, result.stderr)
+                self.assertFalse(output.exists())
+
+    def test_escaped_pipe_in_previous_ledger_cell_is_not_a_column(self) -> None:
+        review = _write(
+            self.root / "round-02" / "review.md",
+            _pr_review().replace("fixed |", r"`plan\|pr` fixed |"),
         )
+        output = review.with_name("chat-response.md")
 
-    def test_cli_preserves_scope_and_rejects_mismatch_before_writing(self):
-        output = self.root / "chat-response.md"
-        self.parse(self.scoped)
-        run = self.render(output, self.manifest)
-        self.assertEqual(run.returncode, 0, run.stderr)
-        expected = re.sub(r"## Areas Explored This Round.*?(?=## Code Readiness)", "", self.scoped, flags=re.S)
-        self.assertEqual(run.stdout, expected)
-        self.assertEqual(output.read_bytes(), expected.encode())
-        self.manifest.write_text('{"files":["scoring.py"],"test_files":[]}')
-        failure = self.render(output, self.manifest)
-        self.assertEqual(failure.returncode, 2)
-        self.assertIn("Scope Hash", failure.stderr)
-        self.assertEqual(output.read_bytes(), expected.encode())
+        result = _run_cli(review, output)
 
-    def test_round_two_summarizes_previous_findings_and_preserves_proof(self):
-        for template, mode in [(self.code, "pr"), (self.plan, "plan")]:
-            second = template.replace("Round 1", "Round 2").replace("None.", self.empty.strip(), 1)
-            review = self.parse(second)
-            self.assertEqual(review.mode, mode)
-            self.assertEqual(review.previous_summary, artifact.EMPTY_PREVIOUS_SUMMARY)
-            self.assertNotIn("| Source |", artifact.render_chat_response(review))
-        row = "| 1 | R1-2 | Score | disputed | see new finding 1 |\n"
-        table = self.empty.split("> Summary:")[0] + row + "\n> Summary: R1-2 disputed, see new finding 1."
-        text = self.code.replace("Round 1", "Round 2").replace("None.", table, 1)
-        text = text.replace("None.", self.finding.strip(), 1).replace("Verdict**: Ready", "Verdict**: Not Ready")
-        review = self.parse(text)
-        self.assertEqual(review.finding_ids, ("1",))
-        self.assertEqual(review.verdict, "Not Ready")
-        response = artifact.render_chat_response(review)
-        self.assertIn("PROVEN: test_winning_hand", response)
-        self.assertNotIn(row, response)
-        self.assertIn(review.previous_summary, response)
-        with self.assertRaises(artifact.ReviewArtifactError):
-            self.parse(text.replace("| disputed |", "| unknown |"))
+        self.assertEqual(result.returncode, 0)
+        self.assertIn("> Summary: R1-1 satisfactory.", output.read_text())
 
-    def test_mixed_scopes_and_incomplete_scope_headers_fail(self):
-        branch = self.parse(self.code.replace("rules", "branch"))
-        chunk = self.parse(self.scoped)
-        other = self.parse(self.scoped.replace("rules", "other").replace(self.scope.scope_hash, "0" * 64))
-        for pair in [(branch, chunk), (chunk, branch), (chunk, other), (chunk, chunk)]:
-            with self.assertRaises(artifact.ReviewArtifactError):
-                artifact.validate_compatible(pair)
-        for invalid in [
-            self.scoped.replace("**Scope File**: scope.json\n", ""),
-            self.scoped.replace(self.scope.scope_hash, "bad"),
-            self.code.replace("**Verdict**: Ready", "**Verdict**: Unknown"),
-            self.plan.replace("**Reviewer**:", "**Scope File**: scope.json\n**Reviewer**:"),
-        ]:
-            with self.assertRaises(artifact.ReviewArtifactError):
-                self.parse(invalid)
 
-    def test_locked_goal_keeps_literals_but_allows_wrapping_between_lanes(self):
-        text = self.code.replace("winning hand.", "winning `a  b` hand.")
-        first = self.parse(text)
-        wrapped = text.replace("rules", "other").replace("Score a", "Score\n- a")
-        artifact.validate_compatible([first, self.parse(wrapped)])
-        with self.assertRaises(artifact.ReviewArtifactError):
-            artifact.validate_compatible([first, self.parse(wrapped.replace("a  b", "a b"))])
-
-    def test_file_list_and_json_share_one_canonical_hash(self):
-        expected = b'{"files":["scoring.py","scoring_test.py"],"test_files":["scoring_test.py"]}'
-        self.assertEqual(self.scope.scope_hash, hashlib.sha256(expected).hexdigest())
-        for text in [
-            f"# files\nscoring_test.py\n./scoring.py\n{self.root}/scoring.py\n",
-            '["scoring_test.py","scoring.py"]',
-        ]:
-            self.manifest.write_text(text)
-            self.assertEqual(scopes.load_review_scope(self.manifest, self.root), self.scope)
-            self.parse(self.scoped)
-            self.assertEqual(self.render(self.root / "response.md", self.manifest).returncode, 0)
-        self.scope.write(self.manifest)
-        self.assertEqual(scopes.load_review_scope(self.manifest, self.root), self.scope)
-
-    def test_scope_excludes_unsafe_paths_and_production_writes(self):
-        (self.root / "linked").symlink_to(self.root)
-        for name in ["../x", ".git/config", "docs/plans/x", "temp/x", "linked/x", "x,y"]:
-            self.manifest.write_text(name)
-            with self.subTest(name=name), self.assertRaises(scopes.ReviewScopeError):
-                scopes.load_review_scope(self.manifest, self.root)
-        self.manifest.write_text('{"files":["scoring.py"],"test_files":["scoring.py"]}')
-        with self.assertRaises(scopes.ReviewScopeError):
-            scopes.load_review_scope(self.manifest, self.root)
-
-    def test_snapshots_use_only_pinned_files_and_validate_history(self):
-        def git(*args):
-            return subprocess.check_output(["git", *args], cwd=self.root, text=True).strip()
-
-        git("init", "-q", "-b", "feature")
-        source = self.root / "scoring.py"
-        source.write_text("old\n")
-        (self.root / "unrelated").write_text("outside\n")
-        git("add", "scoring.py", "unrelated")
-        git("-c", "user.name=Test", "-c", "user.email=t@example.test", "commit", "-qm", "initial")
-        head = git("rev-parse", "HEAD")
-        source.write_text("changed\n")
-        (self.root / "scoring_test.py").write_text("uncommitted probe\n")
-        before = scopes.snapshot_scope(self.scope, self.root, head)
-        self.assertIsNone(before["files"]["scoring_test.py"])
-        self.assertEqual(before["files"]["scoring.py"]["text"], "old\n")
-        self.assertNotIn("unrelated", before["files"])
-        git("-c", "user.name=Test", "-c", "user.email=t@example.test", "commit", "-qam", "change")
-        after = scopes.snapshot_scope(self.scope, self.root, git("rev-parse", "HEAD"))
-        self.assertIn("-old\n+changed\n", scopes.scope_patch(before, after))
-        snapshot = self.root / "scope-snapshot.json"
-        snapshot.write_text(json.dumps(before))
-        self.assertEqual(scopes.load_scope_snapshot(snapshot, self.scope), before)
-        before["files"]["unrelated"] = None
-        snapshot.write_text(json.dumps(before))
-        with self.assertRaises(scopes.ReviewScopeError):
-            scopes.load_scope_snapshot(snapshot, self.scope)
-
-    def test_triage_discovery_stays_in_the_requested_mode_and_namespace(self):
-        namespace = "feature/scopes/" + self.scope.scope_hash
-        root = self.root / "temp/address-review-comments"
-        for key, mode in [("feature", "pr"), (namespace, "pr"), (namespace, "plan"),
-                          ("feature/scopes/" + "0" * 64, "pr"), ("__task__", "pr")]:
-            path = root / key / mode / "triage.md"
-            path.parent.mkdir(parents=True)
-            path.write_text(f"**Mode**: {mode}\n")
-        with patch.object(rounds, "REPO_ROOT", self.root):
-            self.assertEqual(rounds.triage_ledgers(namespace, "pr"), [root / namespace / "pr/triage.md"])
-            self.assertEqual(rounds.triage_ledgers("feature", "pr"), [root / "feature/pr/triage.md"])
-            self.assertEqual(rounds.triage_ledgers("__task__", "pr"), [])
+if __name__ == "__main__":
+    unittest.main()

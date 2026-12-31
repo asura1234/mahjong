@@ -1,51 +1,64 @@
-"""Loading and scope contracts for the review-pr entrypoint and its full-round helper."""
+"""Contracts for loading the review workflows after splitting their entrypoints."""
 
 import re
 import unittest
 from pathlib import Path
 
 
-SKILL = Path(__file__).resolve().parents[2]
+SKILLS = Path(__file__).resolve().parents[4] / "skills"
+WORKFLOWS = (
+    ("address-review-comments", "github_lane.md"),
+    ("review-pr", "full_review.md"),
+)
 
 
 class WorkflowModulesTests(unittest.TestCase):
-    def test_entrypoint_fits_cap_and_requires_full_review_helper(self) -> None:
-        entrypoint = (SKILL / "SKILL.md").read_text(encoding="utf-8")
-        self.assertLessEqual(len(entrypoint.splitlines()), 250)
-        self.assertIn("Read($SKILL_DIR/../review-pr/scripts/full_review.md) completely", entrypoint)
+    def test_entrypoints_fit_cap_and_require_their_helper(self) -> None:
+        for skill, helper in WORKFLOWS:
+            with self.subTest(skill=skill):
+                entrypoint = (SKILLS / skill / "SKILL.md").read_text(encoding="utf-8")
+                self.assertLessEqual(len(entrypoint.splitlines()), 250)
+                command = f"Read($SKILL_DIR/../{skill}/scripts/{helper}) completely" if skill == "review-pr" else f"Read(<skill_dir>/scripts/{helper}) completely"
+                self.assertIn(command, entrypoint)
 
-    def test_helper_loads_only_in_full_mode(self) -> None:
-        reviewer = (SKILL / "SKILL.md").read_text(encoding="utf-8")
-        helper = "Read($SKILL_DIR/../review-pr/scripts/full_review.md)"
-        self.assertEqual(reviewer.count(helper), 1)
-        self.assertIn(f"IF MODE == full:\n  {helper} completely", reviewer)
-        self.assertLess(reviewer.index("1. VERIFICATION BOUNDARY"), reviewer.index(helper))
+    def test_helpers_load_only_in_their_original_modes(self) -> None:
+        author = (SKILLS / "address-review-comments/SKILL.md").read_text(encoding="utf-8")
+        reviewer = (SKILLS / "review-pr/SKILL.md").read_text(encoding="utf-8")
+        self.assertRegex(
+            author,
+            r"IF mode == pr AND no --scope AND no explicit --review-file / --free-form-file:\n"
+            r"  Read\(<skill_dir>/scripts/github_lane.md\) completely",
+        )
+        self.assertRegex(
+            reviewer,
+            r"IF MODE == full:\n  Read\(\$SKILL_DIR/../review-pr/scripts/full_review.md\) completely",
+        )
+        self.assertLess(reviewer.index("1. VERIFICATION BOUNDARY"), reviewer.index("Read($SKILL_DIR/../review-pr/scripts/full_review.md)"))
         self.assertIn("6. MODE = incremental", reviewer)
         self.assertIn("CLOSED WORLD:", reviewer)
         self.assertIn("8. DETERMINISTIC RESPONSE GATE", reviewer)
 
-    def test_local_links_resolve_in_the_installed_layout(self) -> None:
-        for path in (SKILL / "SKILL.md", SKILL / "guide.md", SKILL / "scripts/full_review.md"):
-            links = re.findall(r"\[[^\]]+\]\(([^)]+)\)", path.read_text(encoding="utf-8"))
-            self.assertTrue(links)
-            for link in links:
-                self.assertTrue((path.parent / link.split("#")[0]).is_file(), f"{path}: {link}")
+    def test_helper_links_resolve_from_their_new_directory(self) -> None:
+        for skill, helper in WORKFLOWS:
+            path = SKILLS / skill / "scripts" / helper
+            with self.subTest(skill=skill):
+                text = path.read_text(encoding="utf-8")
+                links = re.findall(r"\[[^\]]+\]\(([^)]+)\)", text)
+                self.assertTrue(links)
+                for link in links:
+                    self.assertTrue((path.parent / link).is_file(), f"{path}: {link}")
 
-    def test_scope_identity_and_probe_permissions_reach_the_response_gate(self) -> None:
-        for path in (SKILL / "SKILL.md", SKILL / "guide.md"):
-            text = path.read_text(encoding="utf-8")
-            with self.subTest(path=path):
-                self.assertIn("--scope <FILE_LIST|chunk.json>", text)
-                self.assertIn("temp/review-pr/<branch_slug>/scopes/<SCOPE_HASH>/<reviewer>/", text)
-                self.assertIn("SCOPE_SNAPSHOT", text)
-                self.assertIn("SCOPE_TEST_FILES", text)
-                self.assertIn('--scope "$SCOPE_FILE"', text)
-        reviewer = (SKILL / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("**Scope Hash**: <SCOPE_HASH>\n    **Scope File**: <SCOPE_FILE>", reviewer)
-        self.assertIn("SCOPE_TEST_FILES=none means no test writes", reviewer)
+    def test_github_helper_keeps_early_returns_and_explicit_input_binding(self) -> None:
+        text = (SKILLS / "address-review-comments/scripts/github_lane.md").read_text(encoding="utf-8")
+        for status in ("head-moved", "no-comments"):
+            self.assertLess(text.index(f"IF `status == {status}`:"), text.index("IF `roundIsCurrentHead == false`"))
+        self.assertIn("0 claims, no triage written, no ledger posted", text)
+        self.assertIn("IF `cleanReviewAtHead == true`:", text)
+        self.assertIn("IF `reviewExists == false`:", text)
+        self.assertIn("`<roundDir>/review.md` as the **sole** `--review-file`", text)
 
     def test_full_review_helper_keeps_probe_and_delegation_boundaries(self) -> None:
-        text = (SKILL / "scripts/full_review.md").read_text(encoding="utf-8")
+        text = (SKILLS / "review-pr/scripts/full_review.md").read_text(encoding="utf-8")
         self.assertIn("Only dimensions 2 / 3 / 7 write and run red probes, restricted to SCOPE_TEST_FILES", text)
         self.assertIn("obey §1 VERIFICATION BOUNDARY", text)
         self.assertIn("**You must also dispatch one fresh-eyes subagent**", text)

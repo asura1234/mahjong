@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 SCRIPTS = Path(__file__).resolve().parents[1]
+SKILLS = SCRIPTS.parents[1]
 ENV = {
     **os.environ,
     'GIT_CONFIG_COUNT': '3',
@@ -98,20 +99,20 @@ class RepositoryPolicyPortabilityTest(unittest.TestCase):
         # .git/worktrees/wt/modules/child and with it the only copy of local_only.
         self.assertNotEqual(run.returncode, 0, 'unpushed child commit not reported: ' + run.stdout)
 
-    def test_context_preserves_untracked_plan_in_new_directory(self):
+    def test_review_plan_discovers_new_plan_in_new_untracked_plans_directory(self):
         repo = self.published_repo()
         git(repo, 'fetch', '-q', 'origin')
         git(repo, 'symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/main')
         git(repo, 'switch', '-qc', 'feature')
         (repo / 'docs/plans').mkdir(parents=True)
         (repo / 'docs/plans/new plan.md').write_text('# plan\n')
-        plan = repo / 'docs/plans/new plan.md'
-        run = subprocess.run([sys.executable, str(SCRIPTS / 'repository_context.py')],
-                             cwd=plan.parent, env=ENV, text=True, capture_output=True)
+        script = ('import sys,json;sys.path.insert(0,sys.argv[1]);import review_round_support as r;'
+                  'print(json.dumps([str(p) for p in r.detect_branch_plan_docs()]))')
+        run = subprocess.run([sys.executable, '-c', script, str(SKILLS / 'review-plan/scripts')],
+                             cwd=repo, env=ENV, text=True, capture_output=True)
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertEqual(json.loads(run.stdout)['repo'], str(repo))
-        self.assertEqual(plan.read_text(), '# plan\n')
-        self.assertEqual(git(repo, 'ls-files', '--others', '--exclude-standard'), 'docs/plans/new plan.md')
+        self.assertEqual(json.loads(run.stdout), [str(repo / 'docs/plans/new plan.md')])
+
 
 
 if __name__ == '__main__':

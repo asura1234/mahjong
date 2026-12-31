@@ -1,4 +1,8 @@
-"""Resolve review namespaces and validate GitHub lane names and publication inputs."""
+"""The lower layer of github_review_lane: lane identity, credential blocking, gh/git calls.
+
+Split out of github_review_lane.py with the logic unchanged verbatim; the CLI entry point is still
+github_review_lane.py.
+"""
 
 from __future__ import annotations
 
@@ -30,8 +34,8 @@ def safe_lane(lane: str) -> str:
     rejection, no sanitizing -- sanitizing would make the name passed in differ from the name written to disk.
     """
 
-    if not LANE_RE.fullmatch(lane) or lane == "scopes":
-        raise LaneError(f"lane name must be a single [A-Za-z0-9_-] segment: {lane!r}")
+    if not LANE_RE.match(lane):
+        raise LaneError(f"lane name must be a single [A-Za-z0-9_-] segment, rejected: {lane!r}")
     return lane
 
 
@@ -50,7 +54,7 @@ SECRET_RE = re.compile(
     r"|file:/\S*"
     # Block absolute paths **as a whole class**, not by enumerating prefixes. Enumerating `/Users`, `/home` and the
     # like inevitably misses some: `/tmp`, `/private/var`, `/opt`, `/Volumes`, drive-letter paths outside user dirs
-    # are not on the list, and what shows up in ledgers is precisely, and often, temporary test paths like
+    # are not on the list, and what shows up in ledgers is precisely, and often, pytest tmp paths like
     # `/private/var/folders/...`. The ledger should use repo-relative paths (`path:line`) anyway, so "any absolute
     # path" is a safe criterion. The leading negation lets path segments in URLs (`https://host/a/b`) and
     # repo-relative paths through.
@@ -81,40 +85,6 @@ def branch_slug(branch: str) -> str:
     return re.sub(r"[^A-Za-z0-9_-]", "-", branch) if branch else "_detached_"
 
 
-def review_key(branch: str, scope_hash: str | None = None) -> Path:
-    """Keep review discovery and author ledgers in the same namespace."""
-    key = Path(branch_slug(branch))
-    if scope_hash is None:
-        return key
-    if not re.fullmatch(r"[a-f0-9]{64}", scope_hash):
-        raise LaneError("invalid Scope Hash")
-    return key / "scopes" / scope_hash
-
-
-def require_branch_lane(path: Path) -> None:
-    """GitHub replies and completion markers belong to branch reviews only."""
-    parts = path.resolve().parts
-    for index, name in enumerate(parts):
-        if name in ("review-pr", "address-review-comments") and parts[index + 2 : index + 3] == ("scopes",):
-            raise LaneError("GitHub lanes cannot address scoped reviews")
-
-
-def check_run_path(path: Path, repo: Path, scope_hash: str | None) -> None:
-    """Allow standalone exports, but reject writes to a different ledger namespace."""
-    root = repo / "temp" / "address-review-comments"
-    if not path.is_relative_to(root):
-        return
-    parts = path.relative_to(root).parts
-    expected = ("scopes", scope_hash) if scope_hash else ()
-    if (
-        len(parts) != len(expected) + 3
-        or parts[1:-2] != expected
-        or not re.fullmatch(r"\d{8}-\d{6}", parts[-2])
-        or path.resolve() != path
-    ):
-        raise LaneError(f"invalid run directory or scope mismatch: {path}")
-
-
 def local_branch(repo: Path) -> str:
     """Name of the locally checked-out branch. On a detached HEAD there is no lane identity to speak of; reject."""
 
@@ -122,9 +92,9 @@ def local_branch(repo: Path) -> str:
     branch = out.stdout.strip()
     if out.returncode != 0 or not branch:
         raise LaneError(
-            "cannot determine the local branch (detached HEAD?). "
-            "Lane discovery requires a local branch, "
-            "even when the PR supplies headRefName."
+            "cannot get the local branch name (detached HEAD?). Lane directories are based on the local branch. "
+            "Without a branch there is no lane identity. Do not fall back to the PR's headRefName — "
+            "that would write to a location outside the address-review-comments glob"
         )
     return branch
 
@@ -145,5 +115,5 @@ def base_revision(repo: Path, base_ref_name: str) -> tuple[str, str]:
         check=False,
     )
     if done.returncode != 0:
-        raise LaneError(f"cannot resolve base {ref} ({done.stderr.strip()})")
+        raise LaneError(f"cannot resolve base: {ref} ({done.stderr.strip()})")
     return ref, done.stdout.strip()

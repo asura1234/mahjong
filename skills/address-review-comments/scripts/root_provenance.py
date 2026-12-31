@@ -3,7 +3,6 @@
 import argparse
 import json
 import re
-import sys
 from pathlib import Path
 
 OUTCOMES = ("APPLY", "REJECT", "FLAG", "WITHDRAWN")
@@ -107,15 +106,10 @@ def parse_provenance(text):
 
 def provenance_scope(text):
     """Public accessor for the existing scoped-adjudication header."""
-    plain = _plain(text)
-    values = re.findall(r"^\*\*Scope Hash\*\*:(.*)$", plain, re.M)
+    values = re.findall(r"^\*\*Scope Hash\*\*:\s*(.+)$", _plain(text), re.M)
     if not values:
         return None
-    if (
-        len(values) != 1
-        or not re.fullmatch(r"[0-9a-f]{64}", values[0].strip())
-        or "**Scope Hash**:" not in plain.split("\n## ", 1)[0]
-    ):
+    if len(values) != 1 or not re.fullmatch(r"[0-9a-f]{64}", values[0].strip()):
         raise ValueError("invalid adjudication scope header")
     return values[0].strip()
 
@@ -135,34 +129,19 @@ def render_provenance(claims, triage):
 
 
 def main():
-    # Keep the public text readers usable independently of the CLI installation.
-    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "_mahjong"))
-    from cli_extensions.review_artifact import atomic_write
-    from cli_extensions.review_scope import load_review_scope
-    from review_lane_core import LaneError, check_run_path
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--claims", type=Path, required=True)
     parser.add_argument("--triage", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--scope", type=Path, metavar="FILE_LIST|chunk.json")
     args = parser.parse_args()
-    sources = [args.claims, args.triage] + ([args.scope] if args.scope else [])
-    if args.output.resolve() in [source.resolve() for source in sources]:
+    if args.output.resolve() in (args.claims.resolve(), args.triage.resolve()):
         parser.error("output must not overwrite source decisions")
     try:
-        repo = Path.cwd().resolve()
-        triage = args.triage.read_text(encoding="utf-8")
-        expected = load_review_scope(args.scope, repo).scope_hash if args.scope else None
-        if provenance_scope(triage) != expected:
-            raise ValueError("triage Scope Hash must match --scope")
-        if expected and triage.splitlines()[0] != "**Mode**: pr":
-            raise ValueError("--scope requires a PR ledger")
-        for path in (args.claims, args.triage, args.output):
-            check_run_path(path.resolve(), repo, expected)
-        output = render_provenance(json.loads(args.claims.read_text(encoding="utf-8")), triage)
-        atomic_write(args.output, output)
-    except (OSError, ValueError, LaneError) as error:
+        output = render_provenance(
+            json.loads(args.claims.read_text()), args.triage.read_text()
+        )
+        args.output.write_text(output)
+    except (OSError, ValueError) as error:
         parser.exit(1, str(error) + "\n")
 
 

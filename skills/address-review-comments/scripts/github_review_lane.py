@@ -1,5 +1,21 @@
 #!/usr/bin/env python3
-"""Fetch branch review rounds, inspect coverage and publish authorized GitHub decisions."""
+"""The **signal-fetching** and **posting-back** ends for GitHub bot review comments; the transcription in between is
+not here.
+
+This script only does the mechanical, fail-closed parts: pull **two** signal streams (inline comments and review
+bodies), split them into rounds, write the latest round's raw text together with timestamps to disk, and post the
+verdict ledger back to the PR. **Transcribing the raw text into review.md is the agent's job**, written in SKILL.md
+-- transcription requires understanding what each comment is saying, which dimension it falls into, and what the
+evidence is; that is judgment, not string concatenation.
+
+Round identity is taken from the commit the comments are pinned to, with timestamps as a backstop for the
+"re-reviewed on the same commit" case: the anchor is the same but the comments are newer, and judging by the anchor
+alone would misjudge it as "this round has already been fetched".
+
+Subcommands:
+  fetch       --pr N   fetch the latest round's raw comments + timestamps into temp/review-pr/<slug>/github/round-NN/
+  post-triage --pr N   post the triage ledger back to the PR verbatim
+"""
 
 from __future__ import annotations
 
@@ -55,10 +71,12 @@ __all__ = [
 ]
 
 
+
+
 def fetch(pr: str, repo: Path, lane: str) -> dict:
     """Write the latest round's raw comments to disk, and tell the caller whether this round is new.
 
-    Idempotency is judged by **content**, not by anchor: the merge workflow loop calls in every round, and a bot review can
+    Idempotency is judged by **content**, not by anchor: the merge-pr loop calls in every round, and a bot review can
     rerun on the same commit, in which case the anchor is unchanged but the comments are new. Comparing only the
     anchor would treat a new round as already fetched.
     """
@@ -102,7 +120,7 @@ def fetch(pr: str, repo: Path, lane: str) -> dict:
     # A review can give a clean re-review on the current HEAD **without any inline comments**. The inline comment
     # group then still sits on the old anchor, and looking only at `rounds` would conclude "the review hasn't seen
     # this tree" and STOP -- when it clearly has, it just had no remarks. Without this, a clean re-review could
-    # never move the merge workflow forward.
+    # never move merge-pr forward.
     # No need to judge the verdict again here: **a pending body is already an anchor group**, so as long as the
     # current HEAD has a 🟡/🔵/unrecognized review, HEAD is in `rounds`, and the `not any(...)` below is false on
     # its own. The only case that can reach clean is "the reviews on HEAD are all clean verdicts with no remarks

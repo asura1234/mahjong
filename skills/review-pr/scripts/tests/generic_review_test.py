@@ -1,4 +1,5 @@
-"""Run the installed reviewer against an unrelated target repository."""
+"""Read-only review prologues consume the target's default branch and gate policy."""
+import json
 from pathlib import Path
 import subprocess
 import sys
@@ -37,14 +38,8 @@ class GenericReviewTest(unittest.TestCase):
     def git(self, *args):
         return subprocess.check_output(['git', '-C', str(self.repo), *args], text=True).strip()
 
-    def review(self, *args):
-        return subprocess.run(
-            [sys.executable, str(SKILLS / 'review-pr/scripts/review_round.py'), *args],
-            cwd=self.repo, text=True, capture_output=True,
-        )
-
     def test_review_pr_defaults_to_target_trunk_and_preserves_goal_locks(self):
-        run = self.review('--reviewer', 'generic')
+        run = subprocess.run([sys.executable, str(SKILLS / 'review-pr/scripts/review_round.py'), '--reviewer', 'generic'], cwd=self.repo, text=True, capture_output=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
         self.assertIn('BASE=refs/remotes/origin/trunk', run.stdout)
         self.assertEqual((self.locks / '.locked-goal').read_text(), 'Deliver the requested behavior\n')
@@ -53,14 +48,15 @@ class GenericReviewTest(unittest.TestCase):
     def test_review_pr_refuses_unignored_artifact_writes_and_preserves_locks(self):
         (self.repo / '.gitignore').write_text('')
         self.git('commit', '-qam', 'no temp ignore contract')
-        run = self.review('--reviewer', 'unignored')
+        run = subprocess.run([sys.executable, str(SKILLS / 'review-pr/scripts/review_round.py'), '--reviewer', 'unignored'], cwd=self.repo, text=True, capture_output=True)
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertIn('ignored', run.stdout)
         self.assertFalse((self.locks / 'unignored').exists())
         self.assertEqual((self.locks / '.locked-goal').read_text(), 'Deliver the requested behavior\n')
 
     def test_review_pr_rejects_a_docs_plans_only_commit(self):
-        self.git('checkout', '-qb', 'plan-only', 'origin/trunk')
+        self.git('reset', '--hard', 'origin/trunk')
+        self.git('checkout', '-qb', 'plan-only')
         locks = self.repo / 'temp/review-pr/plan-only'
         locks.mkdir(parents=True)
         (locks / '.locked-goal').write_text('Deliver the requested behavior\n')
@@ -69,7 +65,7 @@ class GenericReviewTest(unittest.TestCase):
         (self.repo / 'docs/plans/work.md').write_text('# Plan only\n')
         self.git('add', 'docs/plans/work.md')
         self.git('commit', '-qm', 'plan only')
-        run = self.review('--reviewer', 'plan-only')
+        run = subprocess.run([sys.executable, str(SKILLS / 'review-pr/scripts/review_round.py'), '--reviewer', 'plan-only'], cwd=self.repo, text=True, capture_output=True)
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertNotIn('docs/plans/work.md', run.stdout)
         self.assertFalse((locks / 'plan-only/round-01/diff-snapshot.patch').exists())
@@ -79,76 +75,54 @@ class GenericReviewTest(unittest.TestCase):
         self.git('update-ref', 'refs/remotes/origin/main', base)
         self.git('update-ref', 'refs/remotes/origin/master', self.git('rev-parse', 'HEAD~1'))
         self.git('symbolic-ref', '-d', 'refs/remotes/origin/HEAD')
-        run = self.review('--reviewer', 'stale-default')
+        run = subprocess.run([sys.executable, str(SKILLS / 'review-pr/scripts/review_round.py'), '--reviewer', 'stale-default'], cwd=self.repo, text=True, capture_output=True)
         self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
         self.assertIn('origin default branch unavailable', run.stdout + run.stderr)
         self.assertNotIn('BASE=origin/master', run.stdout)
 
-    def test_explicit_base_works_without_origin_default_and_preserves_pinned_head(self):
-        self.git('symbolic-ref', '-d', 'refs/remotes/origin/HEAD')
-        self.git('config', 'core.abbrev', '4')
-        run = self.review('--base', 'origin/trunk')
+    def test_review_plan_discovery_preserves_spaces_and_dirty_paths(self):
+        self.git('mv', 'docs/plans/work.md', 'docs/plans/space plan.md')
+        self.git('commit', '-qm', 'plan name with spaces')
+        (self.repo / 'docs/plans/dirty plan.md').write_text('# Dirty plan\n')
+        script = "import sys,json;sys.path.insert(0,sys.argv[1]);import review_round_support as r;print(json.dumps([str(p) for p in r.detect_branch_plan_docs()]))"
+        run = subprocess.run([sys.executable, '-c', script, str(SKILLS / 'review-plan/scripts')], cwd=self.repo, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout), [str(self.repo / 'docs/plans/dirty plan.md'), str(self.repo / 'docs/plans/space plan.md')])
+
+    def test_review_plan_discovers_untracked_plan_in_new_nested_directory(self):
+        nested = self.repo / 'docs/plans/new area/new plan.md'
+        nested.parent.mkdir()
+        nested.write_text('# New nested plan\n')
+        script = "import sys,json;sys.path.insert(0,sys.argv[1]);import review_round_support as r;print(json.dumps([str(p) for p in r.detect_branch_plan_docs()]))"
+        run = subprocess.run([sys.executable, '-c', script, str(SKILLS / 'review-plan/scripts')], cwd=self.repo, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout), sorted([str(nested), str(self.repo / 'docs/plans/work.md')]))
+
+    def test_review_plan_discovers_target_plan_without_origin_master(self):
+        script = "import sys,json;sys.path.insert(0,sys.argv[1]);import review_round_support as r;print(json.dumps([str(p) for p in r.detect_branch_plan_docs()]))"
+        run = subprocess.run([sys.executable, '-c', script, str(SKILLS / 'review-plan/scripts')], cwd=self.repo, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout), [str(self.repo / 'docs/plans/work.md')])
+
+    def test_standalone_template_check_uses_the_target_template(self):
+        target = self.repo / 'docs/templates/plan-template.md'
+        target.parent.mkdir(parents=True)
+        target.write_text('## Target-specific section\n')
+        plan = self.repo / 'target-plan.md'
+        plan.write_text('## Target-specific section\n\nVerified target content.\n')
+        run = subprocess.run([sys.executable, str(SKILLS / 'review-plan/scripts/plan_template_check.py'), str(plan)], cwd=self.repo, text=True, capture_output=True)
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn('BASE=origin/trunk @ ' + self.git('rev-parse', '--short=7', 'origin/trunk'), run.stdout)
-        self.assertIn('HEAD=' + self.git('rev-parse', '--short=7', 'HEAD'), run.stdout)
 
-    def test_explicit_plan_preserves_spaces_and_excludes_dirty_plans(self):
-        plan = 'docs/plans/new area/space plan.md'
-        (self.repo / plan).parent.mkdir()
-        (self.repo / plan).write_text(
-            '## Goal\n\nDeliver the requested behavior\n\n## Non-Goals\n\nNone\n'
-        )
-        run = self.review('--plan', plan)
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertIn(f'PLAN={plan}\n', run.stdout)
-        self.assertIn('Uncommitted', run.stdout)
-        snapshot = (self.locks / 'default/round-01/diff-snapshot.patch').read_text()
-        self.assertNotIn('docs/plans/', snapshot)
-        self.assertIn('+two', snapshot)
-
-    def test_mismatched_plan_never_overwrites_a_changed_lock(self):
-        goal = self.locks / '.locked-goal'
-        goal.write_text('Revised goal\n')
-        plan = 'docs/plans/work.md'
-        (self.repo / plan).write_text('## Goal\nDeliver the requested behavior\n## Non-Goals\nNone\n')
-        run = self.review('--plan', plan)
-        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-        self.assertIn('does not match plan', run.stdout)
-        self.assertEqual(goal.read_text(), 'Revised goal\n')
-        self.assertFalse((self.locks / 'default').exists())
-
-    def test_target_gate_is_never_run_by_the_prologue(self):
+    def test_review_plan_accepts_target_gate_instead_of_foreign_mahjong_commands(self):
         (self.repo / '.mahjong').mkdir()
-        (self.repo / '.mahjong/repo.toml').write_text('gate_command="touch gate-ran"\n')
-        run = self.review()
-        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertFalse((self.repo / 'gate-ran').exists())
-
-    def test_tracked_state_refuses_writes(self):
-        self.git('add', '-f', 'temp/review-pr/feature/.locked-goal')
-        run = self.review()
-        self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
-        self.assertIn('tracked content', run.stdout)
-        self.assertFalse((self.locks / 'default').exists())
-
-    def test_branch_round_two_uses_only_committed_non_plan_changes(self):
-        first = self.review('--reviewer', 'audit')
-        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        self.assertNotIn('SCOPE_', first.stdout)
-        (self.locks / 'audit/round-01/review.md').write_text('completed review\n')
-        (self.repo / 'file').write_text('three\n')
-        (self.repo / 'plans').mkdir()
-        (self.repo / 'plans/work.md').write_text('# Plan\n')
-        self.git('add', 'file', 'plans/work.md')
-        self.git('commit', '-qm', 'revision')
-        (self.repo / 'file').write_text('dirty\n')
-        second = self.review('--reviewer', 'audit')
-        self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
-        self.assertIn('MODE=incremental', second.stdout)
-        delta = (self.locks / 'audit/round-02/diff-delta.patch').read_text()
-        self.assertIn('++three', delta)
-        self.assertNotIn('plans/', delta)
-        self.assertNotIn('dirty', delta)
+        (self.repo / '.mahjong/repo.toml').write_text('gate_command="printf target-gate"\n')
+        plan = '**Created**: 2026-10-27\n\n## Test Plan\n\n### Global EXIT CHECK\n\n1. `printf target-gate`\n'
+        script = "import sys,json;sys.path.insert(0,sys.argv[1]);from final_gate_contract import check_final_gate_contract;print(json.dumps(check_final_gate_contract(sys.argv[2])))"
+        run = subprocess.run([sys.executable, '-c', script, str(SKILLS / 'review-plan/scripts'), plan], cwd=self.repo, text=True, capture_output=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertEqual(json.loads(run.stdout), [])
+        wrong = subprocess.run([sys.executable, '-c', script, str(SKILLS / 'review-plan/scripts'), plan.replace('printf target-gate', 'just lint')], cwd=self.repo, text=True, capture_output=True)
+        self.assertTrue(json.loads(wrong.stdout))
 
 
 if __name__ == '__main__':

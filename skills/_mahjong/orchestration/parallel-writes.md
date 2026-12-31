@@ -1,118 +1,202 @@
 # Parallel writes
 
-Use this guide when separate tasks change one repository concurrently. The
-coordinator gives every worker the absolute path to this guide and the relevant
-ownership map. Preserve the same contract through handoffs and resumes.
+This guide is for orchestrators and workers whose separate tasks change the
+repository at the same time.
+The [orchestrator rules](orchestrator-rules.md) bind the orchestrator; every
+parallel worker receives this guide and its ownership map in its brief.
+
+Bus installs this file as `<BUS_DATA_DIR>/docs/parallel-writes.md`, beside
+`orchestrator-rules.md` and `orchestrator-guide.md`. At the default data root,
+that is `~/.local/share/bus/sessions/<id>/docs/parallel-writes.md`. The
+orchestrator resolves the **absolute session path** from its prompt's References
+and puts that actual path in every parallel brief. Workers read the installed
+file directly; they do not need the orchestrator's prompt or a source checkout.
+The path remains the same for that session across worker hand-offs and resumes.
 
 ## Before parallel work starts
 
-Assign independent acceptance items and disjoint write areas. Record dependencies,
-the order of integration, and who can authorize changes to the map. Workers may
-subdivide only their own area when delegation is authorized. Tell every affected
-owner before a new assignment takes effect.
+Each agent owns one independent task. When several of those tasks write at
+once, split the write areas across agents. Devices, build slots, worktrees
+and disk decide how many can run; serialize only dependent steps. Use the
+acceptance checklist to assign an item or group to each worker. Strongly
+encourage parallel subagents for investigation and fixes; the parent worker
+subdivides its own write area and remains responsible for it. Subagents stay
+inside that one task. Order dependent steps explicitly.
 
-Use a shared feature branch for independent paths when the assignment permits it.
-Resolve the placeholders below before dispatch.
+Default to one shared branch. Before dispatch, write an ownership map by
+directory or file in the workflow's Coordination section and copy the relevant
+map into **each brief**, along with the instruction to read this installed doc
+at its resolved absolute path. Name the repository, branch, owned paths,
+shared-file policy, check/build output directories and integration owner.
+Only an orchestrator-approved update to the map changes write ownership; tell
+every affected worker before it takes effect. A worker's subagents cannot
+expand that worker's area.
+
+Use this short template; replace every placeholder before sending:
 
 ```text
-Guide: <absolute path to skills/_mahjong/orchestration/parallel-writes.md>
-Checkout / branch / immutable base: <path> / <branch> / <SHA>
-Acceptance: <items and checks>
-Ownership: <worker> owns <directory/** or exact files>
-Shared files: <path>, <sole writer or lock owner>, <grant order>
-PR peers: <task or PR>, <owner>, <verifier>, <reviewers>
-Checks: <commands>, <output directories>, <device or build slot if needed>
-Integration: <agent>, <merge, stack or rebase order>, <conflict owner>
-Commit access: <agent or grant order>
-Cleanup: <agent>, <paths>, <checkpoint>
+Read first: <absolute session docs path>/parallel-writes.md
+Repository / branch: <absolute checkout path> / <branch>
+Acceptance items: <checklist item IDs and checks>
+Ownership:
+  <worker A>: <directory/** or exact files>
+  <worker B>: <directory/** or exact files>
+Shared files: <X>: ask <named lock owner> before writing; wait for grant/release
+  or <X>: sole owner <worker>; message that owner before editing
+PR peers: <PR/task> → owner <name/ID> → verifier <name/ID> → reviewer(s) <name/ID>
+Checks / build outputs: <worker>: <commands>; <worktree>/target; <build slot/artifacts>
+Build slots: <literal absolute slot-1 path>; <literal absolute slot-2 path>
+Integration: <agent>; <merge, stack or rebase order>; conflicts: <agent>
+Commit access: <agent or grant order>; stage only owned files
+Cleanup: <agent>; <worktrees and target dirs>; <checkpoint>
 ```
 
 ## Shared files and Git operations
 
-Before touching the same file, even across worktrees, exchange paths, heads and
-intended edits. Give each shared file a sole writer or name a lock owner who
-grants one writer access at a time. Use the same rule for generated files,
-lockfiles and schemas. Record the holder and wait for an explicit grant.
-Report completed edits and release the file before the next grant.
+Owners whose work touches the same file **message each other before editing**,
+including across separate worktrees. Exchange paths, intended edits and heads;
+agree who applies the edits and their order. Give the file one owner who applies
+the others' proposed edits, or name a lock owner in the map who grants only one
+writer access at a time. Ask that owner and wait for an explicit grant; record
+the holder in the map. The holder reports its edits and releases the file before
+the next grant. A read or request is not a write grant. Shared schemas,
+lockfiles and generated files follow the same policy. Ownership-map changes
+still need orchestrator approval; routine grants and releases go directly
+between the named peers, following the
+[peer messaging SOP](orchestrator-guide.md#open-peer-messaging).
 
-Serialize changes to the Git index. Name one committer or agree on an order
-with the integration owner. Stage only owned paths or hunks, inspect the staged
-diff and preserve other writers' changes. Avoid shared stash operations,
-resets and cleanup of another owner's work. If unexpected overlap appears,
-stop editing that path, preserve both versions and report the conflicting
-changes to the file owner and integration owner.
+Parallel writes do not mean parallel mutations of the same Git index. On a
+shared branch, name one agent to commit, or serialize commit access through
+the named integration owner. Stage explicit owned files or owned hunks, inspect
+the staged diff and commit only that work. Never absorb another worker's changes
+into a commit, stash, reset or cleanup.
 
 ## When worktrees are needed
 
-Use separate author worktrees when heavy overlap, clean-tree checks or build
-outputs prevent independent work in one checkout. Use `worktree-new` where
-applicable. Record the checkout, owner, branch and immutable base. The
-ownership map still applies across worktrees.
+Separate worktrees and branches are for parallel authors whose ownership
+overlaps so heavily that one branch would need constant hand-offs, or whose
+gates/builds conflict through shared outputs, profiles or a required clean tree.
+Have the author use `worktree-new`; record each checkout, branch, immutable base
+and owner in the map. Authors still obey their ownership maps inside their own
+worktrees. For read-only work, follow [Reviews and investigations](#reviews-and-investigations).
 
-Keep writable build outputs local to the designated checkout. For a Cargo
-workspace that uses a shared target, use `CARGO_TARGET_DIR=<worktree>/target`
-consistently and align coverage output where appropriate. Serialize builds
-sharing outputs, profiles, devices or other exclusive resources. When using
-build slots, the coordinator supplies the exact paths and capacity. Acquire
-a slot atomically, record its owner and expiry, and release only your own
-lease on success or failure. Verify ownership before reclaiming a stale slot.
+Reuse exactly one Cargo target per worktree: export
+`CARGO_TARGET_DIR=<worktree>/target` for every Cargo, gate, coverage and E2E run,
+and set `CARGO_LLVM_COV_TARGET_DIR` to that same path for coverage. Never make
+per-run targets or share a writable target between worktrees. Serialize builds in the author worktree,
+including reviewer/investigator probe builds. Each room has two full-build slots:
+`/tmp/bus-<room id>-build-slot-1` and `/tmp/bus-<room id>-build-slot-2`.
+The orchestrator takes its room id from its prompt, resolves both literal
+absolute paths and includes them in each build worker's brief and ownership map.
+Workers use the supplied paths; ask the orchestrator if they are missing.
+Before a gate, coverage or E2E binary build, atomically acquire one of those
+slots with `mkdir`; if both are busy, wait 60 seconds and retry. Record the
+owner, expiry and liveness check, and release only your slot with a trap on
+success or failure. Follow the
+[resource protocol](orchestrator-guide.md#resource-leases-and-build-slots).
+Final review, verification and bot review all use the same integrated head
+in the feature author's worktree; coordinate access rather than creating another
+target or checkout.
 
 ## Reviews and investigations
 
-Use the author's existing worktree for review. Perform read-only investigations
-in an existing idle checkout. Do not create scratch clones or worktrees for
-review. A fix requires a separate authoring assignment. Keep probes isolated
-from live systems and coordinate focused runs with the author so that gates
-measure the intended committed head.
+No agent creates a worktree, clone or scratch repository copy for review,
+investigation or exploration. Reviewers use the author's existing worktree
+and may add permitted probe tests only there. For orchestrator-dispatched
+investigation and exploration, use the main checkout or an existing worktree
+that is otherwise idle, and keep every action read-only. Only authoring work
+that writes and commits changes may get a dedicated worktree. If an
+investigation leads to a fix, assign authoring work before using `worktree-new`.
 
-Only `review-pr` may authorize reviewer test edits. Follow the
+Never build in the main checkout or touch the live Bus or its target. Reuse the
+author's single target and prefer its already-built binary for the exact head.
+If a probe needs compilation, coordinate with the author and use that target
+through the room's build slot; never create a second target. Serialize probe
+writes/builds with the owner's gates so a gate sees only its committed head.
+
+Probe permissions belong to `review-pr`; handoff follows the
 [probe test lifecycle](../docs/guides/code-review-guide.md#probe-test-lifecycle).
-For a chunk, write exclusively within `SCOPE_TEST_FILES`. If the allowlist is
-empty, preserve read-only access. Before writing, agree on exclusive test paths
-and check for in-progress probes. Keep logs, evidence and patches in the ignored
-round directory for this reviewer and scope. Never inspect another reviewer's
-round history. Hand the author exact paths and results, including retained
-probes and any unresolved claims.
+Reports, logs and saved probe patches belong in ignored workflow artifact paths.
 
 ## Integrate deliberately
 
-Record the strategy and dependency order before integration.
+Before workers start, name an integration agent and record the dependency
+order and strategy in the workflow:
 
-- **Merge** independent branches from a common pinned base in the agreed order.
-- **Stack** dependent changes on the parent and restack after it moves or lands.
-- **Rebase** onto the recorded integration target using `rebase-origin-main`,
-  updating dependents only after their parent.
+- **Merge:** independent branches share an immutable base; integrate them into
+  the feature branch in the recorded order.
+- **Stack:** dependent branches build on their predecessor; integrate parent
+  first, then restack children when the parent changes or lands.
+- **Rebase:** record the exact target and branch order; update dependent
+  branches after their parent, using the repository's rebase skill.
 
-The integration owner performs Git operations and consults affected owners
-about behavioral conflicts. Escalate unresolved ownership or goal changes
-to the coordinator. Verify that integration preserved each assignment.
-Run required checks and reviews against the same final head. Obtain fresh
-evidence after a fix, integration or rebase changes it. Respect existing
-authorization, outstanding FLAG decisions and explicit merge holds.
+The orchestrator coordinates; the integration agent performs Git operations and
+owns conflict resolution. It consults the affected file owners before resolving
+behavioral conflicts and investigates technical uncertainty. Goal changes and
+product decisions without a basis for a recommendation go to the orchestrator's
+developer decision boundary. Workers report conflicts rather than independently
+rewriting other branches. Preserve each worker's changes, then run required
+gates and concurrent review/verification/bot review on the integrated head.
+Any further integration or fix changes the head and needs fresh evidence.
+Use `auto-merge-pr` with its recorded workflow authorization and explicit holds;
+do not add a new per-PR merge OK.
 
 ## For workers
 
-Read the ownership map before editing. Request changes to it through the
-coordinator. Report changed paths, head, checks, outstanding grants and blockers.
-Send each new reviewable head to the assigned verifier and reviewers as directed.
-Follow the [Mahjong communication guide](../docs/mahjong-communication-guide.md#verdicts-and-results)
-for verdicts and evidence. Report missing or replaced peers to the coordinator.
+- Read the installed doc at the absolute path in your brief and your ownership
+  map before editing. If either is missing, ask the orchestrator.
+- Write only inside your assigned area, including when using subagents. Request
+  an ownership change before touching another area.
+- Message affected shared-file owners before editing. Send proposed edits to
+  the sole owner, or ask the named lock owner and wait for the grant. Report
+  completion directly to those peers and release the lock.
+- On a conflict or unexpected overlapping edit, stop writing the affected file,
+  preserve your work and report the paths, branch/head and conflicting changes
+  directly to the named integration/file owner and affected peers. Escalate
+  ownership changes or unresolved conflicts to the orchestrator; do not resolve
+  it by discarding, resetting or overwriting someone else's work.
+- Commit only your own files or owned hunks, with the granted commit access.
+  Inspect the staged diff; leave other workers' changes untouched. Report your
+  changed paths, commit/head, checks and any outstanding locks or blockers.
+- Use the PR peers named in your brief: send each pushed head to the verifier
+  and reviewers. Route `VERIFIED`, defects and other results through the
+  [Bus communication guide](mahjong-communication-guide.md#verdicts-and-results).
+  Owners use `auto-merge-pr`'s owner-run path: keep fixing until
+  every reviewer is Ready. Hold and escalate sharp reviewer disagreements, goal
+  changes, and destructive or outward-facing actions without existing
+  authorization. No out-of-goal repairs, no unresolved FLAG/developer decision,
+  and re-measure against its 3000-line split threshold before merge. Send
+  follow-ups, flags and decisions to the orchestrator in finals.
+- Report a missing or replaced peer to the orchestrator, which owns
+  the roster and verifier allocation. Workers do not edit the roster.
+  Milestone finals follow the same result-routing rule. Send only the message
+  body; Bus adds the header, so do not sign messages.
 
 ## Clean up after integration
 
-After the agreed checkpoint, archive required evidence outside the checkout
-and verify that work is committed, published and integrated by content.
-Use `worktree-close` from outside the target worktree when authorized. Retain
-dirty, unpublished or still-needed worktrees. Preserve remote branches unless
-deletion was requested.
+Record a cleanup checkpoint and agent in the workflow. After the required
+integration/merge checkpoint, an agent **outside the target worktree** runs
+`worktree-close`. First prove its changes are committed, pushed and integrated
+by content, and archive required evidence outside it. Preserve dirty or unpushed
+work and worktrees retained for later steps; report them instead of forcing removal.
+Keep remote branches unless the developer asked to delete them.
 
-Release owned leases. Remove only temporary build outputs you created and
-have confirmed are inactive. Record retained paths and worktree status.
-Keep other owners' outputs intact.
+Delete inactive per-run targets you created now and after each gate/E2E; retain
+only the worktree's single `target` until that worktree closes. Archive required
+evidence first and prove no build/check uses the paths. Never remove the live
+Bus target or another worker's output. Log deleted absolute paths and measured
+sizes, release the build slot on success or failure, and record retained paths
+and worktree/branch cleanup in the workflow.
 
 ## Repository status reports
 
-When assigned to monitor a PR, report meaningful transitions such as review
-readiness, CI completion, conflicts, merge or an upstream change affecting
-the assignment. Include the repository, PR number, exact head, status and next
-action. Follow the assignment's reporting and completion instructions.
+Repository monitoring and Git/host operations belong to the worker agent and
+its harness. For assigned work, report a PR/merge request becoming ready for
+review, completed CI, a new conflict, its merge, and any upstream merge that
+materially affects the assignment. Include the repository, PR number, exact
+head/status and next action. Send one update per meaningful transition to the
+room's bound orchestrator; if none exists, use `bus send --room ROOM --as WORKER
+--to human --text "STATUS"` to post in your own room for You. The installed
+`how-to-bus-cli.md` documents this explicit recipient. Do not monitor or broadcast
+unrelated repository activity, and do not expect Bus to interpret repository
+workflow state for you.
