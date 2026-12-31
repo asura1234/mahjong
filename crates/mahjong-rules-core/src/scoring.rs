@@ -420,7 +420,8 @@ pub fn quote_with_marker(
 }
 
 /// Quote with the engine's table marker and the kind of kong being robbed.
-/// Without an offer kind, a RobKong source can match each enabled kind.
+/// Without an offer kind, score each enabled kong kind separately and
+/// return the best eligible quote. Awards from different offers never stack.
 pub fn quote_with_marker_and_rob(
     r: &ResolvedRuleset,
     input: &WinInput,
@@ -454,17 +455,24 @@ pub fn quote_with_marker_and_rob(
     }
     let priority = &r.actions.priority;
     let rob = matches!(input.source, WinSource::RobKong { .. });
-    let rob_added = rob
-        && priority.allow_rob_added_kong
-        && robbed_kong.is_none_or(|kind| kind == MeldKind::AddedKong);
-    let rob_concealed = rob
-        && priority.allow_rob_concealed_kong
-        && robbed_kong.is_none_or(|kind| kind == MeldKind::ConcealedKong);
+    let rob_modes: &[(bool, bool)] = if !rob {
+        &[(false, false)]
+    } else {
+        match (
+            robbed_kong,
+            priority.allow_rob_added_kong,
+            priority.allow_rob_concealed_kong,
+        ) {
+            (None, true, true) => &[(true, false), (false, true)],
+            (Some(MeldKind::AddedKong) | None, true, _) => &[(true, false)],
+            (Some(MeldKind::ConcealedKong) | None, _, true) => &[(false, true)],
+            _ => return Err(IneligibleWin),
+        }
+    };
     match input.source {
         WinSource::Discard { .. } if priority.forbid_ordinary_discard_win => {
             return Err(IneligibleWin)
         }
-        WinSource::RobKong { .. } if !rob_added && !rob_concealed => return Err(IneligibleWin),
         WinSource::Other(WinOrigin::OpeningWin) if !r.winning.allow_opening_win => {
             return Err(IneligibleWin)
         }
@@ -572,7 +580,10 @@ pub fn quote_with_marker_and_rob(
         {
             continue;
         }
-        for wait in roles(d, h.winning_tile, d.locked) {
+        let interpretations = roles(d, h.winning_tile, d.locked)
+            .into_iter()
+            .flat_map(|wait| rob_modes.iter().map(move |&mode| (wait, mode)));
+        for (wait, (rob_added, rob_concealed)) in interpretations {
             let mut runs = vec![];
             let mut pungs = vec![];
             for &g in &d.sets {
@@ -678,7 +689,7 @@ mod tests {
     use super::*;
     use crate::RulesetExt;
 
-    fn robbery_rules(guard: Fact, allow_rob_added_kong: bool) -> ResolvedRuleset {
+    fn robbery_rules(guard: Fact, allow_rob_added_kong: bool) -> Ruleset {
         Ruleset {
             id: "robbery".into(),
             version: "1".into(),
@@ -710,14 +721,11 @@ mod tests {
                 ],
             }],
         }
-        .resolve(&[])
-        .unwrap()
     }
 
-    #[test]
-    fn concealed_only_guard_rejects_an_added_kong_even_when_both_can_be_robbed() {
+    fn robbery_input() -> WinInput {
         // The supplier can hold all four 3-wan. The offered copy completes 123.
-        let input = WinInput {
+        WinInput {
             hand: CompletedHand {
                 concealed: [1, 2, 4, 5, 6, 7, 8, 9, 9, 9, 9, 5, 5]
                     .map(|rank| TileKind::suited(Suit::Wan, rank))
@@ -760,9 +768,58 @@ mod tests {
                 wildcards: vec![],
                 post_win_flips: vec![],
             },
-        };
-        let quote = |r: &ResolvedRuleset, kind| {
-            crate::quote_with_marker_and_rob(r, &input, None, kind).map(|(s, _)| s.native_gain)
+        }
+    }
+
+    #[test]
+    fn robbery_awards_apply_to_only_one_offer_even_when_the_kind_is_unknown() {
+        let input = robbery_input();
+        for (added, concealed) in [(2, 2), (2, 5), (5, 2)] {
+            let mut rules = robbery_rules(Fact::RobKongResponse, true);
+            for (guard, name, points) in [
+                (Fact::RobAddedKongWin, "added", added),
+                (Fact::RobConcealedKongWin, "concealed", concealed),
+            ] {
+                rules.rules[0].clauses.push(Clause {
+                    hook: Hook::ScoreWin,
+                    when: Predicate::Fact(guard),
+                    effect: Effect::Award(PatternAwardSpec {
+                        pattern: name.into(),
+                        value: AwardValue::Points(points),
+                        qualifying: true,
+                        excludes: vec![],
+                    }),
+                });
+            }
+            let r = rules.resolve(&[]).unwrap();
+            let explicit = |kind| {
+                quote_with_marker_and_rob(&r, &input, None, Some(kind))
+                    .unwrap()
+                    .0
+            };
+            let promotion = explicit(MeldKind::AddedKong);
+            let hidden = explicit(MeldKind::ConcealedKong);
+            assert_eq!(promotion.native_gain, NativeAmount(1 + added));
+            assert_eq!(hidden.native_gain, NativeAmount(1 + concealed));
+            let best = score_win(&r, &input).unwrap();
+            assert_eq!(best.patterns.len(), 1);
+            assert_eq!(
+                best,
+                if added >= concealed {
+                    promotion
+                } else {
+                    hidden
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn concealed_only_guard_rejects_an_added_kong_even_when_both_can_be_robbed() {
+        let input = robbery_input();
+        let quote = |r: &Ruleset, kind| {
+            let r = r.resolve(&[]).unwrap();
+            crate::quote_with_marker_and_rob(&r, &input, None, kind).map(|(s, _)| s.native_gain)
         };
         let added = Some(MeldKind::AddedKong);
         let concealed = Some(MeldKind::ConcealedKong);
@@ -771,6 +828,7 @@ mod tests {
         let rules = robbery_rules(Fact::RobConcealedKongWin, true);
         assert_eq!(quote(&rules, added), rejected);
         assert_eq!(quote(&rules, concealed), accepted);
+        assert_eq!(quote(&rules, None), accepted);
 
         let rules = robbery_rules(Fact::RobAddedKongWin, true);
         assert_eq!(quote(&rules, added), accepted);
@@ -783,5 +841,16 @@ mod tests {
         let rules = robbery_rules(Fact::RobKongResponse, false);
         assert_eq!(quote(&rules, added), rejected);
         assert_eq!(quote(&rules, concealed), accepted);
+        assert_eq!(quote(&rules, None), accepted);
+        assert_eq!(quote(&rules, Some(MeldKind::OpenKong)), rejected);
+
+        let mut resolved = rules.resolve(&[]).unwrap();
+        resolved.actions.priority.allow_rob_concealed_kong = false;
+        assert_eq!(score_win(&resolved, &input), Err(ScoreError::IneligibleWin));
+        resolved.actions.priority.allow_rob_added_kong = true;
+        assert_eq!(
+            score_win(&resolved, &input).map(|s| s.native_gain),
+            accepted
+        );
     }
 }

@@ -360,3 +360,50 @@ mod last_discard_without_count {
         assert_eq!(r.score_win(&exhausted(i)), Err(ScoreError::IneligibleWin));
     }
 }
+
+#[test]
+fn unspecified_robbery_cannot_collect_both_kong_awards() {
+    let mut preset = preset_by_id("ningbo-three").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|rule| &mut rule.clauses) {
+        if let Effect::ConfigurePriority(priority) = &mut clause.effect {
+            priority.allow_rob_added_kong = true;
+            priority.allow_rob_concealed_kong = true;
+        }
+    }
+    let award = |fact, name: &str| Clause {
+        hook: Hook::ScoreWin,
+        when: Predicate::Fact(fact),
+        effect: Effect::Award(PatternAwardSpec {
+            pattern: name.into(),
+            value: AwardValue::Points(2),
+            qualifying: true,
+            excludes: vec![],
+        }),
+    };
+    preset.rules.push(Rule {
+        id: "robbery_awards".into(),
+        clauses: vec![
+            award(Fact::RobAddedKongWin, "rob_added"),
+            award(Fact::RobConcealedKongWin, "rob_concealed"),
+        ],
+    });
+    let r = preset.resolve(&[]).unwrap();
+    let i = input(
+        S,
+        "12m 456m 789p 234s 66p 3m",
+        WinSource::RobKong {
+            offer: EventId(20),
+            from: W,
+        },
+    );
+    // Both possible offers pay a base of one and exactly one two-point award.
+    for kind in [MeldKind::AddedKong, MeldKind::ConcealedKong] {
+        let (score, _) =
+            mahjong_rules_core::quote_with_marker_and_rob(&r, &i, None, Some(kind)).unwrap();
+        assert_eq!(score.native_gain, NativeAmount(3));
+    }
+    match r.score_win(&i) {
+        Err(ScoreError::InvalidContext) => (),
+        result => assert_eq!(result.map(|s| s.native_gain), Ok(NativeAmount(3))),
+    }
+}
