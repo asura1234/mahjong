@@ -409,3 +409,79 @@ fn supervised_silent_claim_expires_before_the_later_watchdog() {
         "silent claim still pending after the response deadline: {result:?}"
     );
 }
+
+#[test]
+fn silent_first_responder_cannot_expire_another_seats_immediate_claim() {
+    use mahjong_runner::{FaultInjectingBot, FaultMode, MonotonicClock};
+
+    let (mut source, _) = first_claim_window(RunLimits::default());
+    let (slow, claimant, claim) = 'windows: loop {
+        let pending = keys(&source);
+        if source.game().snapshot().phase == Phase::DiscardClaims {
+            for key in pending.iter().skip(1) {
+                let d = source.dispatch(key.clone(), NOW).unwrap();
+                let Request::DrawDiscard(input) = d.request else {
+                    unreachable!()
+                };
+                if let Some(action) = input.legal.into_iter().find(|action| {
+                    matches!(
+                        action,
+                        Action::Pong(Some(_)) | Action::Kong(_) | Action::Win
+                    )
+                }) {
+                    break 'windows (pending[0].clone(), key.clone(), action);
+                }
+            }
+        }
+        for key in pending {
+            let d = source.dispatch(key, NOW).unwrap();
+            play(&mut source, d);
+        }
+    };
+
+    for delayed in [false, true] {
+        let mut runner = bind(
+            Game::restore(source.game().snapshot()).unwrap(),
+            RunLimits {
+                response_limit: Duration::from_millis(100),
+                bot_timeout: Duration::from_millis(300),
+                ..RunLimits::default()
+            },
+        );
+        let bots = runner
+            .game()
+            .ruleset()
+            .seat_count()
+            .seats()
+            .map(|seat| {
+                let bot = if seat == claimant.seat {
+                    SeatBot::scripted(ScriptedBot::new([claim.clone()]))
+                } else if delayed && seat == slow.seat {
+                    SeatBot::draw_discard(FaultInjectingBot::new(
+                        ScriptedBot::new([Action::Pass]),
+                        FaultMode::Sleep(Duration::from_millis(500)),
+                        0,
+                    ))
+                } else {
+                    SeatBot::scripted(ScriptedBot::new([Action::Pass]))
+                };
+                (seat, bot)
+            })
+            .collect();
+        // Stop at the next turn once the single-window scripts are exhausted.
+        let result = runner.run_bot_game_supervised(bots, &MonotonicClock::new(), false);
+        let snapshot = runner.game().snapshot();
+        let recorded = snapshot
+            .events
+            .iter()
+            .find(|event| event.cause.as_ref() == Some(&claimant))
+            .map(|event| &event.kind);
+        assert_eq!(
+            recorded,
+            Some(&EventKind::Attempted(claim.clone())),
+            "first seat {:?} delayed={delayed}, claimant {:?}, result={result:?}",
+            slow.seat,
+            claimant.seat
+        );
+    }
+}

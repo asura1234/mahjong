@@ -428,3 +428,83 @@ fn opening_deal_records_dealer_counters_and_full_record_round_trips_private_seed
         serde_json::from_slice(&serde_json::to_vec(&record).unwrap()).unwrap();
     assert_eq!(restored.deal_seed(), Some(&seed));
 }
+
+#[test]
+fn pooled_ji_ping_hu_hides_pass_timing_after_a_pong() {
+    let mut rules = mahjong_rules_presets::preset_by_id("guangdong-jipinghu")
+        .unwrap()
+        .resolve(&[])
+        .unwrap();
+    let spec = &mut rules.setup.wall_procedure.dice;
+    spec.break_policy = WallBreakPolicy::SequentialFromIndex;
+    let rolls = vec![DiceRoll::new(vec![3; spec.num_dice as usize]); spec.rolls_per_hand as usize];
+    let mut stock = mahjong_rules_core::expand_inventory(&rules.setup.tile_inventory);
+    let mut slots = vec![None; stock.len()];
+    // South waits on 2m and 5m. Its draw is 7m in both histories.
+    for (start, tiles) in [
+        (0, vec![m(5), m(8)]),
+        (4, vec![p(1), p(2), p(3), p(4)]),
+        (8, vec![m(5), m(5), m(9), m(9)]),
+        (12, vec![m(1), m(5)]),
+        (20, vec![p(5), p(6), p(7), p(8)]),
+        (36, vec![p(9), p(2), p(2), m(3)]),
+        (49, vec![m(4)]),
+        (53, vec![m(7)]),
+        (55, vec![m(7)]),
+    ] {
+        for (index, kind) in tiles.into_iter().enumerate() {
+            let pos = stock.iter().position(|t| t.1 == kind).unwrap();
+            slots[start + index] = Some(stock.remove(pos));
+        }
+    }
+    DeterministicRng::from_seed(ShuffleSeed(71), 0).shuffle(&mut stock);
+    let wall: Vec<_> = slots
+        .into_iter()
+        .map(|s| s.unwrap_or_else(|| stock.pop().unwrap()))
+        .collect();
+    let project = |early: bool| {
+        let mut game =
+            Game::start_with_fixed_dice(config(rules.clone()), wall.clone(), rolls.clone())
+                .unwrap()
+                .0;
+        let seats = game.bind_seats();
+        let mut t = Table(game, seats);
+        for face in if early { [m(5), m(8)] } else { [m(8), m(5)] } {
+            t.discard(E, face);
+            if face == m(5) {
+                assert!(t.decision(S).legal_actions().contains(&Action::Win));
+                let d = t.decision(W);
+                let pong = d
+                    .legal_actions()
+                    .iter()
+                    .find(|a| matches!(a, Action::Pong(Some(_))))
+                    .unwrap();
+                t.play(W, pong.clone());
+                t.pass();
+            } else {
+                t.pass();
+                t.discard(S, m(7));
+                t.pass();
+            }
+            t.discard(W, m(9));
+            t.pass();
+            if face == if early { m(5) } else { m(8) } {
+                t.discard(N, m(1));
+                t.pass();
+            }
+        }
+        t.discard(N, m(5));
+        let d = t.decision(S);
+        assert_eq!(d.view().own.missed_win_pass, !early);
+        assert_eq!(d.legal_actions().contains(&Action::Win), early);
+        d.policy_input(DiscardMode::Pooled, ArrangementMode::Hidden)
+    };
+    let (mut a, mut b) = (project(true), project(false));
+    let early = std::mem::take(&mut a.attempts);
+    let late = std::mem::take(&mut b.attempts);
+    assert_eq!(a, b, "all other projected evidence must match");
+    assert_eq!(
+        early, late,
+        "attempts disclose whether West called before South drew"
+    );
+}

@@ -726,3 +726,72 @@ fn jipinghu_passed_face_restriction_rejects_ron_without_a_fine() {
         )))
     );
 }
+
+#[test]
+fn dealer_expiry_honors_an_available_self_draw_win() {
+    let guarded = riichi_with_guarded_deadline(|rule| {
+        rule.clauses[0].when = Predicate::All(vec![
+            Predicate::Fact(Fact::OwnDiscardTurn),
+            Predicate::Fact(Fact::IsDealer),
+            Predicate::Fact(Fact::CanSelfDrawWin),
+        ]);
+    });
+    // Reuse the fixed WRC deal under the guarded deadline.
+    let east = [
+        m(1),
+        m(2),
+        m(3),
+        p(1),
+        p(2),
+        p(3),
+        s(1),
+        s(2),
+        s(3),
+        p(9),
+        p(9),
+        p(9),
+        m(5),
+        m(5),
+    ];
+    let snap = Table::new("riichi-wrc-2025", &[&east], &[]).0.snapshot();
+    let cfg = GameConfig {
+        id: snap.game_id,
+        ruleset: guarded.0.ruleset().clone(),
+        seats: snap.starting_seats,
+        sorting: snap.sorting,
+        dealer: E,
+        dealer_streak: 0,
+        honba: 0,
+        seed: ShuffleSeed(0),
+    };
+    let mut ring = snap.wall.wall_order;
+    ring.rotate_right(snap.wall.break_index);
+    let (mut game, _) = Game::start_with_fixed_dice(cfg, ring, snap.wall.dice_rolls).unwrap();
+    let access = game.bind_seats();
+    let mut t = Table(game, access);
+    let d = t.decision(E);
+    assert!(d.legal_actions().contains(&Action::Win));
+    assert!(d
+        .legal_actions()
+        .iter()
+        .any(|a| matches!(a, Action::Discard(_))));
+    let result = t.0.submit(
+        t.1.get(E).unwrap(),
+        Command::Expire {
+            key: d.key,
+            obligation: d.obligation,
+        },
+    );
+    assert_eq!(
+        result.map(|transition| transition
+            .events
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::Paid(payment) => Some(payment.beans),
+                _ => None,
+            })
+            .sum::<ExactRatio>()),
+        Ok(ExactRatio::from_int(600))
+    );
+    assert_eq!(t.decision(E).obligation, d.obligation);
+}

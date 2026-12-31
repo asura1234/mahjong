@@ -420,3 +420,34 @@ fn changsha_tree_search_accepts_a_winning_public_kong_candidate() {
     )));
     assert_eq!(choice, win);
 }
+
+#[test]
+fn fork_after_snapshot_restore_appends_the_unpublished_claim_reply() {
+    use mahjong_core::ReplayJsonl;
+
+    let mut t = Table::deal("guangdong-jipinghu", [&[m(1)], &[], &two_sided(), &[]]);
+    t.discard(E, m(1));
+    let mut log = Vec::new();
+    ReplayJsonl::write_events(&mut log, &t.0.full_record().events).unwrap();
+    let pass =
+        t.0.submit(
+            t.1.get(W).unwrap(),
+            Command::Attempt {
+                key: t.decision(W).key,
+                action: Action::Pass,
+            },
+        )
+        .unwrap();
+    assert!(pass.events.is_empty());
+    ReplayJsonl::write_events(&mut log, &pass.events).unwrap();
+
+    // Saving the private snapshot does not append any transition to the host log.
+    let restored = Game::restore(t.0.snapshot()).unwrap();
+    let (child, fork) = restored.fork(BranchId(1)).unwrap();
+    let expected = child.full_record();
+    assert_eq!(expected, t.0.fork(BranchId(1)).unwrap().0.full_record());
+    ReplayJsonl::write_events(&mut log, &fork.events).unwrap();
+    let recovered = ReplayJsonl::read_local(&expected.meta, log.as_slice())
+        .expect("appending the fork must preserve the pending pass before BranchStarted");
+    assert_eq!(recovered, expected);
+}

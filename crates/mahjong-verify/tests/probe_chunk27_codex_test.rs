@@ -336,4 +336,23 @@ mod replay_contract {
             .expect("appending a fork to a durable partial window must keep the log readable");
         assert_eq!(recovered, expected);
     }
+
+    #[test]
+    fn fork_after_private_snapshot_restore_appends_the_uncommitted_exchange_reply() {
+        let (mut game, deal) = opening();
+        let mut stream = Vec::new();
+        ReplayJsonl::write_events(&mut stream, &deal.events).unwrap();
+        let partial = reply(&mut game);
+        assert!(partial.events.is_empty());
+        ReplayJsonl::write_events(&mut stream, &partial.events).unwrap();
+
+        // A private snapshot does not append any transition to the host log.
+        let restored = Game::restore(game.snapshot()).unwrap();
+        let (child, fork) = restored.fork(BranchId(1)).unwrap();
+        ReplayJsonl::write_events(&mut stream, &fork.events).unwrap();
+        let expected = child.full_record();
+        let recovered = ReplayJsonl::read_local(&expected.meta, stream.as_slice())
+            .expect("restoring a private snapshot must preserve the next append position");
+        assert_eq!(recovered, expected);
+    }
 }

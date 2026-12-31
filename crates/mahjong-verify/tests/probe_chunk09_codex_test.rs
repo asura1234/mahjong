@@ -317,3 +317,71 @@ fn action_pattern_preserves_a_called_fly_pong_in_a_conjunction() {
     assert!(matches(&terminal));
     assert!(matches(&HandPattern::AllOf(vec![standard, terminal])));
 }
+
+#[test]
+fn alternative_nested_properties_allow_a_wild_pair_in_either_order() {
+    use mahjong_rules_core::matches_pattern;
+    use HandPattern::*;
+    let wild = TileKind::Joker(JokerSlot::General);
+    let mut tiles = ranks(Tong, "1113336668889");
+    tiles.push(wild);
+    let groups = SetsAndPair {
+        sets: 4,
+        require_sequences: false,
+        forbid_sequences: true,
+        pair_ranks: None,
+    };
+    let properties = AnyOf(vec![
+        AllHonors,
+        AllOf(vec![Custom("qing_yi_se".into()), Custom("yao_jiu".into())]),
+    ]);
+    let matches = |p| matches_pattern(&p, &tiles, &[], &[], &[wild]);
+    // The joker pairs the nine, leaving four dot triplets and a terminal.
+    assert!(matches(AllOf(vec![groups.clone(), properties.clone()])));
+    assert!(matches(AllOf(vec![properties, groups])));
+}
+
+#[test]
+fn concealed_kong_only_shape_accepts_the_only_enabled_rob_source() {
+    let mut rules = preset_by_id("ningbo-three").unwrap();
+    for clause in rules.rules.iter_mut().flat_map(|rule| &mut rule.clauses) {
+        if let Effect::ConfigurePriority(priority) = &mut clause.effect {
+            priority.allow_rob_added_kong = false;
+            priority.allow_rob_concealed_kong = true;
+        }
+    }
+    let r = rules.resolve(&[]).unwrap();
+    assert!(r.actions.priority.allow_rob_concealed_kong);
+    assert!(!r.actions.priority.allow_rob_added_kong);
+    // The supplier can hold all four 3-wan. The offered copy completes 123.
+    let tiles = [
+        ranks(Wan, "12"),
+        ranks(Tong, "12355"),
+        ranks(Tiao, "123789"),
+    ]
+    .concat();
+    let mut input = draw(&r, tiles, TileKind::suited(Wan, 3), vec![]);
+    input.source = WinSource::RobKong {
+        offer: EventId(20),
+        from: SeatId(2),
+    };
+    assert!(score_win(&r, &input).is_ok());
+    let clause = rules
+        .rules
+        .iter_mut()
+        .flat_map(|rule| &mut rule.clauses)
+        .find(|c| {
+            matches!(
+                c.effect,
+                Effect::AcceptShape(HandPattern::SetsAndPair { .. })
+            )
+        })
+        .unwrap();
+    clause.when = Predicate::Fact(Fact::RobConcealedKongWin);
+    let guarded = rules.resolve(&[]).unwrap();
+    let quote = score_win(&guarded, &input);
+    assert!(
+        quote.is_ok(),
+        "only a concealed kong can be robbed: {quote:?}"
+    );
+}

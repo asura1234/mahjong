@@ -91,3 +91,76 @@ fn local_botzone_history_without_deal_order_preserves_the_private_deal() {
     });
     assert_eq!(replay.events, record.events);
 }
+
+#[test]
+fn legacy_shared_wall_override_keeps_its_recorded_deal() {
+    use mahjong_core::{Game, ReplayJsonl};
+    use mahjong_rules_core::RulesetExt;
+    use mahjong_rules_presets::riichi::riichi_wrc_2025;
+    use mahjong_types::{
+        DealOrder, Effect, GameConfig, GameMeta, NativeScore, ReplacementOrigin, RuleChange,
+        SeatMap, ShuffleSeed, StartingSeat, WallBreakPolicy,
+    };
+
+    // The old engine used a shared head for every ID except mcr-botzone-136.
+    let preset = riichi_wrc_2025();
+    let mut setup = preset
+        .rules
+        .iter()
+        .find(|rule| rule.id.as_str() == "setup.table")
+        .unwrap()
+        .clone();
+    let mut wall = WallProcedure::standard_136();
+    wall.dice.num_dice = 0;
+    wall.dice.rolls_per_hand = 0;
+    wall.dice.break_policy = WallBreakPolicy::SequentialFromIndex;
+    wall.replacement_origin = ReplacementOrigin::SameEndAsHead;
+    let clause = setup
+        .clauses
+        .iter_mut()
+        .find(|c| matches!(c.effect, Effect::SetWallProcedure(_)))
+        .unwrap();
+    clause.effect = Effect::SetWallProcedure(wall.clone());
+    let ruleset = preset.resolve(&[RuleChange::Set(setup)]).unwrap();
+    assert_eq!(ruleset.setup.wall_procedure, wall);
+    assert_eq!(wall.deal_order, DealOrder::SharedHead);
+    let ring = expand_inventory(&ruleset.setup.tile_inventory);
+    let config = GameConfig {
+        dealer_streak: 0,
+        honba: 0,
+        id: "shared-wall".into(),
+        seats: ruleset
+            .seat_count()
+            .seats()
+            .map(|seat| StartingSeat {
+                seat,
+                id: seat.to_string(),
+                starting_score: NativeScore::ZERO,
+                is_bot_placeholder: false,
+            })
+            .collect(),
+        sorting: SeatMap::new(),
+        ruleset,
+        dealer: SeatId::EAST,
+        seed: ShuffleSeed(0),
+    };
+    let (game, _) = Game::start_with_fixed_dice(config, ring, vec![]).unwrap();
+    let record = game.full_record();
+    let mut events = Vec::new();
+    ReplayJsonl::write_events(&mut events, &record.events).unwrap();
+    let json = serde_json::to_string(&record.meta).unwrap();
+    let control: GameMeta = serde_json::from_str(&json).unwrap();
+    let replay = ReplayJsonl::read_local(&control, events.as_slice()).unwrap();
+    assert_eq!(replay.events, record.events);
+
+    let legacy = json.replace(r#""deal_order":"SharedHead","#, "");
+    assert!(!legacy.contains("\"deal_order\""));
+    let meta: GameMeta = serde_json::from_str(&legacy).unwrap();
+    let replay = ReplayJsonl::read_local(&meta, events.as_slice()).unwrap_or_else(|err| {
+        panic!(
+            "legacy shared wall decoded as {:?}, replay failed with {err:?}",
+            meta.ruleset.setup.wall_procedure.deal_order
+        )
+    });
+    assert_eq!(replay.events, record.events);
+}

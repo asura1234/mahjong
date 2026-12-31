@@ -551,3 +551,62 @@ fn resolution_rejects_sanma_reserve_too_small_for_indicator_pairs() {
         "resolution accepted {reserve} reserved tiles for {pairs} pairs, start returned {result:?}"
     );
 }
+
+#[test]
+fn resolution_rejects_winner_only_pong_fallback_on_own_turn() {
+    let base = riichi_wrc_2025();
+    let mut actions = base
+        .rules
+        .iter()
+        .find(|rule| rule.id.as_str() == "actions.core")
+        .unwrap()
+        .clone();
+    // The two explicit response clauses already cover legal and illegal claims.
+    let wrong_pong = actions
+        .clauses
+        .iter_mut()
+        .find(|c| {
+            c.hook == Hook::Attempt(ActionKind::Pong)
+                && c.when == Predicate::Fact(Fact::OwnDiscardTurn)
+        })
+        .unwrap();
+    wrong_pong.when = Predicate::Otherwise;
+    let Effect::Punish(plan) = &mut wrong_pong.effect else {
+        panic!("missing wrong-pong fine")
+    };
+    assert_eq!(plan.penalty.timing, PaymentTiming::Now);
+    plan.penalty.recipients = Recipients::Winners;
+    plan.penalty.amount = AmountFormula::TotalBeans(ExactRatio::from_int(600));
+    let Ok(rules) = base.resolve(&[RuleChange::Set(actions)]) else {
+        return;
+    };
+    let (mut game, _) = Game::start(config(rules)).unwrap();
+    let access = game.bind_seats();
+    let token = access.get(SeatId::EAST).unwrap();
+    let GameStatus::Waiting(keys) = game.status() else {
+        panic!("missing opening turn")
+    };
+    let key = keys.into_iter().find(|k| k.seat == SeatId::EAST).unwrap();
+    let tr = game
+        .submit(
+            token,
+            Command::Attempt {
+                key,
+                action: Action::Pong(None),
+            },
+        )
+        .unwrap();
+    assert!(tr.events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::Violation(v) if v.plan.penalty.recipients == Recipients::Winners
+    )));
+    let paid = tr
+        .events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Paid(t) => Some(t.beans),
+            _ => None,
+        })
+        .sum::<ExactRatio>();
+    assert_eq!(paid, ExactRatio::from_int(600), "unpaid opening Pong fine");
+}
