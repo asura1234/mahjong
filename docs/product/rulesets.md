@@ -2,7 +2,7 @@
 
 **Product scope.** The [four required families](#required-families) are 国标, 日本立直, 广东 and 四川. One playing model covers the rulesets we choose to support. 四川血战到底 is a priority for family practice and a candidate for early emphasis in training. Exact house rules and launch rulesets remain open.
 
-**Coverage goal.** Cover every distinct rule identified in the [variant survey](#variant-survey) across the shared Rust engine and playing model. Ship a selection of named regional rulesets. When two regions share a rule, cover it once and check how it interacts with the other rules in each supported combination. A regional variant can contribute a unique mechanic even if it never appears in the menu.
+**Track three levels of coverage.** The survey inventories distinct mechanics for long-term design. An implemented ruleset needs passing Rust fixtures for its exact combination. A trained ruleset additionally needs measured checkpoint results on that combination. Track grading readiness separately. At design time no survey entry alone qualifies for play. A supported family does not certify every local variation. Target the four families first and reuse shared mechanics.
 
 ## Ruleset selection
 
@@ -12,6 +12,10 @@
 Before dealing, [resolve the ruleset](../engineering/game-engine.md#rules-and-rulesets) and save the exact rules for play, self-play, puzzles and replay. Language, voices, bot difficulty and prompts remain separate preferences. A family groups related rulesets for research and training reports.
 
 ### 四川麻将 example
+
+**Family agreement still to confirm.** Use this four-seat practice example for independent checks until the family has settled the terms. Record the exact exchange direction, 定缺 exceptions, qualifying hands, 番 table and cap, 自摸加底 or 加番, 点杠花 payer, 呼叫转移, 退杠 and the 查叫 and 花猪 payees and amounts. The family practice requirement includes 未打缺 when three opponents have won. Confirm whether the last-tile penalties can stack. Save one worked deal with each seat’s opening and closing balance per disputed rule. No family-labelled benchmark until those answers are confirmed.
+
+**Provisional test cases.** With A, B, C and D starting at 1,000 each, an ordinary A win solely paid by B ends at 1,100 / 900 / 1,000 / 1,000. With A retired, B and C ready at 100 each and D unready at exhaustion, add 0 / +100 / +100 / −200 under the per-ready-seat example. Keep these example amounts distinct from a confirmed house agreement.
 
 This example shows one possible Chengdu agreement. 四川麻将 is the ruleset. Each row describes a rule or its parameters. The family’s exact house settings remain open.
 
@@ -87,7 +91,7 @@ The immediate cause of the winning draw matters. In [MCR pattern 46](https://mah
 
 ### Player actions
 
-Use a shared vocabulary of actions and tile arguments. The ruleset and current phase determine who may act, which step is required, what is optional and which mistakes can be attempted. On a normal turn the seat draws, then chooses among discards and available declarations. Between turns a seat can respond to a discard or a robbable 杠. Resolve competing responses before advancing.
+Use a shared vocabulary of actions and tile arguments. The ruleset and current phase determine who may act, which step is required, what is optional and which mistakes can be attempted. On a normal turn the seat draws, then chooses among discards and available declarations. Between turns a seat can respond to a discard or a robbable 杠. Resolve competing responses before advancing. Simultaneous collection is our digital practice convention. Check the edition’s actual timing rules before claiming full tournament equivalence.
 
 For each decision distinguish [impossible, legal and punishable actions](../engineering/game-engine.md#attempts-and-legal-moves). Only legal and punishable attempts reach the player or trained bot. A failed claim due to priority is legal. Keep prompts and input methods independent. Turning off 提示弹窗 hides all call reminders while leaving the legal moves unchanged.
 
@@ -99,7 +103,21 @@ For each decision distinguish [impossible, legal and punishable actions](../engi
 | 立直、报听、亮倒 | 日本立直 offers 立直 under the conditions below. The Chinese rulesets in the required families omit it. Other declarations such as 上海敲麻的敲 and 卡五星的亮倒 have their own visibility and restrictions. |
 | 胡、过 | Check the specific winning tile and its source. Resolve competing claims before applying payments. Record how a pass affects later claims and when that restriction expires. |
 
+#### When a discard can be claimed
+
+**Digital practice.** Hold the next draw while responders consider the last discard. Default to 3 seconds for humans, adjustable in settings. Resolve earlier if all replies are in. Silence passes automatically. The duration is a trainer choice. It does not define the timing in every edition.
+
+| Published edition | Cutoff for a discard |
+| --- | --- |
+| [四川 SBR `8](https://www.sanbaiman.com/old_blogs/tools/rules/MIL-SBR.pdf#page=16) | Ordinary calls have a three-second limit. At 焦点桌 the cutoff is when the next player properly draws and removes the tile from the playing area. No 吃. |
+| [WRC 2025 ``8.1–8.2](https://www.worldriichi.org/s/WRC-Rules-2025-42fx.pdf#page=26) | A group or win can be called until the next draw. The drawing player loses that right upon touching the wall. Timing also affects priority. |
+| [EMA Riichi 2025](https://mahjong-europe.org/portal/images/docs/Riichi-rules-2025-EN.pdf#page=11) | 碰 or 明杠 closes at the draw. Another eligible player may still claim a win until the next discard, concealed or extended quad, or self-draw win, subject to the fast-play exception. |
+
+Configure claim deadlines by kind and edition. Distinguish 明杠 on a discard from own-turn 暗杠 or 加杠 and the separate 抢杠胡 window. Require dedicated tests for extended claims before enabling such an edition. Label the simplified practice convention wherever it differs.
+
 #### Required steps and violations
+
+**Practice ruling table.** Use the following provisional terms until a named edition overrides them. Charge 600 金豆 total per committed false declaration or 漏打, once per violation. Split among the other starting seats including retired winners, 200 each at four seats or 300 each at three. Retired seats can receive transfers without acting. Keep the amount, recipients and recovery together in the versioned rule. Use identical terms for human and bot attempts. A stalled program is a technical error outside this table.
 
 For each [manual practice](requirements.md#practicing-table-procedure) violation define the attempted action or missed obligation, when it becomes a violation, who pays whom, the amount or formula, when payment is due and how play resumes. The engine can recognize an attempt without executing its invalid tile movement.
 
@@ -107,16 +125,19 @@ For each [manual practice](requirements.md#practicing-table-procedure) violation
 | --- | --- |
 | [摸牌动画](requirements.md#摸牌动画) | Dropping the tile into the hand, clicking outside the window or pressing Escape commits the same required draw exactly once. A cancelled drag leaves the draw pending. |
 | Discard submitted while a draw is due | Reject the discard. Preserve the required draw, the wall, the balance and eligibility to win. |
-| End turn submitted while a discard is due, or the required discard deadline expires | Record 漏打. Resolve the error before advancing to another seat. |
+| End turn submitted while a discard is due, or the required discard deadline expires | Fine 漏打 once. Keep the discard outstanding. Expiry consumes the deadline and leaves the player to choose, with no repeated fine or automatic discard. |
 | Discard after 碰 or dealer’s opening discard with a complete starting hand | No draw was due. Validate the discard normally. |
 | Human or bot declares 碰 on its own discard turn | Record [错碰](../engineering/game-engine.md#attempts-and-legal-moves), charge the ruleset penalty once and keep the discard due. |
+| Supported but false 吃、碰、杠、胡 in a response | Collect the fine at resolution and forfeit this claim. Preserve other seats’ valid wins. |
+| Unsupported declaration, malformed or stale reply | Reject without payment. A legal claim losing priority is also free. |
+| Other false supported declarations while owing a discard | Fine once and preserve the original obligation and time remaining. |
 | Optional 碰 window expires | Resolve as 过, preserving the timeout in history. No procedural penalty applies. |
 
 #### Same hand, different choices
 
 **听牌 describes a hand. 立直 is a declaration.** Consider the closed hand **一二三筒 · 四五六筒 · 七八九筒 · 四五条 · 八八条 · 三万**. Discarding 三万 leaves a wait on 三条 or 六条. In the Sichuan example, the player chose 缺万.
 
-| Moment | 日本立直 · [WRC 2025 §8.9](https://ooyamaneko.net/download/mahjong/riichi/WRC_Rules_2025_en.pdf#page=29) | [四川血战到底](https://mahjchina.com/zh-cn/games/sichuan/) |
+| Moment | 日本立直 · [WRC 2025 §8.9](https://www.worldriichi.org/s/WRC-Rules-2025-42fx.pdf#page=29) | [四川血战到底](https://mahjchina.com/zh-cn/games/sichuan/) |
 | --- | --- | --- |
 | Before discarding | The player can discard 三万 normally or declare 立直 with that discard. | 三万 is the only tile of the missing suit. The player must discard it and has no 立直 choice. |
 | Other seats respond | The declaration is public. If another seat wins on the declaration discard, void the declaration and return the 1,000-point deposit. | Opponents see the discard. Whether it left the player 听牌 is still an inference. |
@@ -145,7 +166,7 @@ A completed hand tells us which 牌型 it matches. The events leading to 胡 tel
 | 抢杠胡 | Another player wins on the tile being added to a 碰 | +1 番. The attempted 加杠 fails. The 碰 remains and no replacement is drawn |
 | 海底 | Win on the final wall draw or the qualifying discard after exhaustion | +1 番. Track the last-tile condition separately from the draw cause |
 
-**呼叫转移 is a payment rule.** In [this Chengdu competition example](https://www.ssva.org.cn/upload/file/2025-08-22/6389146967009551555075859.pdf#page=22), the player who wins on the post-杠 discard receives the 杠 proceeds. This differs from cancelling the 杠 payment. Define the rule for consecutive 杠 and multiple winners before enabling it. Neither edition sets the family’s house terms.
+**呼叫转移 is a payment rule.** Our example assumes transfer to the winner. Verify the exact terms against [the Chengdu competition document, p. 22](https://www.ssva.org.cn/upload/file/2025-08-22/6389146967009551555075859.pdf#page=22) before attributing them to that edition. This differs from cancelling the 杠 payment. Define the rule for consecutive 杠 and multiple winners before enabling it. Neither edition sets the family’s house terms.
 
 Each ruleset specifies eligible 杠 types, how intervening 补花 affects the chain, which awards combine with 自摸 or 海底, and how caps apply. For [MCR pattern 46](https://www.mahjongdenhaag.nl/mcrfan46-out-with-replacement-tile), winning on a subsequent flower replacement does not qualify. For SBR 查叫, exclude 杠上花、杠上炮、抢杠 and 海底 when pricing a theoretical win. See the [event rules](../engineering/rule-language.md#win-circumstances).
 
@@ -180,6 +201,8 @@ These are changes for a single win. A full hand can also include earlier 杠 pay
 **Precision and comparison.** Keep exact fractions until display. Three equal shares of 100 are each 100/3. Rounding each to 33 would lose one 金豆. Derive displayed balances from cumulative native scores, and keep transfers balanced across seats and any deposit pool. Rewind and replay use the original amounts and rate. A gain of 300 金豆 means three reference wins in either game. Win frequency, volatility and opportunities to win repeatedly still vary. Use native tournament results for [model evaluation](../training/playing-model.md) and keep skill estimates separate from the 金豆 balance.
 
 ### What happens after 胡
+
+**Proposed 血流 practice edition.** The source below establishes repeat wins. These additional choices define a testable practice game. On 自摸, put the winning draw face up in a separate win area and retain the previous hand. On a claimed discard, move that one copy to the win area and reference it from every winning record. Keep concealed tiles private. Record the pre-win hand for scoring. Winners continue normally on future turns, may change waits and may win again or pay another winner. On 自摸 all other active seats pay. On a discard the discarder pays each winner. Record each award once and settle the ledger at exhaustion. Continue with the next seat after the drawer or discarder. At the last tile resolve all wins before settlement. Test a repeat win followed by a loss and a shared discard win in one replay. Reject an edition that omits its continuation terms.
 
 Resolve all claims on the same discard together. Track the winners of each event, the seats still playing and whether the hand has ended separately.
 
@@ -270,7 +293,7 @@ These examples extend the mainland storefront sample. A rulebook or app listing 
 | [福州麻将](https://casualchinesemahjong.com/rules/fuzhou.pdf#page=1) | In this version all 28 wind and dragon tiles join the eight flowers as bonuses. Drawing 东 triggers a replacement even though 东 is a playable honor in other 144-tile games. |
 | [宁波麻将](https://apps.apple.com/us/app/id1448322657) | This app groups 三百搭、七百搭 and 血流七百搭 under one city. Identify the wildcard rules and the continuation rules separately. |
 | [哈尔滨麻将](https://apps.apple.com/cn/app/id1546689312) | The listing names 吃听、碰听 and 宝牌. Verify how a claim and a declaration of readiness interact before treating them as independent choices. |
-| 日本 · [三人麻雀](https://maru-jan.com/guide/table/game_3ma_rule.html) | Maru-Jan treats 北 as a bonus wind in hand. Some [抜きドラ rules](https://mahjongcollege.com/rules/4672/) let the player extract it. A bonus tile can involve a strategic choice. |
+| 日本 · [三人麻雀](https://www.maru-jan.com/guide/table/game_3ma_rule.html) | Maru-Jan treats 北 as a bonus wind in hand. Some [抜きドラ rules](https://mahjongcollege.com/rules/4672/) let the player extract it. A bonus tile can involve a strategic choice. |
 | [Singapore Mahjong](https://mahjongsingapore.blogspot.com/2010/02/animal-tiles-and-their-use.html) | Animal tiles can pay immediately in pairs such as cat and rat. Track which bonuses a player already holds and when the pair is completed. |
 | [Malaysian three-player Mahjong](https://www.sloperama.com/mahjongg/malaysian.html) | This version uses only dots among the numbered suits and includes Fly jokers. Three seats alone tell us little about the tile set. |
 | [Vietnamese Mahjong](https://southerlymahjong.com.au/pages/mahjong-styles/vietnamese-mahjong) | One 160-tile version has 16 flowers and eight jokers with different substitution limits. Check which tiles each joker can represent when evaluating a wait. |

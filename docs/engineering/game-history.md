@@ -48,11 +48,15 @@ For four-seat [四家复盘](../product/teacher-agent.md#四家复盘), derive f
 
 ## Events and replay
 
+Archive the resolved rules, engine and event schema versions, controller versions and model digests. Historical playback uses committed actions, expirations and transfers. Never ask a newer model to rechoose a recorded move. Before continuing a game, verify compatibility and the availability of the required versions. If unavailable, preserve read-only history and require an explicit new practice branch for any substitute. Save the wall and independent random states for exact continuation. Record new sampling seeds for experimental branches. Commit a rewind and its branch boundary together so a crash leaves a complete old or new history.
+
 Give every event a sequence number unique within the game, hand ID, branch ID, type and relevant seat. Link actions and responses to their decision or response window. Use sequence order for replay, even when several actions share a timestamp.
 
 - Record setup choices such as 换三张 and 定缺, draws, discards, calls, passes, timeouts, attempted illegal moves and the engine's resolution of competing responses.
 - Keep [bot watchdog failures](game-engine.md#time-limits-and-stalled-bots) in runner diagnostics keyed to the decision. A stalled worker produces no gameplay timeout, penalty or action. When retrying, replay only the committed prefix and resume the unresolved decision. A committed 错碰 before a stall remains in that prefix.
 - Preserve tile order and movements, including the source position of a discard or exposed set. Log positions as rows and slots so the same hand can replay on a phone and a desktop. Include enough information to distinguish physical copies where the rules require it.
+- Record the opening layout, committed [理牌 edits](game-engine.md#tile-arrangement) and their revisions. Link a policy edit to its decision and outstanding discard obligation. Restore the layout, remaining edit allowance and permitted movement history at that boundary. A replay applies the committed edit once, even if both the attempt and outcome are logged. A fork excludes subsequent movements. Preserve the observation mode per seat for training and evaluation.
+- In private records, distinguish automatic sorting, policy actions and human edits. Save the arrangement settings and sorter version. Exclude automatic edits from learned action counts. Other seats receive only the permitted visible result. Never tag a movement as a bluff in another player’s observation.
 - Preserve the [win circumstances](game-engine.md#win-circumstances) in full records and snapshots. Link each replacement to its 杠 or flower event, each win to the draw, discard or robbed offer, and any 杠 adjustment to the original award. Replaying a branch must reproduce the same 番 breakdown and 金豆 transfers. Project only permitted evidence to each seat.
 - Record wins, score transfers and who remains active. In 四川血战到底, continue recording after the first 胡 until the hand settles.
 - Link each penalty to the triggering attempt, expired obligation or settlement event on its branch. Preserve the rule, payer, recipient, amount and any recovery step. Distinguish the third win from wall exhaustion even when they coincide. Replay each transfer once.
@@ -146,7 +150,7 @@ Illustrative disk usage for 18 million games in one run, using decimal units. Th
 
 **New game and resume.** Leave game A mid-turn. Open 开始对局, back out and verify that no record was created. Start game B with different settings and verify it has a distinct game ID. Restart offline, open 对局复盘 and browse an earlier turn of A. Choose 继续对局 and verify A resumes at its saved decision with its original opponents and wall. Confirm B remains independently resumable and the main button still reads 开始对局.
 
-1. Replay the same full game on web and macOS Electron. Verify every legal choice, observation, payment and settlement against the shared engine. Repeat with a recorded GPU game once self-play exists.
+1. Replay the same full game on web and macOS Electron. Verify every legal choice, observation, payment and settlement against the shared engine. Repeat with a recorded game from the CPU tables using batched GPU inference once self-play exists.
 2. Find a game by training run and game ID. Pause before a 碰, inspect the original tile arrangement in 神视角 and switch to the opponent's view. Verify that the opponent sees only permitted information.
 3. Restart after a missed call, use 悔棋 twice and reopen all three continuations. Delay a save across the second rewind. After pending writes finish, restart and verify that play resumes on the latest branch, the original history survives and no extra calibration credit is awarded.
 4. Export a player game. Check that its seat history joins to the correct decisions and coaching threads, and that no concealed tiles, wall order or reconstructible seed escaped.

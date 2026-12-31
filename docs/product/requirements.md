@@ -85,11 +85,11 @@ Aim for the same gameplay, coaching and learning features across all five target
 | 牌桌外观 | Choose a solid table color or a local background image. Set 牌背颜色 independently for opponents’ hands, the wall, concealed melds and tile rims. Keep face markings readable. | Preview immediately, save on this device and preserve the game state. |
 | Tile faces (牌面样式) | Choose traditional faces, traditional faces with corner labels, or numbers and symbols without Chinese characters. | Immediately on all visible tiles, including puzzles, 自摆牌型, teacher examples and 复盘. |
 | Rules | Choose a regional or competition ruleset such as 四川成都麻将 or 日本立直. Show its rules, including opening choices such as 定缺 and continuation rules such as 血战到底 where applicable. Let players adjust permitted options and explain fixed choices. | Next game. Preview the effective rules before dealing. |
-| 自动理牌 | Sort the opening hand once. All subsequent arrangement is manual. | Next opening deal. Changing this during play leaves the current hand untouched. |
+| 自动理牌 | Sort the human player’s opening hand once. Subsequent arrangement is manual. Bots have their own arrangement behavior. | Next opening deal. Changing this during play leaves the current hand untouched. |
 | 掷骰动画 | Show the opening roll only for rulesets that use dice. Off skips the visual and preserves the same result, wall and deal. | On by default. Only when starting a new game. |
 | 摸牌动画 | Pan along the 牌山 and zoom in on the next tile for a manual draw. When off, place that tile automatically at the far right. Independent of 自动理牌 and 提示弹窗. | Next required draw. Preserve a draw already in progress. |
-| 出牌时间 | Default to 60 seconds. Choose 15, 20, 30, 45, 60, 90 or 120 seconds, or 不限时. In the prototype, expiry reminds the player and leaves the discard to them. | Next discard decision, independent of 响应时间. |
-| 响应时间 | Allow 30–60 seconds to react to a discard. The prototype defaults to 30 seconds in five-second increments. | Next response window. |
+| 出牌时间 | Default to 60 seconds. Choose 15, 20, 30, 45, 60, 90 or 120 seconds, or 不限时. Expiry incurs the configured 漏打 fine once. The player still chooses the discard. | Next discard decision, independent of 响应时间. |
+| 响应时间 | Set the maximum time for an optional response in 游戏设置. Default 3 seconds. Allow longer study settings up to 60 seconds. Ordinary play continues automatically and never requires tapping 过. | Next response window. |
 | 提示弹窗 | One switch covers 碰、吃、杠、胡 together. Only show actions allowed by the current ruleset. | Next decision window. |
 | 老师提示 | Toggle dismissible in-game tips independently of call prompts and 复盘. | Immediately. |
 | 复盘分析 | Toggle post-game teacher analysis and review chat independently of live tips. | Immediately. Turning it off preserves results, the local timeline and saved messages. |
@@ -140,21 +140,21 @@ Use the draw itself as a small ritual. The prototype starts with this option off
 ### Center dial and actions
 
 - Show 余牌 during the draw, including the remaining count in the wall close-up. Start the 出牌 countdown when the tile lands or immediately after 碰. Briefly show 轮到你出牌 at center. With 不限时, keep the remaining count visible.
-- Use the same dial for 响应 after an opponent discards. Pause both clocks in the teacher, settings, menus and background. Resume the remaining time when play continues. Rearranging or selecting tiles never resets the clock.
+- Use the same dial for 响应 while the discard is open, even when prompts are off. Pause both clocks in the teacher, settings, menus and background. Resume the remaining time when play continues. Rearranging or selecting tiles never resets the clock.
 - Keep 碰、胡、杠、吃 in fixed positions above the hand with clear space from the discard pile. Omit a declaration only if the ruleset excludes it, such as 吃 in 四川血战到底. Leave buttons clickable even when the declaration would be a mistake. Add 过 during a response window. Only highlight legal opportunities when prompts are enabled. Revealed sets use short tooltips such as 碰, 明杠 or 暗杠.
 
 ### Practicing table procedure
 
 Keep the hand size valid throughout play. Reject a discard before a required draw. A discard immediately after 碰 requires no ordinary draw. An attempt to end a turn while still owing a discard (漏打) must leave that discard due.
 
-- On a committed violation or expiry of an enabled deadline for a required step, explain what was missed, apply the ruleset’s substantial 金豆 penalty once and show how play resumes. Preserve the required action if the ruleset calls for correction. Never silently choose a discard for the player.
+- On a committed violation or expiry of an enabled deadline for a required step, explain what was missed, apply the ruleset’s substantial 金豆 penalty once and show how play resumes. On 出牌 timeout keep the same discard due with the clock expired. Reopening the table, retrying, or rearranging cannot repeat that fine. 不限时 has no expiry. Never silently choose a discard for the player.
 - Thinking time in untimed play, a cancelled gesture, a paused table and a stale input after 悔棋 carry no penalty. Passing an optional call follows the [call rules](#call-prompts-and-consequences).
 - In the family’s 四川血战到底 practice game, apply a heavy penalty for 未打缺 when the other three players have won. At wall exhaustion, penalize unfinished players who have not reached 听牌 under [查叫](rulesets.md#sichuan-settlement-checks). Explain both outcomes in the score breakdown and 复盘.
 - Show procedural mistakes and their 金豆 cost in evaluation. Preserve the first attempt for learning even when 悔棋 reverses the payment on the new branch.
 
 ### Playing for the final balance
 
-In a 金豆 game, real-time opponents must weigh each choice by its expected net 金豆 through final settlement. Near the end of 四川血战到底, a risky discard that keeps 听牌 can cost less on average than a safer discard that leaves the player paying 查叫. The same bot should be able to fold when the risk of 点炮 outweighs the benefit of staying ready. This judgment must work offline.
+In a 金豆 game, trained opponents must weigh each choice by its expected net 金豆 through final settlement. Near the end of 四川血战到底, a risky discard that keeps 听牌 can cost less on average than a safer discard that leaves the player paying 查叫. The same bot should be able to fold when the risk of 点炮 outweighs the benefit of staying ready. This judgment must work offline. 初学者 deliberately searches only its own hand and is exempt from strategic risk assessment. All seats still pay the same penalties.
 
 Use the same comparison when teaching or grading a human. Explain the risk the player could see at the time. A player who made the better bet can still lose 金豆 on that hand. See the [last-discard example](../training/playing-model.md#the-last-discard).
 
@@ -198,10 +198,10 @@ Give each bot a consistent voice and a set of scripted reactions. Two bots can u
 
 - Support mixed difficulty offline from the first playable version, including for the family’s 四川麻将 ruleset. Only bot seats have a difficulty selector. Changing one leaves every other seat unchanged.
 - Prefer running every level locally. Offline play may have a lower maximum difficulty if the strongest opponent exceeds the device’s limits. Show which levels are available before the deal. Keep the same rules, information limits and grading criteria at every level. Stronger online opponents remain optional.
-- Offer five levels in increasing order of strength — **初学者 → 筑基 → 心转手 → 上层 → 鬼神**. [初学者](../engineering/tree-search-bot.md) uses tree search. 筑基 is the generalist model after training against that bot. 心转手, 上层 and 鬼神 use [successively later self-play checkpoints](../training/playing-model.md#difficulty-from-self-play-checkpoints) of the same model. Reserve 鬼神 for demonstrated expert strength.
+- Offer five levels in increasing order of strength — **初学者 → 筑基 → 心转手 → 上层 → 鬼神**. [初学者](../engineering/tree-search-bot.md) uses tree search. 筑基 is the generalist model once it [wins tournaments at a high rate](../training/playing-model.md#qualifying-for-筑基) against that bot on every supported ruleset. 心转手, 上层 and 鬼神 use [successively later self-play checkpoints](../training/playing-model.md#difficulty-from-self-play-checkpoints) of the same model. Reserve 鬼神 for demonstrated expert strength.
 - Difficulty is the only dimension for choosing a [playing model](../training/playing-model.md#training-run-comparison). Trained bots read opponents from the current hand only. 初学者 ignores all discard history and builds toward a few likely winning patterns in its own hand. [Scripted personality](#bot-personality) affects voice lines and reactions only.
 - Include 初学者 from the [first playtests](../engineering/methodology.md#play-and-test-the-game-before-training). Pair it with provisional opponents for mixed tables until trained levels are available.
-- Verify each step up in difficulty through [model tournaments](../training/playing-model.md#tournament-scoring) under the chosen rules. Keep deals, scoring, information access and response windows identical across levels.
+- Verify each step up in difficulty through [model tournaments](../training/playing-model.md#tournament-scoring) under the chosen rules. Keep deals, scoring, information access and response windows identical across levels. Require a high [external tournament win rate](../training/playing-model.md#mac-mini-benchmarks) for 鬼神. Report movement-enabled and equal-evidence results separately.
 - Keep coaching independent of opponent strength. A beginner should get the strongest available analysis even when playing against beginners.
 
 ## Tile handling
@@ -214,7 +214,8 @@ Give each bot a consistent voice and a set of scripted reactions. Two bots can u
 - In both modes, place each newly drawn tile separately at the far right of the hand, on the lower row in a two-row arrangement. Preserve the player's tile order after draws, discards and calls. Keep exposed sets separate.
 - In manual mode, tap a gap between tiles or drag up from it to split at that exact point. With two rows, tap a gap or pull the rows together to merge in order. Never create a third row. Starting in a gap must never discard a tile. Preserve the relative order of untouched tiles across draws, discards, and calls.
 - Raise the selected hand tile without adding a glow or outline. Let discards land without a persistent highlight.
-- Automatically arrange tiles for computer opponents that cannot arrange their own hands.
+- Bots visibly organize their hands after draws. Keep familiar groups in place and insert a kept tile near its neighbors. The hand can start with any suit and retain that order for the hand. [Algorithmic bots](../engineering/tree-search-bot.md) always use automatic sorting. Give neural opponents [routine 理牌](../training/playing-model.md#tile-arrangement-input-and-output) after a draw. Any active player may rearrange between other players’ moves without taking the turn. Only advanced trained opponents may occasionally arrange to mislead. Turning off 对手观察理牌 removes access to other seats’ movements while preserving each bot’s own actions.
+- For example, a bot that keeps 五万 can tuck it between 四万 and 六万 while throwing 一筒. If it throws the 五万 straight back, leave the hand alone. A well-organized hand needs no artificial shuffle.
 - With tile animations enabled, show bots drawing, inserting, rearranging and discarding tiles even when opponents cannot use those movements. In a normal seat view, keep opaque faces hidden in both display settings.
 
 ### Changing or interrupting a gesture
@@ -250,12 +251,13 @@ Let players call out a move as they would at a real table. Limit recognition to 
 ## Call prompts and consequences
 
 - With 提示弹窗 on, offer legal 碰, 吃, 杠 and 胡 actions and let the player choose a combination or pass. Include 杠 and 自摸 on the player's own turn. A prompt never declares a call or a win.
-- After each opponent's discard, allow the full [configured response time](#game-settings), even with prompts off or no legal call. 过 ends the wait immediately. Expiry counts as a pass.
+- **Pause before drawing.** Once an opponent’s discard is visible, reserve the configured response window for each active human responder. Hold the next draw even if a bot is ready immediately. Accept calls supported by the ruleset, including 明杠. A player can end their own wait with a call or optional 过. Silence counts as 过 at expiry. Never require tapping 过 to continue.
+- With prompts off, offer the same time even when no claim is legal. With prompts on, highlight legal choices within the same window. Never let the next draw or its animation begin until all replies or expirations and competing claims have been resolved. A stale response cannot target a later tile. See [practice timing and edition differences](rulesets.md#when-a-discard-can-be-claimed).
 - In manual practice, recognizing an opportunity is part of the exercise. Bots receive legal choices and [penalized attempts](../engineering/game-engine.md#attempts-and-legal-moves) through the same engine. A bot can strategically pass or mistakenly call 碰 on its own turn. Apply the same penalty and recovery as for a human. Never manufacture missed calls to mimic human inattention.
 - Keep manual controls available. With 提示弹窗 off, give no clue through highlights, sound, vibration, button state or timing.
 - **Valid call** — Let the player choose which tiles to use if multiple combinations are legal. Apply the ruleset's call priority.
 - **Missed call** — Continue play when the window closes. Apply any missed-win restrictions under the selected ruleset.
-- **Illegal call** — Allow the declaration, explain why it was illegal, and apply the penalty shown before play. For the prototype, deduct 600 金豆 per committed mistake and split it equally among opponents. Keep the current tiles, turn and remaining time. This amount is provisional.
+- **Illegal call** — Allow the declaration, explain why it was illegal, and apply the penalty shown before play. Apply the [practice ruling table](rulesets.md#required-steps-and-violations). An invalid response forfeits the claim. A false declaration on the player’s own turn preserves the outstanding discard.
 
 ## 牌型练习
 
@@ -328,9 +330,9 @@ Tap a skill to see the baseline, recent trend, number of scored opportunities an
 
 ## In-game trainer
 
-1. **Offer a tip.** After a committed move, check [hard-coded thresholds](teacher-agent.md#live-tip-thresholds) locally. Once live call windows close, an exact rules calculation or a sufficiently reliable estimate can trigger a dismissible topic such as “第 6 巡 · 听牌选择”. Ignoring the tip leaves play running and uses no LLM tokens.
+1. **Offer a tip selectively.** After the response window closes, show a small dismissible notification only for a clear, useful teaching point. Ordinary moves pass silently. Keep playing until the player taps. An ignored topic uses no LLM tokens. Follow the [teacher criteria](teacher-agent.md#live-tip-thresholds).
 2. **Tap to chat.** Tapping a qualifying tip pauses the table, opens a chat popover over the visible hand and requests the LLM explanation. Let players scroll, interrupt a reply, ask follow-ups and challenge the explanation.
-3. **Close the popover.** Keep 悔棋 visible in the 老师提示 header beside the close button. It restores the position before the reviewed decision. Disable it at the start of the available history. Keep the table paused until the player chooses. Closing chat resumes the table with the move intact.
+3. **Close the popover.** Keep 悔棋 visible in the 老师提示 header beside the close button. It restores the position before the reviewed decision. Disable it at the start of the available history. Keep the table paused until the player chooses. Closing live chat leaves the table paused for 继续游戏 or 悔棋. Continue preserves the move and resumes the remaining time.
 4. **Return later.** Save the thread with the decision. If chat fails, the player can still close it and choose locally.
 
 ### Feedback
@@ -338,8 +340,8 @@ Tap a skill to see the baseline, recent trend, number of scored opportunities an
 - Let the player commit to a decision before giving feedback. Compare it with a plausible alternative using only information available at the time.
 - Use [structured analysis and open conversation](teacher-agent.md#structured-analysis-and-open-conversation) for both live tips and 复盘. Start with a short explanation of what changes between the two moves and one thing to look for next time. Let the player ask free-form questions, close at any time and resume the thread later.
 - Allow **50 rounds during play** and a separate **100 rounds in 复盘** per game. Keep both [conversation limits](teacher-agent.md#conversation-limits) adjustable for cost control. Players can ask “如果那巡摸到的是五万，没摸到三万，我该怎么打？” and continue exploring that hypothetical in the same thread.
-- Label exact calculations **确定** and estimates **推测**. A narrower wait can trigger a factual tip on its own. Only call a choice strategically better or worse when the estimated advantage is statistically significant, meaningful in play and understandable at the player’s level.
-- Skip unsolicited tips on close calls, uncertain estimates and exceptional moves that lack a reusable lesson. When asked about a [神之一手](teacher-agent.md#making-sense-of-神之一手), the teacher must be able to use the playing model’s decision data to offer a plausible interpretation, label speculation and discuss alternatives. Never judge a decision by what happened on the next draw.
+- Distinguish facts, estimates and personal advice. The teacher can confidently say “我会这样打” and explain why even when neither move has a statistically proven advantage. Only formal grades and quantified claims require their respective evidence checks.
+- Skip unsolicited tips when the teacher lacks a specific lesson or a clear view. When asked about a [神之一手](teacher-agent.md#making-sense-of-神之一手), the teacher must be able to use the playing model’s decision data to offer a plausible interpretation, label speculation and discuss alternatives. Never judge a decision by what happened on the next draw.
 - **Hand analysis (手牌)** — Identify useful groups, incomplete sets, and draws that would improve the hand.
 - **Winning tiles (听牌)** — When reviewing a wait, identify every tile that could complete a legal win and distinguish self-draw-only wins.
 - **Opponent analysis (弃牌)** — After a committed decision, show the teacher’s [live estimates and confidence](teacher-agent.md#live-estimates-and-post-game-facts) for each relevant opponent. Explain which visible clues suggest 听牌, likely waits or danger from a particular discard. Show “证据不足” when the evidence is weak.
@@ -349,8 +351,8 @@ Tap a skill to see the baseline, recent trend, number of scored opportunities an
 
 - With 复盘分析 enabled, open teacher analysis from results or a saved game, even if live tips were off. When disabled, skip new post-game analysis and chat requests. Keep final scores, saved messages and the hand-by-hand replay available. Neither teacher switch disables local scoring or 悔棋.
 - Open with a structured game summary. Select any finding to see the relevant turn and ask about it without restating the position. Keep whole-game questions like “我这局最大的问题是什么？” available. For “当时不碰会怎么样？”, compare alternatives using the original rules and information available then.
-- After final settlement, let any player toggle **当时视角 / 神视角** at the same turn. Reveal all four hands and compare the saved live estimate with the exact 听牌 status, legal waits, tile counts and recorded payments. Let players ask the teacher where the read went wrong. Preserve the original grade and skill score.
-- For a difficult decision, offer [四家复盘](teacher-agent.md#四家复盘). Four teachers independently assess the same moment from their respective seats. The lead teacher can inspect all four hands and the recorded 牌山, play out alternatives and explain where the four reads diverged. Keep the turn open in chat so the player can question a read, [change a concealed hand](teacher-agent.md#when-a-win-looks-like-cheating), replay the decision and ask about the result without restating the setup. Keep hypothetical branches distinct from the original game.
+- After final settlement, let any player toggle **当时视角 / 神视角** at the same turn. Reveal the hands of all starting seats and compare the saved live estimate with the exact 听牌 status, legal waits, tile counts and recorded payments. Let players ask the teacher where the read went wrong. Preserve the original grade and skill score.
+- Only for a four-seat starting roster, offer [四家复盘](teacher-agent.md#四家复盘). Three-seat games retain ordinary seat-by-seat review. Four teachers independently assess the same moment from their respective seats. The lead teacher can inspect all starting seats’ hands and the recorded 牌山, play out alternatives and explain where the four reads diverged. Keep the turn open in chat so the player can question a read, [change a concealed hand](teacher-agent.md#when-a-win-looks-like-cheating), replay the decision and ask about the result without restating the setup. Keep hypothetical branches distinct from the original game.
 - Save the conversation locally. Browsing the replay and reading past replies work offline. New replies need the teacher service. Reviewing a completed game preserves its result. Select 悔棋 to explore a different continuation in a separate practice branch.
 
 ### Luck versus skill
@@ -390,8 +392,8 @@ For example, if I kept a narrow wait and immediately drew the winning tile, show
 
 ## Developer view (神视角)
 
-- In local practice, bot matches and saved replays, toggle 神视角 to reveal all four hands. Keep every tile in its actual row and position so the viewer can follow a draw, rearrangement, call or discard. Leave the wall hidden.
-- Pause at a decision and switch between all four hands and any individual seat’s view at the same moment. Step through the action to see what each opponent could infer. Clearly label the current view.
+- In local practice, bot matches and saved replays, toggle 神视角 to reveal all starting seats’ hands. Keep every tile in its actual row and position so the viewer can follow a draw, rearrangement, call or discard. Leave the wall hidden.
+- Pause at a decision and switch between all starting seats’ hands and any individual seat’s view at the same moment. Step through the action to see what each opponent could infer. Clearly label the current view.
 - During live play the reveal affects only the viewer. Bots still play with their usual information. The transparent tile variant has its own rules for what the seats can see.
 - Keep unassisted assessments closed to developer views. Mark live human games that use the reveal as practice, even after switching back. Keep them in local history and exclude them from calibration and skill scores. Inspecting an already completed replay preserves its original result and rating.
 
@@ -423,6 +425,6 @@ For example, if I kept a narrow wait and immediately drew the winning tile, show
 - Which 四川麻将 rules does the family use at 春节, including 定缺, 换三张, scoring and what happens after the first 胡?
 - Which exact rule editions and regional rulesets should ship for each of the four families?
 - Which Chinese dialects and regional tile names should [spoken commands](#spoken-commands) recognize?
-- What are the exact 金豆 amounts, recipients and recovery steps for 漏打 and illegal declarations? For the family’s 四川 ruleset, how are 花猪 and 查叫 priced and do they stack?
+- Which provisional practice fines and recipients should the family keep? For the family’s 四川 ruleset, how are 花猪 and 查叫 priced and do they stack?
 - Should the browser game also launch from a cold start without a connection?
 - If we decide to monetize, what should the base game and a single 悔棋 cost?

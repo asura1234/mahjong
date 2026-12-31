@@ -33,6 +33,7 @@ Proposed paths are relative to the repository root. Each crate’s `src/lib.rs` 
 | `rule_dsl.rs` | `RuleParser`, `ParseError` | `RuleParser::parse` |
 | `ruleset.rs` | `Ruleset`, `RuleChange`, `ResolvedRuleset`, `SeatCount`, `RuleError` | `Ruleset::resolve`, `ResolvedRuleset::rules`, `seat_count`, `features` |
 | `tile.rs` | `TileKind`, `TileRef`, `Meld`, `Kong` | Value types |
+| `arrangement.rs` | `HandLayout`, `LayoutEdit`, `SortPlan`, `EditOrigin`, `ArrangementMode`, `ArrangementView`, `VisibleMovement` | `HandLayout::edits` |
 | `state.rs` | `GameConfig`, `Phase`, `GameStatus` | Value types. Full hand and wall state stay private. |
 | `access.rs` | `SeatAccess` | `Game::bind_seats` |
 | `view.rs` | `SeatView`, `PublicSeat`, `VisibleMeld`, `VisibleDiscard`, `VisibleEvent`, `SeatCursor`, `SeatDelta` | `Game::view`, `visible_since` |
@@ -122,11 +123,30 @@ pub struct GameConfig {
     pub id: GameId,
     pub ruleset: ResolvedRuleset,
     pub seats: Vec<StartingSeat>,
+    pub sorting: SeatMap<SortPlan>,
     pub dealer: SeatId,
     pub seed: ShuffleSeed,
 }
 pub enum Phase { Setup, Draw, Discard, DiscardClaims, RobKong, Settlement }
 pub enum GameStatus { Waiting(Vec<DecisionKey>), Finished(GameResult) }
+
+// arrangement.rs
+pub enum SortPlan { Manual, OpeningOnly, Automatic, PolicyWithFallback }
+pub enum EditOrigin { Automatic, Voluntary }
+pub struct HandLayout { pub rows: Vec<Vec<SeatTileId>> }
+pub enum LayoutEdit {
+    Move { tile: SeatTileId, row: u8, gap: u8 },
+    Split { after: SeatTileId },
+    Merge,
+}
+impl HandLayout {
+    pub fn edits(&self) -> Vec<LayoutEdit>;
+}
+pub enum ArrangementMode { Hidden, LayoutOnly, WithMoves }
+pub enum ArrangementView {
+    Hidden, LayoutOnly(VisibleLayout),
+    WithMoves { layout: VisibleLayout, moves: Vec<VisibleMovement> },
+}
 
 // tile.rs and view.rs
 pub struct TileRef { pub handle: SeatTileId, pub kind: TileKind }
@@ -138,6 +158,7 @@ pub struct PublicSeat {
 pub struct SeatView {
     pub seat: SeatId, pub phase: Phase, pub dealer: SeatId, pub turn: Option<SeatId>,
     pub hand: Vec<TileRef>, pub drawn: Option<SeatTileId>, pub own: SeatRestrictions,
+    pub layout: HandLayout, pub others: SeatMap<ArrangementView>,
     pub table: Vec<PublicSeat>, pub remaining: u16, pub history: Vec<VisibleEvent>,
 }
 ```
@@ -161,7 +182,7 @@ pub struct SeatDelta { pub events: Vec<VisibleEvent>, pub next: SeatCursor }
 pub enum VisibleEvent {
     OwnDeal(Vec<TileRef>), PublicDeal { seat: SeatId, count: u8 },
     OwnDraw(TileRef), OtherDraw { seat: SeatId, revealed: Option<TileKind> },
-    Offered(OfferedTile), Public(PublicFact), Private(OwnFact),
+    Offered(OfferedTile), Arranged(VisibleMovement), Public(PublicFact), Private(OwnFact),
 }
 impl Game {
     pub fn view(&self, access: &SeatAccess) -> Result<SeatView, EngineError>;
@@ -180,6 +201,7 @@ pub enum DiscardView {
 }
 pub struct PolicyInput {
     pub rule_features: RuleFeatures, pub hand: Vec<TileRef>,
+    pub layout: HandLayout, pub others: SeatMap<ArrangementView>,
     pub drawn: Option<SeatTileId>, pub own: SeatRestrictions,
     pub table: TableFacts, pub discards: DiscardView,
     pub offered: Option<OfferedTile>, pub attempts: Vec<Action>,
@@ -194,7 +216,7 @@ pub struct TreeSearchInput {
     pub offered: Option<OfferedTile>, pub legal: Vec<Action>,
 }
 impl Decision {
-    pub fn policy_input(&self, mode: DiscardMode) -> PolicyInput;
+    pub fn policy_input(&self, mode: DiscardMode, arrangements: ArrangementMode) -> PolicyInput;
     pub fn draw_discard_input(&self) -> DrawDiscardInput;
     pub fn tree_search_input(&self) -> TreeSearchInput;
 }
@@ -209,9 +231,21 @@ For two positions with identical evidence for 东, the engine must produce ident
 
 ### Discard visibility
 
+Before dispatch, test whether two histories compatible with the supplied evidence change a restriction such as 振听 or 漏胡. Only use a restriction the observer independently knows. For a photo, request that missing fact or limit advice to shared facts. For pooled training, exclude ambiguous decisions unless the restriction is independently supplied. Never expose the answer through a missing attempt, ordering, flag or legal label. Keep full rulings in the engine.
+
 The trusted runner projects the authorized seat view into [one of two discard representations](../training/playing-model.md#two-ways-to-observe-discards). The required enum prevents providing both or neither. `TableFacts` holds the phase, seat, melds and other known public facts without discard lists, raw events or history-derived identifiers. Only the ordered variant can carry observed history. In pooled mode use tile counts by kind and mark coverage complete or partial. Omit ownership, order and linked movements before sending the payload to any head.
 
 Preserve the full event log in the trusted engine for rule checks and replay. Reducing the evidence changes neither the engine’s rulings nor the original record. A confirmed empty pile is valid at the start of play. Missing evidence cannot be represented as a confirmed empty pile.
+
+### Tile arrangement
+
+Rust owns the order of each concealed hand. A seat can rearrange at any time in live play. This never grants permission to see another hand or edit a frozen response. A layout references each held tile exactly once, including the separate draw. Deal into one row. Append draws at the right of the last row. Moving the draw preserves its `drawn` identity. Remove played copies from their slots, preserve the other tiles’ order and drop empty rows. Exposed sets stay outside the layout.
+
+Every active seat may arrange during live play, including outside its turn. `Action::Arrange` is an optional action while the seat owes a discard. Enumerate a single tile insertion (destination gap measured after removal), a split at an interior gap or a merge in row order. Allow a move into an empty second row. Reject no-ops, a third row, invalid gaps and foreign handles without changing state. Validate the final layout against the same physical hand. A successful edit records one `Arranged` event and issues a fresh decision key for the same seat and obligation. Preserve the deadline, draw cause, win eligibility, waits, balances and wall. It cannot pass, discard, open a claim or consume a post-杠 opportunity.
+
+When an active seat has no discard obligation, `Command::Rearrange` uses the same validator and event. Bind it to the active seat, current hand, branch and layout revision. Advance the layout revision on every order or membership change, including draws and discards. Reject stale or duplicate edits. Keep already dispatched observations frozen, including the entire simultaneous claim window. Project the latest layout at the next decision boundary. This command cannot answer a pending decision. The runner accepts only dispatched attempts from a neural controller.
+
+**Observation.** The trusted runner selects permitted arrangement evidence independently of discard mode. Always include the actor’s own layout. For opponents, project only visible slots and rule-revealed faces. A requested mode can only narrow the evidence allowed by the table and available from the source. A visible movement describes a seat and the observable change in rows and slots. Never send opponents’ private handles, hidden faces or internal sort keys. When disabled, strip positional evidence from every input including event history. With pooled discards, omit movements or links that could reconstruct discard attribution or order. A static layout remains possible.
 
 ### Visible event history
 
@@ -229,11 +263,11 @@ pub struct DecisionKey {
 }
 pub enum Action {
     Exchange([SeatTileId; 3]), ChooseMissingSuit(Suit), Draw, Discard(SeatTileId),
-    Chi(Option<[SeatTileId; 2]>), Pong, Kong(Kong), Win, Pass, Riichi(SeatTileId),
-    Declare(Declaration), EndTurn,
+    Chi(Option<[SeatTileId; 2]>), Pong(Option<[SeatTileId; 2]>), Kong(Kong), Win, Pass, Riichi(SeatTileId),
+    Declare(Declaration), Arrange(LayoutEdit), EndTurn,
 }
 // tile.rs
-pub enum Kong { Unspecified, Open, Concealed([SeatTileId; 4]), Added(MeldId, SeatTileId) }
+pub enum Kong { Unspecified, Open([SeatTileId; 3]), Concealed([SeatTileId; 4]), Added(MeldId, SeatTileId) }
 
 // claims.rs
 pub enum ClaimSource { Discard, AddedKong, ConcealedKong, Declaration(DeclarationKind) }
@@ -268,6 +302,7 @@ impl Decision {
 }
 pub enum Command {
     Attempt { key: DecisionKey, action: Action },
+    Rearrange { hand: HandId, branch: BranchId, revision: u64, edit: LayoutEdit },
     Expire { key: DecisionKey, obligation: ObligationId },
 }
 
@@ -300,15 +335,19 @@ Both `start` and `submit` include forced steps up to the next decision boundary.
 | --- | --- | --- |
 | 西’s decision key under 东’s binding | `Err(AccessDenied)` | Nothing. No information about 西’s decision. |
 | Legal discard | `Ok(Transition)` | Move the tile and open any response window. |
-| `Action::Pong` during East’s own discard decision | `Ok(Transition)` | Emit 错碰 and transfers. Reissue East’s decision under the same obligation. |
+| `Action::Pong(None)` during East’s own discard decision | `Ok(Transition)` | Emit 错碰 and transfers. Reissue East’s decision under the same obligation. |
 | The same reply again | `Err(DuplicateReply)` | Nothing. |
 | A reply from a superseded branch | `Err(StaleDecision)` | Nothing. |
 
 The runner retains the key for routing. The core constructs each `Decision` with the frozen view of the authorized seat. A trained bot sees the ordered attempt list, including permitted mistakes. Both algorithmic bots choose from the legal subset. Only the runner may submit `Expire`.
 
-`Chi(None)` and `Kong(Unspecified)` represent bare declarations when the rules allow a mistaken call with no valid combination. When several combinations are legal, enumerate each as a distinct action and require explicit tile arguments.
+`Chi(None)`, `Pong(None)` and `Kong(Unspecified)` represent bare declarations when the rules allow a mistaken call with no valid combination. When several combinations are legal, enumerate each as a distinct action and require explicit tile arguments.
 
 ### Claims and tile ownership
+
+**Resolve one complete window.** Freeze eligible seats, offers, balances and penalty recipients at opening. Collect replies privately. Independently classify all responses before resolving legal wins and lower-priority claims. For the practice edition apply legal results first, then fines and recovery against the frozen recipients, then retirement and terminal settlement. Publish one ordered result. Never cancel a valid 胡 because a false 碰 arrived earlier. Reject conflicting recovery rules without explicit precedence. Reverse arrival order and restore after one private reply in tests. Require the same transfers and public result.
+
+**Tile choices.** If the hand contains one red and two ordinary fives and another ordinary five is offered, expose either two ordinary tiles or the red and an ordinary tile. Preserve both outcomes. Combine alternatives only when rules, retained hand and observable movements are identical. Keep a stable mapping to the chosen physical copies for execution and replay.
 
 1. **Open one window.** A discard or robbable declaration creates a single pending offer tied to one physical tile. Its projected description carries the source and only the face allowed by the rules. Keep the internal offer and physical tile ID private. Avoid any visible event or flag that reveals whether another seat has a legal response. Generate each eligible seat’s alternatives independently from the same position. If a seat may both 胡 and 碰, keep both choices. Resolve priority after collecting replies. Keep the list of responders private.
 2. **Commit one resolution.** Apply the ruleset’s priority, seat order and multiple-win policy. A claimed discard leaves the river but stays in history. For 一炮多响, store the winning tile once and reference it from each winner’s scoring input. Compute all awards against the same pre-resolution active seats. Retire winners together, check the end condition, then choose the next active seat by the continuation rule.
@@ -329,6 +368,7 @@ pub struct Violation {
 }
 pub enum EventKind {
     HandStarted(Deal), BranchStarted(ReplayPoint), Attempted(Action), Expired(ObligationId), Violation(Violation),
+    Arranged { seat: SeatId, edit: LayoutEdit, revision: u64, origin: EditOrigin },
     KongCompleted(KongRecord), FlowerExposed(FlowerRecord),
     Drawn(Draw), Discarded(Discard), ClaimOpened(PendingOffer),
     ClaimsResolved(Resolution), Melded(Meld),
@@ -435,7 +475,8 @@ pub trait Bot<Input> {
 // runner.rs and watchdog.rs
 pub enum RunMode { Play, EngineTest, SelfPlay, Evaluation }
 pub struct RunLimits {
-    pub bot_timeout: Duration, pub max_attempts_per_obligation: u32,
+    pub bot_timeout: Duration, pub response_limit: Duration,
+    pub max_attempts_per_obligation: u32,
 }
 pub struct SeatRequest {
     pub view: SeatView, pub offered: Option<OfferedTile>, pub attempts: Vec<Action>,
@@ -468,6 +509,12 @@ After restore, the trusted runner obtains fresh bindings and reads `runner.game(
 
 A retry gets a new dispatch ID for the same uncommitted decision. A committed mistake gets a new decision ID. The original obligation persists until the seat fulfills it or the rules end it.
 
+**Routine 理牌.** The runner sets `SortPlan::Automatic` for both algorithmic bots and `PolicyWithFallback` for neural seats. Both plans use a deterministic, seat-local sorter at the opening and after setup exchanges. Preserve the first-seen order of suit blocks and insert by rank within each block. Keep unaffected groups in place and equal copies stable. For example, a 筒、万、条 layout stays in that order when 五万 is inserted. Fix a policy for new suits and honors per sorter version. Never impose a universal 万、条、筒 order. Keep new draws at the right until played or inserted. After a discard, insert a retained, misplaced draw into the remaining hand before freezing the next claim views. Use the same fallback for a neural bot that skipped a useful insertion. Preserve a deliberate policy edit. Skip unchanged layouts. Use only that seat’s own tiles and layout. Never change the chosen discard, draw identity or order of game actions.
+
+Record automatic edits through the same layout validator and `Arranged` event as voluntary edits. Apply them within the corresponding transition without a separate dispatch, deadline or training choice. Keep the origin private. Algorithmic bot inputs omit arrangement choices. The [neural arrangement policy](../training/playing-model.md#routine-arrangement-and-occasional-bluffing) determines which edits the runner offers each checkpoint. The core enforces the same tile ownership and layout rules at every level.
+
+**Neural arrangement limit (proposed).** Schedule routine neural 理牌 immediately after an ordinary or replacement draw. Offer at most one voluntary `Arrange` per resulting discard obligation. A bare 碰 does not trigger a post-draw decision. The engine permits other independent edits throughout live play. After a committed edit, omit further edits from that policy’s candidates until the next obligation, even after a retry, penalty or restore. Reserve room for the required play in the watchdog budget. Manual arrangement can repeat within the original deadline. An arrangement by another player never dispatches a bot.
+
 ## State and decisions
 
 1. Resolve the [six parts of the ruleset](../product/rulesets.md#anatomy-of-a-ruleset) and freeze their version and values for the game. Keep seat count, 吃, 定缺, qualifying hands, payments and continuation rules independent. Give the model the resolved features.
@@ -490,9 +537,15 @@ A retry gets a new dispatch ID for the same uncommitted decision. A committed mi
 
 For example, East submits 碰 after drawing. Under the **provisional four-seat practice penalty**, East pays 600 金豆 and each other seat receives 200. Record the attempt, violation, transfer recipients and recovery. Issue a fresh decision ID for East under the original discard obligation. The original gameplay deadline continues. Redelivering the old request changes nothing. A separate new mistake can be charged again. Each violation rule must specify the payer, recipients, amount formula, timing and recovery. Reject incomplete plans at ruleset resolution. Record the rule ID with the violation and link each resulting payment to its cause.
 
-Human seats, direct Rust bots and self-play use the same rulings. Record the actual attempted action and resulting penalty in [training rewards](../training/playing-model.md#proposed-shared-model). Never substitute a legal move for a mistake. Skip inference only when no meaningful choice remains, including any enabled mistake candidates.
+Human seats, direct Rust bots and self-play use the same rulings. Record the actual attempted action and resulting penalty in [training rewards](../training/playing-model.md#shared-playing-model). Never substitute a legal move for a mistake. Skip inference only when no meaningful choice remains, including any enabled mistake candidates.
 
 ## Time limits and stalled bots
+
+**Response timing.** Under the [practice convention](../product/rulesets.md#when-a-discard-can-be-claimed), open a response window before the next ordinary draw. Do not consume, expose or privately deliver that draw while replies are pending. Keep the same window for an active human respondent even with no legal claim. Record each explicit reply. Record silence at expiry as 过. Resolve as soon as every response is in or expired. Then execute the winning claim, replacement, next ordinary draw or settlement as applicable. Reject late replies against the original key. Test a late-but-timely 明杠, a higher-priority 胡, no response, immediate passes and a final discard with no draw left. Editions with different claim deadlines need their own resolution tests.
+
+Default to a 3-second maximum in human games and a configurable **100 ms** maximum for bot-only responses. Resolve immediately when all required replies arrive. Never sleep to fill unused time. In training, a missing scheduled inference is a watchdog failure. Exclude that trajectory rather than teaching a pass. Test immediate replies, silence, voluntary 过, interruption by 杠 and a late response at the next-play boundary.
+
+A timed discard expires once per obligation. Record 漏打 and its [fine](../product/rulesets.md#required-steps-and-violations), consume the deadline and issue a fresh key with the discard still due. Persist that expired state through retries and restoration. Never select a discard on expiry. Optional claims expire as 过.
 
 Only a rules deadline can produce a gameplay expiration. A bot watchdog failure preserves the pending obligation.
 
@@ -511,6 +564,8 @@ The runner submits `Command::Expire` with the pending decision key and obligatio
 
 ## Acceptance tests before training
 
+- For both algorithmic bots, confirm an ordered opening, one insertion for a misplaced retained draw and no insertion on 摸切. Verify the same choices and transfers with different initial layouts. For neural seats, restore before and after an automatic insertion, preserve a deliberate alternative placement and verify no edit runs twice or exposes its origin.
+- Move the just-drawn tile, split and merge, then discard that same copy. Check unchanged waits, draw identity, deadline and balances before the discard. Reject a third row, a stale edit and another seat’s handle. Replay and rewind through each edit. Restore after a neural edit and verify the pending discard still has no second edit. Check that an off-turn edit leaves frozen responses unchanged.
 - Hold the completed tiles fixed and vary only the winning draw’s cause. Compare ordinary 自摸, direct 杠上花 and intervening 补花. Repeat after snapshot restore. Check 杠上炮 with cancellation versus 呼叫转移, a robbed second 杠, and no repeated award on the next turn.
 - Run the [source-derived fixtures](engine-source-review.md#regression-cases) through native play, JSONL replay, resumed self-play and each supported training backend. Compare allowed inputs and exact ledger changes, including a robbed 补杠 and simultaneous winners.
 - Verify a bot compiled against its input cannot ask for a seat view or access the game. In a trusted test, use 东’s binding with 西’s key for `decision`, `classify` and `submit`. Require `AccessDenied` with identical state whether the key exists or is fabricated. Reject a binding from a different game or the instance before restore.

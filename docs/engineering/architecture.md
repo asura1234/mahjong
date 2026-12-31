@@ -33,51 +33,33 @@ Develop the shared React DOM UI in both the standalone browser and macOS Electro
 | Rust runner | Route decisions to the assigned seat, validate dispatch IDs, enforce rules deadlines and detect stalled bots. |
 | [Rust game engine](game-engine.md#proposed-rust-api) | Validate attempted actions, advance the hand, resolve claims and penalties, settle 金豆 and produce seat observations and events. |
 
-**Input.** A click on 碰 and a recognized “碰” both produce `Action::Pong` for the current dispatch. TypeScript handles microphone permissions, recognition confidence, gestures and cancellation. It forwards a deliberate attempt even when it could be a mistake. A bot submits the same action directly to the runner. Rust adjudicates 错碰 identically for both seats.
+**Input.** A click on 碰 and a recognized “碰” both produce `Action::Pong(selection)` for the current dispatch. TypeScript handles microphone permissions, recognition confidence, gestures and cancellation. It forwards a deliberate attempt even when it could be a mistake. A bot submits the same action directly to the runner. Rust adjudicates 错碰 identically for both seats.
 
-**Output.** During ordinary play the host adapter sends TypeScript the human seat’s [engine-projected view](game-engine.md#seat-access-and-bot-inputs) and visible events, including during another player’s turn. Only the assigned controller gets its decision data. TypeScript chooses what to draw, animate, announce or highlight. It can call [Skia](#shared-skia-renderer), [speech recognition](#spoken-command-recognition) and [audio playback](#game-animation-and-voice-options) through client adapters. These libraries are client dependencies. The game can run to settlement without loading them or receiving a frame completion callback.
+**Output.** During ordinary play the host adapter sends TypeScript the human seat’s [engine-projected view](game-engine.md#seat-access-and-bot-inputs) and visible events, including during another player’s turn. Only the assigned controller gets its decision data. TypeScript chooses what to draw, animate, announce or highlight. It can call [the table renderer](#typescript-canvas-renderer), [speech recognition](#spoken-command-recognition) and [audio playback](#game-animation-and-voice-options) through client adapters. These libraries are client dependencies. The game can run to settlement without loading them or receiving a frame completion callback.
 
 **Time.** TypeScript owns the configurable 60-second 出牌 reminder and the 响应时间 preference. A reminder reaching zero leaves the discard due. For an expiring human response, TypeScript signals the runner with the current dispatch ID. The runner validates the pending obligation and submits a single expiration. Bot watchdog limits are independent of both preferences.
 
 **Boundary test.** Feed identical committed actions and expirations through the client and a headless runner. Toggle animations, speech and prompts, pause and resume, and vary frame rates. Require identical game events, balances and wall positions. Check that a cancelled interaction sends no command and a delayed speech result cannot act on a new decision.
 
-## Shared Skia renderer
+## TypeScript canvas renderer
 
-**Decision.** Draw the Mahjong table in 2D using Skia directly from C++. Build the renderer natively on macOS, Windows, Android and iOS. Keep Shopify React Native Skia and Three.js out of the stack. React Native still hosts the mobile app.
+**Decision.** Keep the 2D table in TypeScript. Start with Canvas 2D on the web and in Electron. Draw directly in the renderer process. Use WebGL for batches of textured tiles or effects only if profiling on our devices warrants it. Avoid a native graphics build and cross-process frame transfer.
 
-**Sharing goal.** Use the same C++ source for the table on all five targets. TypeScript defines the scene, visual styles, animation timeline and teacher highlights. The C++ drawing adapter computes geometry and hit targets, then draws the scene requested by TypeScript. Reuse it for play, puzzles, 自摆牌型, 复盘 and 神视角. Share assets and layout tests. Let the platform supply a drawing surface, screen scale, frame timing and normalized input.
+Share scene construction, coordinates, sprite assets, draw order, animation timing and hit testing. Keep menus and chat in React. On React Native, feed the same draw list to a thin GL surface adapter. Verify touch latency and offline assets on the family Android device before choosing the mobile library. The engine has no graphics dependency.
 
-| Host | Integration | What to verify |
-| --- | --- | --- |
-| Standalone web | Compile the C++ renderer and Skia with [Emscripten](https://emscripten.org/docs/introducing_emscripten/about_emscripten.html) into WebAssembly for an HTML canvas. Use [CanvasKit](https://skia.org/docs/user/modules/canvaskit/) as a build reference. | Measure download size, startup and drag responsiveness. Verify that drawing code is shared with native builds. |
-| macOS and Windows Electron | Present native Skia frames in the table area through [shared GPU textures](#desktop-frame-delivery). React DOM draws the surrounding controls and chat. | Check resizing, display scaling, texture lifetime and drag latency while overlays change. |
-| Android, iPhone and iPad | Use a Swift or Kotlin native view to host the C++ surface. Try the [Expo Modules view API](https://docs.expo.dev/modules/native-view-tutorial/) within React Native. | Verify surface lifetime, touch delivery and overlay behavior without hand-written Objective-C, Objective-C++ or Java. |
-
-TypeScript submits the visible scene and animation parameters to the drawing adapter. The adapter can interpolate frames locally on the specified timeline. The renderer receives only the faces its current view may show. Training and headless replay verification run without Skia.
-
-### Desktop frame delivery
-
-**Decision.** Share GPU textures across processes on Electron. The native C++ Skia renderer produces table frames. The Electron host presents them beneath the React controls. Send texture handles and frame metadata across the process boundary. Keep full pixel buffers out of JavaScript and React state. Isolate the specific import mechanism in the host adapter because Electron’s [shared texture API](https://www.electronjs.org/docs/latest/api/shared-texture) is experimental.
-
-**Proposed Electron path**
-
-1. Load an offscreen C++ Skia renderer through a Node-API addon in Electron main. Schedule drawing off the main event loop. Keep the [Rust game engine](#host-bindings) in its own utility process.
-2. Start on macOS with Metal rendering into an IOSurface. For Windows, try D3D12 rendering into a texture shared through a D3D11 NT handle. Use premultiplied BGRA for the table and verify transparent edges around tiles and shadows.
-3. In main, use `sharedTexture.importSharedTexture` and `sendSharedTexture`. Register one `setSharedTextureReceiver` in preload to route frames to the correct HTML canvas. This keeps the table in the same DOM stacking order as the teacher popover, menus and pointer targets.
-
-Start with three texture slots per surface. Identify each use by surface, slot and generation. Release unused frames promptly, including those arriving after the table closes. Reuse a slot only once all consumers have released that generation. If all slots are busy, keep the latest pending draw while preserving every committed game event. On resize or display scale change, retire the old backing safely. A late release from the old surface must never free a new slot.
+Draw on scene changes or animation ticks. Cache tile faces at the needed scale. Rebuild textures on context restoration from the current seat’s authorized scene. Check both one-row and two-row hands during a drag, discard, draw and reveal. Compare the visible bounds and emitted action on web and Electron using the same recorded input.
 
 ### Visible table and input coordinates
 
-Use the C++ layout for both drawing and hit testing. Publish the visible tile targets in drawing order with the frame they belong to. TypeScript gestures, accessibility controls and the [gesture CLI](#gesture-cli) can then agree on which copy of 六万 is under the pointer, even while the hand is rearranging.
+Use the shared TypeScript layout for both drawing and hit testing. Publish the visible tile targets in drawing order with the frame they belong to. TypeScript gestures, accessibility controls and the [gesture CLI](#gesture-cli) can then agree on which copy of 六万 is under the pointer, even while the hand is rearranging.
 
 Convert window input to table-local logical units using the displayed table bounds. Apply the device scale once when sizing and drawing the pixel buffer. Switch hit targets with the displayed frame. When leaving 神视角 or switching seats, immediately hide the previous frame, clear its targets and reject late frames from that view. Reveal the table when a frame for the new seat is ready.
 
 ### Gesture feedback
 
-**Gesture handling belongs in shared TypeScript.** C++ exposes table geometry and draws the requested preview. TypeScript interprets pointer input and distinguishes [swipe up to discard](../product/requirements.md#tile-handling) from a move between rows. Rust validates submitted actions and records the outcome. Leave distance and velocity thresholds, hit-test bindings and the exact call gestures for playtesting.
+**Gesture handling belongs in shared TypeScript.** TypeScript interprets pointer input and distinguishes [swipe up to discard](../product/requirements.md#tile-handling) from a move between rows. Rust validates submitted actions and records the outcome. Leave distance and velocity thresholds, hit-test bindings and the exact call gestures for playtesting.
 
-Draw the dragged tile, its outline and the insertion marker in the same Skia frame. A pointer move updates the preview without waiting for a React render or a Rust game action. On mobile, keep immediate feedback on the UI thread and let React Native expose touch targets and accessibility controls.
+Draw the dragged tile, its outline and the insertion marker in the same canvas frame. A pointer move updates the preview without waiting for a React render or a Rust game action. On mobile, keep immediate feedback on the UI thread and let React Native expose touch targets and accessibility controls.
 
 **From preview to committed move.** Moving 六万 to the upper row changes the TypeScript hand layout. Record the committed row and slot in the [牌谱](game-history.md#events-and-replay) for replay and optional observation features. A discard submits a tile handle to Rust. Keep its preview until the first matching frame on the current branch, then reconcile it with the outcome. A delayed callback for the first drag cannot clear a second drag.
 
@@ -124,11 +106,11 @@ The [GitHub source review](engine-source-review.md) records the design choices a
 
 - Compose each named `Ruleset` (四川麻将) from reusable `Rule` values (定缺, 血战到底). The [Rust API](game-engine.md#rules-and-rulesets) accepts typed definitions or [parsed rule expressions](rule-language.md). Resolve and validate once before play. Record its exact settings in training trajectories and saves. Include the effective rule features in model input. Use the same policy weights across all supported rulesets at each trained difficulty. Reject unsupported combinations explicitly.
 - Human actions, timeouts and bot decisions all feed the same transition function. The [TypeScript client](#typescript-and-rust-boundary) translates player input into committed actions. The core adjudicates the same rule-defined mistakes for humans and bots. The runner handles unresponsive controllers.
-- **[Fixed 牌山](../product/requirements.md#fair-play-and-the-牌山).** The Rust engine creates the complete shuffled wall at hand initialization, before the deal, in both client games and GPU self-play. Keep its tile order immutable. Track which positions the ruleset consumes or reveals for the deal, ordinary draws, replacement draws and indicators. Use independent randomness for the shuffle, bot choices and hypothetical simulations. Never reroll a deal based on its contents.
+- **[Fixed 牌山](../product/requirements.md#fair-play-and-the-牌山).** The Rust engine creates the complete shuffled wall at hand initialization, before the deal, in both client games and headless self-play. Keep its tile order immutable. Track which positions the ruleset consumes or reveals for the deal, ordinary draws, replacement draws and indicators. Use independent randomness for the shuffle, bot choices and hypothetical simulations. Never reroll a deal based on its contents.
 - Keep the wall private to simulation, rewind and full replay records. Give each bot only its [permitted observation and actions](../training/playing-model.md#fair-play-in-self-play). Give live coaching and decision grading only the acting player's visible evidence. Keep human-facing prompts under the player's control.
 - Record every game through the shared Rust engine using the [versioned 牌谱 format](game-history.md). The [Rust replay module](game-engine.md#jsonl-history-and-saved-positions) serializes and deserializes JSONL for human games, self-play and tournaments. Hosts manage storage and indexes. Derive seat views from the original events before sending evidence to the teacher or exporting analysis.
 - For [神视角](../product/requirements.md#developer-view-神视角), render a separate read-only view of all current hands from local state. Preserve tile order and movement history. Switching views must leave seat observations, random state, legal actions and bot choices unchanged. Verify on a seeded replay that switching back hides private faces again. Keep the live human game's practice flag across saves and 悔棋.
-- **Parity check** — Save the ruleset, seed, exact wall order, actions and timeouts for verified games. Replay them in the browser, Electron and, once built, the headless GPU runner. Compare legal actions, per-seat observations, events, score changes and settlement against expected results after every step. Include a first winner who leaves play while the other seats continue. Vary one rule and check the expected change in every runtime.
+- **Parity check** — Save the ruleset, seed, exact wall order, actions and timeouts for verified games. Replay them in the browser, Electron and the headless runner, including any experimental GPU simulator. Compare legal actions, per-seat observations, events, score changes and settlement against expected results after every step. Include a first winner who leaves play while the other seats continue. Vary one rule and check the expected change in every runtime.
 
 ### Scoring and hand analysis
 
@@ -169,7 +151,7 @@ Neither requires neural inference. Stage 3 assigns the shared neural policy to e
 
 ### Playing model architecture
 
-**Decision.** Train one generalist network continuously. Load the [saved weights for the selected difficulty](../training/playing-model.md#difficulty-from-self-play-checkpoints) across all supported rulesets. Freeze 筑基 before neural self-play and retain later checkpoints for 心转手, 上层 and 鬼神. A shared residual network reads the acting seat’s hand, [available discard view](../training/playing-model.md#two-ways-to-observe-discards), visible table facts, compiled rule features and current decision window once. Four output heads can use that same representation. Policy and value form the baseline. Test opponent prediction and discard risk as auxiliary heads in the pilot.
+**Decision.** Train one generalist network continuously. Load the [saved weights for the selected difficulty](../training/playing-model.md#difficulty-from-self-play-checkpoints) across all supported rulesets. Freeze 筑基 before neural self-play and retain later checkpoints for 心转手, 上层 and 鬼神. A shared residual network reads the acting seat’s hand, [available discard view](../training/playing-model.md#two-ways-to-observe-discards), visible table facts, compiled rule features and current decision window once. Four heads share that representation from initialization. Train policy and value throughout, check opponent and risk training data in stage 2, then train all four jointly in stage 3. Only the policy selects actions, including 理牌.
 
 | Head | Question it answers |
 | --- | --- |
@@ -182,22 +164,27 @@ Neither requires neural inference. Stage 3 assigns the shared neural policy to e
 
 **Example.** 团子 and another player might both be able to 胡 on 三万. The chance of paying anyone depends on how often their claims overlap and how the rules resolve multiple winners. Adding individual probabilities would double-count some outcomes. Even a dangerous 三万 can be worth discarding to avoid 查叫. The [shared evaluator](../training/playing-model.md#shared-evaluator) distinguishes a possible wait from an actual claim.
 
-**Evidence.** [AlphaGo Zero](https://deepmind.google/blog/alphago-zero-starting-from-scratch/) combined policy and value. The [MahJax riichi baseline](https://huggingface.co/nissymorimori/mahjax-baselines) does this with PPO. [Mortal](https://github.com/Equim-chan/Mortal/blob/main/mortal/train.py) uses shared features for action values and an auxiliary rank prediction. [Mahjong research on waits and score changes](https://www.jstage.jst.go.jp/article/jsaisigtwo/2019/SAI-034/2019_05/_article/-char/ja/) used separate networks, and [Suphx](https://arxiv.org/pdf/2003.13590) split decisions across five learned models. Our four heads are a design hypothesis. Compare them with the baseline in the [training pilot](../training/playing-model.md#testing-the-auxiliary-heads) before choosing the shipped model.
+**Evidence.** [AlphaGo Zero](https://deepmind.google/blog/alphago-zero-starting-from-scratch/) combined policy and value. The [MahJax riichi baseline](https://huggingface.co/nissymorimori/mahjax-baselines) does this with PPO. [Mortal](https://github.com/Equim-chan/Mortal/blob/main/mortal/train.py) uses shared features for action values and an auxiliary rank prediction. [Mahjong research on waits and score changes](https://www.jstage.jst.go.jp/article/jsaisigtwo/2019/SAI-034/2019_05/_article/-char/ja/) used separate networks, and [Suphx](https://arxiv.org/pdf/2003.13590) split decisions across five learned models. Use [held-out tests](../training/playing-model.md#testing-the-auxiliary-heads) to decide which opponent and risk predictions are reliable enough for the teacher.
 
 #### When the playing model runs
 
-**Decision.** Rust records events continuously and calls the stateless playing model only when a bot has a choice. Each call gets a fresh seat view with the ordered, observable history of this hand. Across hands carry forward only game state required by the ruleset, such as scores, dealer and deposits. No recurrent model state or background polling is required.
+For [practice timing](../product/rulesets.md#when-a-discard-can-be-claimed), block the next draw until the [runner](game-engine.md#time-limits-and-stalled-bots) resolves replies or automatic passes. Keep normal response timing independent of legal eligibility. Bot-only tables use the shorter independent limit.
+
+**Decision.** Rust records events continuously and calls the stateless playing model only when a bot has a choice. Each call gets a fresh seat view with the permitted discard and arrangement evidence for this hand. Across hands carry forward only game state required by the ruleset, such as scores, dealer and deposits. No recurrent model state or background polling is required.
 
 Keep player history, teacher memory and character voice packs out of bot decisions. With the same checkpoint, seat observation and decision randomness, changing earlier hands or swapping character voices must leave the bot’s scores for each action and its choice unchanged.
 
 - **On turn and during setup**, request a decision for choices such as 定缺, a discard, 暗杠 or 自摸. Rust handles automatic draws and forced transitions directly.
 - **Between turns**, check each active seat after a discard or a declaration that can trigger 抢杠胡. Ask each eligible bot once to choose among its available calls and 过. Skip inference when 过 is the only candidate after including enabled mistake attempts. Human prompt settings never suppress a bot’s opportunity.
 - **Competing claims** use the same event boundary. Keep replies private until Rust resolves priority and multiple winners under the ruleset. Ignore stale replies after 悔棋. A successful 碰 opens a fresh discard decision.
-- **Otherwise**, leave the bot idle. Rendering, tile movements and timers do not trigger inference. Teacher evaluation is a separate read-only request.
+- **理牌** is a [policy output](../training/playing-model.md#tile-arrangement-input-and-output). TypeScript interprets gestures and renders committed layouts. Rust validates and records logical edits. Schedule the bot’s routine choice just after a draw. Off-turn edits are valid and never transfer the turn. A voluntary policy edit returns control to the acting bot to complete its play. Automatic sorting runs inside the transition and requires no inference. Observers remain idle until their own decisions.
+- **Otherwise**, leave the bot idle. Rendering, observed tile movements and timers do not trigger inference. Teacher evaluation is a separate read-only request.
 
 **Check.** For a discard where every bot has only 过 in its candidate list, expect zero bot response evaluations. If one bot can 碰 or 杠, another can 胡 and every other responder has only 过, expect two seat evaluations, even when batched. Reverse their completion order and verify identical settlement or continuation.
 
 ### Host bindings
+
+**Proposed device budgets.** Measure a cold offline start, the largest mixed opponent lineup, voice and a background review together. Start with a 150 MB core download, 512 MB incremental peak working memory, a 5 s cold start and a 250 ms 95th-percentile local bot response target on the family Android phone and browser. Record optional packs separately. Revise these planning targets with device measurements before choosing which saved models to bundle. Defer or cancel background grading when it delays play.
 
 **Decision.** Use [Mozilla UniFFI](https://github.com/mozilla/uniffi-rs) with the third-party [uniffi-bindgen-react-native generator](https://github.com/jhugman/uniffi-bindgen-react-native) (`ubrn`). Describe the client API once in a thin Rust crate and generate target-specific TypeScript bindings. Expose one asynchronous TypeScript interface to the app. Keep the engine independent of binding code so self-play, benchmarks and the Rust backend can call it directly.
 
@@ -207,7 +194,7 @@ Keep player history, teacher memory and character voice packs out of bot decisio
 | macOS and Windows Electron | Load the native Rust library through `@ubjs/node` in an Electron [utility process](https://www.electronjs.org/docs/latest/api/utility-process). Expose specific operations to the renderer through an isolated [preload bridge](https://www.electronjs.org/docs/latest/tutorial/context-isolation). |
 | Android, iPhone and iPad | Use the generated React Native JSI bindings and TurboModule. Keep platform-specific view code in Swift and Kotlin. |
 
-Send committed actions to Rust and return the visible snapshot and events. Keep pointer samples, drag previews and [GPU textures](#desktop-frame-delivery) out of the Rust API. The C++ Skia renderer keeps its own platform integration, including [Emscripten](https://emscripten.org/docs/porting/connecting_cpp_and_javascript/Interacting-with-code.html) on web.
+Send committed actions to Rust and return the visible snapshot and events. Keep pointer samples, drag previews, frame scheduling and graphics resources in the client.
 
 **Verification.** Test a deal, discard, 悔棋 and teardown through the same TypeScript interface on every host. Verify that packaged Electron builds load the Node-API runtime and Rust library on macOS and Windows. If the Node runtime proves incompatible, use [napi-rs](https://github.com/napi-rs/napi-rs) for the desktop adapter alone.
 
@@ -239,7 +226,7 @@ Share one Rust library between installed apps and the Rust backend. Installed ap
 
 ### Teacher access to playing model decisions
 
-**Required.** Give the teacher LLM a read-only Rust tool to inspect selected internal decision data from the playing network. For the permitted seat and turn, expose candidate scores before action selection, the chosen action, the position value and any available opponent and risk estimates. Include the checkpoint, selection method and whether the result was recorded at play time or recomputed. A sampled move can differ from the highest-ranked one. Keep a stronger coaching model’s recommendation separate from the original bot’s choice.
+**Required.** Give the teacher LLM a read-only Rust tool to inspect selected internal decision data from the playing network. For the permitted seat and turn, expose candidate scores before action selection, the chosen action, the position value and only validated opponent and risk estimates. For earlier checkpoints such as 筑基, report untrained estimates as unavailable. Include the checkpoint, selection method and whether the result was recorded at play time or recomputed. A sampled move can differ from the highest-ranked one. Keep a stronger coaching model’s recommendation separate from the original bot’s choice.
 
 Apply [replay permissions](#teacher-replay-permissions) to these results and their caches. Live coaching can inspect the evaluation of the human’s view only. Another bot’s private scores could reveal its hand. In 四家复盘 each seat agent can inspect its own decision and the lead can compare their reports. If an output is unavailable, say so and allow [commentary](../product/teacher-agent.md#making-sense-of-神之一手) from the remaining clues.
 
@@ -261,6 +248,8 @@ Build seat results with the engine’s visibility rules before any model call. R
 **Permission check** — Give East and South the same decision and request `hands` from each. Verify that each sees only its own concealed tiles under ordinary rules. Repeat a lead’s successful `wall` request as South, including after warming the cache. It must fail. Reject a request for `after` when the cutoff is `before` the same discard.
 
 ### Four-seat review
+
+Use the original roster. A three-seat game supports ordinary review of three seats only. A retired winner retains a place in a four-seat review.
 
 For [四家复盘](../product/teacher-agent.md#四家复盘), the Rust teacher coordinates four independent seat agents and one lead. Bind the review to one game, hand, settled branch and decision. Check final settlement and the availability of a [full replay](game-history.md#file-format) on the device before granting any spectator access. The developer view toggle grants no agent permissions.
 
@@ -291,7 +280,7 @@ Keep each user's evidence, tool calls, replies and cancellations isolated, even 
 
 ## Application references
 
-- **Native integration** — Write Apple-specific code in Swift and Android-specific code in Kotlin. Use [Swift C++ interoperability](https://www.swift.org/documentation/cxx-interop/) or a small C interface on Apple platforms and [Kotlin with JNI](https://developer.android.com/training/articles/perf-jni) on Android. Prefer supported or generated bindings. Keep Objective-C, Objective-C++ and Java out of hand-written project code. Dependencies may use them internally.
+- **Native integration** — Keep Apple-specific adapters in Swift and Android-specific adapters in Kotlin, using generated bindings where practical.
 - **Web** — [React with TypeScript](https://react.dev/learn/typescript) covers typed components and hooks. [React DOM](https://react.dev/reference/react-dom/client/createRoot) shows how to mount the UI in a browser.
 - **Desktop** — [Electron’s process model](https://www.electronjs.org/docs/latest/tutorial/process-model) explains where the shared web UI runs and how it communicates with the desktop app.
 - **Mobile** — [React Native components](https://reactnative.dev/docs/intro-react-native-components) map to iOS and Android views. [Platform-specific code](https://reactnative.dev/docs/platform-specific-code) covers sharing logic while keeping web and native UI separate.
@@ -309,7 +298,7 @@ Keep each user's evidence, tool calls, replies and cancellations isolated, even 
 
 ## Settings and localization
 
-- Persist [game settings](../product/requirements.md#game-settings) per local profile. Snapshot the effective rules, experimental flags and three opponent levels at game start. Version custom rule combinations separately for scoring and history. Restore the snapshot on resume even if preferences changed.
+- Persist [game settings](../product/requirements.md#game-settings) per local profile. Snapshot the effective rules, experimental flags and the level of each of the two or three assigned opponents at game start. Version custom rule combinations separately for scoring and history. Restore the snapshot on resume even if preferences changed.
 - Use shared message catalogs for English (`en`), Japanese (`ja`), Simplified Chinese (`zh-Hans`), Traditional Chinese (`zh-Hant`) and Korean (`ko`). Keep tile, action and rule IDs language-independent. Changing language updates screens and the locale sent with new teacher requests without resetting the hand or rewriting saved chat.
 - Apply the player's [tile face preference](../product/requirements.md#tile-faces) in the shared presentation layer after the engine determines visibility. Map the same visible tile IDs to artwork across the table, puzzles, replay and teacher diagrams. Keep the preference out of rulesets and model inputs.
 - Switch tile styles mid-hand and replay the same actions. Verify identical tile order, concealed backs, legal moves, bot observations and scores. Check that corner labels remain readable on small discards.
@@ -327,11 +316,11 @@ TypeScript schedules animations and spoken announcements from visible game event
 
 Test a fast discard followed by 碰 with speech enabled, then rewind while the clips are queued. Confirm that old announcements stop and that switching devices or resuming the app preserves the chosen volume settings.
 
-**大牌 animations.** Default to Lottie JSON played through Skia’s [Skottie](https://skia.org/docs/user/modules/skottie/) on native targets and in the [web build](https://skia.org/docs/user/modules/canvaskit/). Reserve MP4 for optional pre-rendered scenes. Keep both offline and skippable. The game draws the actual tiles, pattern name and score in every locale. Ordinary tile motion stays in the renderer.
+**大牌 animations.** Use bundled Lottie JSON through a platform playback adapter for decorative overlays. Reserve MP4 for optional pre-rendered scenes. Keep both offline and skippable. The game draws the actual tiles, pattern name and score in every locale. Ordinary tile motion stays in the renderer.
 
 | Asset | Example | What to verify |
 | --- | --- | --- |
-| Lottie | Accents around the seven pairs as the renderer groups the winning hand | Verify the exported effects in Skottie on web and native builds and check frame rate on phones |
+| Lottie | Accents around the seven pairs as the renderer groups the winning hand | Verify the exported effects on web and native builds and check frame rate on phones |
 | MP4 | A pre-rendered dragon backdrop for 龙七对 | Check download size, offline decoding, startup time and skipping before the next timed decision |
 | 普通话 MP3 | Bundle one shared set of tile names and declaration clips | Check every ruleset offline, including honor tiles and ruleset-specific calls |
 
@@ -340,6 +329,8 @@ Test a fast discard followed by 碰 with speech enabled, then rewind while the c
 Use the same public table event for speech, tile sounds and visual feedback. Spoken announcements must work with all animations and banter disabled. Keep each seat’s voice stable during a game. Check intelligibility on a mono phone speaker as well as headphones. In a rapid discard and call, lower competing effects under speech and keep the visual sequence in sync. Cancel queued sounds when leaving the table or restoring a position.
 
 ### Spoken command recognition
+
+Before enabling voice on a target, replay the bot voice pack through its speaker with the microphone active. Require zero committed actions from playback alone, including 碰 and 胡. Test a human talking over the bot, noise, negation and a command near expiry. Measure false commits per hour, misses and delay per device and dialect. Block a failing pack while retaining manual controls.
 
 **Decision.** Use [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) locally for [tile names and four declarations](../product/requirements.md#spoken-commands). Its [open-vocabulary keyword spotter](https://k2-fsa.github.io/sherpa/onnx/kws/index.html) takes a keyword list and per-keyword thresholds without retraining. Use the native runtime on installed platforms and WebAssembly in a browser worker. Keep microphone audio local. No backend calls, service keys or custom speech training.
 
@@ -365,9 +356,11 @@ Keep voice selection separate from gameplay randomness. With the same deal, play
 
 ## Live tips and 复盘
 
-- Apply the [live tip thresholds](../product/teacher-agent.md#live-tip-thresholds) in shared Rust code on the device. Tag each claim as exact or estimated. Compare exact wait sets and counts directly, even when the evaluator is unavailable. Apply confidence checks to estimates. Keep the decision ID, evidence, threshold version and reason for offering or skipping a tip. Generate the topic locally. Check that the tip is still valid for the active branch before requesting an explanation.
+Keep the live path short. Run exact hand checks and at most one available policy evaluation for a new position. Reuse cached results. Never block the table on simulations. Precompute fixed assessments and defer expensive paired comparisons to 复盘 or idle desktop analysis. If a phone cannot finish a grade, mark it unresolved without suppressing a useful coaching opinion.
+
+- Apply the [live tip criteria](../product/teacher-agent.md#live-tip-thresholds) locally. Save the decision, observation, topic and basis for offering or skipping. Exact facts, grounded reads and confident subjective advice can qualify independently. Numerical grading runs separately. Recheck the branch and window before showing a notification and again on opening.
 - Test an isolated 三四六万 with the evaluator disabled. Verify the teacher’s deterministic analysis can trigger a narrower-wait tip without attaching a probability or grading the discard as a mistake. With the same visible evidence, changing opponents’ hidden tiles must leave that calculation unchanged.
-- Test values below, at and above each cutoff. Verify zero LLM requests for disabled, inconclusive, stale or ignored tips. Two taps on the same tip should start one request. Reopen saved explanations locally.
+- Test values below, at and above each cutoff. Verify zero LLM requests for disabled, generic, stale or ignored tips. Two taps on the same tip should start one request. Reopen saved explanations locally.
 - Store each [live estimate](../product/teacher-agent.md#live-estimates-and-post-game-facts) with the game, hand, branch, decision, observer, opponent, predicted event, probability when available, confidence, evidence and evaluator version. Preserve the original prediction even if the evaluator later changes.
 - After final settlement, use the local full replay to display all hands and compute exact facts for the same decision. Provide only the requested verified facts to post-game chat. Keep raw hands and wall order local. Isolate reveal messages and tool results from seat-only estimates, live chats, 悔棋 continuations, grading and the seat-only export.
 - Use one [structured response format](../product/teacher-agent.md#structured-analysis-and-open-conversation) across hosts. Bind each finding to its source decisions. Check tile references, actions and numerical claims against the visible evidence and tool results before display. Keep the selected finding with follow-up messages so “为什么？” still has a clear referent after reopening the thread.
@@ -441,7 +434,7 @@ For filtered exports, include opening totals for any rating window that begins b
 
 ## Model training
 
-- After [testing the playable game](methodology.md#play-and-test-the-game-before-training), use the [Rust training stack](../training/playing-model.md#training-stack) for headless PPO self-play. Use Burn for learning and inference and CubeCL with CUDA for batched simulation. Verify shared rules and benchmark GPU execution before scaling. Keep UI, rendering and audio out of training.
+- After [testing the playable game](methodology.md#play-and-test-the-game-before-training), use the [Rust training stack](../training/playing-model.md#training-stack) for headless PPO self-play. Run [parallel Rust tables on CPUs](../training/playing-model.md#cpu-simulation-and-gpu-learning) and use Burn on the GPU for batched inference and learning. Consider accelerating simulation only after profiling identifies a persistent rules-engine bottleneck. Keep UI, rendering and audio out of training.
 - Run [checkpoint benchmarks](../training/playing-model.md#mac-mini-benchmarks) on the Mac mini as a background job independent of the teacher service. Store checkpoint versions, rulesets, seeds and results locally.
-- [Playing model training](../training/playing-model.md) covers the proposed shared model and evaluation. [Ruleset comparison](../product/rulesets.md) covers the differences the game and model must handle.
-- [Cloud training infrastructure and budget](../training/cloud-infrastructure.md) compares providers under the ¥10,000 ceiling.
+- [Playing model training](../training/playing-model.md) covers the shared four-head model and evaluation. [Ruleset comparison](../product/rulesets.md) covers the differences the game and model must handle.
+- [Cloud training infrastructure and budget](../training/cloud-infrastructure.md) describes game counts, pilot benchmarks and projected costs across providers.

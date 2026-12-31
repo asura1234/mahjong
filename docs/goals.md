@@ -32,7 +32,7 @@ I also want to get back to a healthier routine. That means taking full days off,
 - **Agent design** — Build a coach that can explain why one discard was better than another, given what I knew at the time. Learn when the evidence is too weak to say anything useful.
 - **Backend development** — Build and run the coaching service on a Mac mini. Learn what happens when a request is slow, fails or gets retried halfway through a game.
 - **Web development** — Take the time to learn React and TypeScript properly. I want to be able to read, explain and change what the coding agents produce.
-- **Canvas architecture** — Show how I design an interactive canvas through the [Mahjong table](engineering/architecture.md#shared-skia-renderer). A player should be able to rearrange a hand, cancel a drag or swipe to discard across platforms. I want to [record those gestures](engineering/methodology.md#record-now-and-assert-later) while playing and turn them into repeatable UI tests.
+- **Canvas architecture** — Show how I design an interactive canvas through the [Mahjong table](engineering/architecture.md#typescript-canvas-renderer). A player should be able to rearrange a hand, cancel a drag or swipe to discard across platforms. I want to [record those gestures](engineering/methodology.md#record-now-and-assert-later) while playing and turn them into repeatable UI tests.
 
 ## Questions I’d love to answer
 

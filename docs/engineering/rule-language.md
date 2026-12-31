@@ -2,6 +2,8 @@
 
 **Proposed design.** A rule describes one mechanic. A ruleset selects rules. For example, 四川麻将 can include 定缺, 血战到底, 碰 and 七对. Each has a stable ID. Changing the response to 错碰 should require editing only the 碰 rule or its permitted parameters.
 
+A named ruleset version exposes only approved, bounded overrides. Resolve defaults once and use the resulting definition for preview, execution, replay identity and model features. New mechanics require reviewed Rust primitives.
+
 The [engine API](game-engine.md#rules-and-rulesets) accepts typed Rust values. The text syntax below is a compact way to author the same values. Parse once, resolve the entire ruleset before dealing and use the same compiled rules for play, scoring, training and replay.
 
 ## Player count
@@ -26,6 +28,11 @@ rule pong {
     pay(actor, other_seats, each(beans(200)), now),
     retry_same_obligation
   )
+  on attempt(pong) when discard_response & !(has_pair(offered) & may_claim) => punish(
+    wrong_pong,
+    pay(actor, other_seats, each(beans(200)), at_resolution),
+    forfeit_claim
+  )
   on attempt(pong) otherwise => impossible
 }
 ```
@@ -37,7 +44,7 @@ rule pong {
 | A player owes a discard and declares 碰 | Punishable | Pay the three other seats 200 金豆 each. Keep the discard due. |
 | An eligible player holds two matching tiles and claims a discard | Legal | Enter claim resolution. Only the winning claim consumes tiles. |
 
-`discard_response` and `own_discard_turn` refer to the acting seat’s decision. `has_pair(offered)` checks its own usable tiles. `may_claim` checks claim restrictions independent of rival replies. A declaration can be punishable even when it has no valid target. The example leaves other invalid 碰 cases impossible. A house rule can explicitly make a false claim with too few matching tiles punishable.
+`discard_response` and `own_discard_turn` refer to the acting seat’s decision. `has_pair(offered)` checks its own usable tiles. `may_claim` checks claim restrictions independent of rival replies. A declaration can be punishable even when it has no valid target. Use the [practice ruling table](../product/rulesets.md#required-steps-and-violations). Here `other_seats` includes retired seats. At three seats use 300 each. Freeze recipients when the window opens and commit response fines with the other rulings.
 
 **Resolution order**
 
@@ -48,7 +55,7 @@ rule pong {
 
 `retry_same_obligation` gives the actor a fresh decision key with the same outstanding duty and deadline. Retrying an old key cannot charge twice. `forfeit_claim` consumes the response. `end_hand` enters settlement. Validate recovery against the hook and reject missing payment terms, undefined recipients or a recovery with no way to continue.
 
-Use separate hooks for missed obligations and settlement. A required discard expiring can trigger 漏打. An optional claim expiring can resolve as 过. 查花猪 and 查叫 depend on the final position and [reason play ended](../product/rulesets.md#sichuan-settlement-checks). They can cost 金豆 even when every preceding action was legal. A bot watchdog failure has no gameplay hook.
+Use separate hooks for missed obligations and settlement. In practice a timed discard expiring triggers 漏打 once and leaves the discard due. An optional claim expiring resolves as 过. 查花猪 and 查叫 depend on the final position and [reason play ended](../product/rulesets.md#sichuan-settlement-checks). They can cost 金豆 even when every preceding action was legal. A bot watchdog failure has no gameplay hook.
 
 ## Hand patterns
 
