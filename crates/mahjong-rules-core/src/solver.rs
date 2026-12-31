@@ -769,19 +769,67 @@ impl Hand<'_> {
         }
     }
 
+    fn may_yield_structure(&self, p: &HandPattern) -> bool {
+        match p {
+            HandPattern::AnyOf(ps) | HandPattern::AllOf(ps) => {
+                ps.iter().any(|p| self.may_yield_structure(p))
+            }
+            // structural_candidates defers negations and wildcard properties.
+            _ => self
+                .structural_candidates(p)
+                .is_some_and(|ds| !ds.is_empty()),
+        }
+    }
+
+    fn flatten<'a>(p: &'a HandPattern, flat: &mut Vec<&'a HandPattern>) {
+        if let HandPattern::AllOf(ps) = p {
+            for part in ps {
+                Self::flatten(part, flat);
+            }
+        } else {
+            flat.push(p);
+        }
+    }
+
+    fn conjunction(&self, ps: &[HandPattern], d: Decomposition) -> Vec<Decomposition> {
+        let mut flat = Vec::with_capacity(ps.len());
+        for p in ps {
+            Self::flatten(p, &mut flat);
+        }
+        self.flat_conjunction(&flat, d)
+    }
+
     // Evaluate every clause on the same represented faces, keeping locked
     // melds separate from the concealed tiles.
-    fn conjunction(&self, ps: &[HandPattern], d: Decomposition) -> Vec<Decomposition> {
-        let Some(mut candidates) = ps.iter().find_map(|p| self.structural_candidates(p)) else {
+    fn flat_conjunction(&self, flat: &[&HandPattern], d: Decomposition) -> Vec<Decomposition> {
+        let Some(mut candidates) = flat.iter().find_map(|p| self.structural_candidates(p)) else {
+            // A mixed alternative can contribute groups or just a property.
+            // Split it only when no other requirement supplies the groups.
+            for (idx, &p) in flat.iter().enumerate() {
+                let HandPattern::AnyOf(alts) = p else {
+                    continue;
+                };
+                if !self.may_yield_structure(p) {
+                    continue;
+                }
+                let mut results = BTreeSet::new();
+                for alt in alts {
+                    let mut branch = flat[..idx].to_vec();
+                    Self::flatten(alt, &mut branch);
+                    branch.extend_from_slice(&flat[idx + 1..]);
+                    results.extend(self.flat_conjunction(&branch, d.clone()));
+                }
+                return results.into_iter().collect();
+            }
             if self.bag.wild.is_empty() {
-                return if ps.iter().all(|p| !self.solutions(p).is_empty()) {
+                return if flat.iter().all(|p| !self.solutions(p).is_empty()) {
                     vec![d]
                 } else {
                     vec![]
                 };
             }
             // Property-only conjunctions have no group search to bind their wilds.
-            return self.bind_properties(ps, &self.bag, d);
+            return self.bind_properties(flat, &self.bag, d);
         };
         candidates.retain(|candidate| {
             let mut tiles = candidate.represented().expect("complete interpretation");
@@ -802,7 +850,7 @@ impl Hand<'_> {
                 locked: self.locked.clone(),
                 ..*self
             };
-            ps.iter().all(|p| {
+            flat.iter().all(|p| {
                 h.solutions(p).iter().any(|other| {
                     other.represented().is_none()
                         || (other.pair == candidate.pair
@@ -817,7 +865,7 @@ impl Hand<'_> {
 
     fn bind_properties(
         &self,
-        ps: &[HandPattern],
+        ps: &[&HandPattern],
         b: &Bag,
         mut d: Decomposition,
     ) -> Vec<Decomposition> {
@@ -1262,6 +1310,46 @@ pub(crate) fn treasure_draw(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mixed_alternative_keeps_groups_and_independent_wildcard_properties() {
+        use HandPattern::*;
+        let wild = TileKind::Joker(JokerSlot::General);
+        let pair = TileKind::suited(Suit::Tong, 5);
+        let pattern = AllOf(vec![
+            AllOf(vec![AnyOf(vec![standard(4), Custom("gen".into())])]),
+            Not(Box::new(AllHonors)),
+        ]);
+        let east = TileKind::Wind(Wind::East);
+        for (fourth_set, has_root) in [
+            ([7, 8, 9].map(|n| TileKind::suited(Suit::Tiao, n)), false),
+            ([east; 3], true),
+        ] {
+            let tiles: Vec<_> = Suit::ALL
+                .into_iter()
+                .flat_map(|s| [1, 2, 3].map(|n| TileKind::suited(s, n)))
+                .chain(fourth_set)
+                .chain([pair, wild])
+                .collect();
+            let hand = Hand {
+                tiles: &tiles,
+                bag: bag(&tiles, &[], &[wild]).unwrap(),
+                melds: &[],
+                flowers: &[],
+                locked: vec![],
+                fly: false,
+            };
+            let ds = hand.solutions(&pattern);
+            // A wild 5-dot completes the pair. A wild East can instead
+            // satisfy gen only when the fourth set is the East triplet.
+            assert_eq!(ds.len(), 1 + usize::from(has_root));
+            assert!(ds.iter().any(|d| d.sets.len() == 4 && d.pair == Some(pair)));
+            if has_root {
+                let property = ds.iter().find(|d| d.pair.is_none()).unwrap();
+                assert_eq!(copies(&property.represented().unwrap(), east), 4);
+            }
+        }
+    }
 
     #[test]
     fn nested_properties_share_the_only_wildcard_with_or_without_groups() {

@@ -385,3 +385,38 @@ fn concealed_kong_only_shape_accepts_the_only_enabled_rob_source() {
         "only a concealed kong can be robbed: {quote:?}"
     );
 }
+
+#[test]
+fn mixed_alternative_preserves_the_only_possible_four_sets_and_pair() {
+    use mahjong_rules_core::find_decompositions_with_wildcards;
+    use HandPattern::*;
+    let mut rules = preset_by_id("ningbo-three").unwrap();
+    let tiles = [
+        ranks(Wan, "123"),
+        ranks(Tong, "1235"),
+        ranks(Tiao, "123789"),
+    ]
+    .concat();
+    let wild = TileKind::suited(Wan, 8);
+    let solve = |r: &ResolvedRuleset| {
+        find_decompositions_with_wildcards(r, &tiles, wild, &[], &[], &[wild])
+    };
+    let expected = solve(&rules.resolve(&[]).unwrap());
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].sets.len(), 4);
+    assert_eq!(expected[0].pair, Some(TileKind::suited(Tong, 5)));
+
+    // All thirteen natural faces are distinct. One wild cannot give four copies.
+    for clause in rules.rules.iter_mut().flat_map(|rule| &mut rule.clauses) {
+        if let Effect::AcceptShape(shape @ SetsAndPair { .. }) = &mut clause.effect {
+            *shape = AllOf(vec![
+                AnyOf(vec![shape.clone(), Custom("gen".into())]),
+                Not(Box::new(AllHonors)),
+            ]);
+        }
+    }
+    let actual = solve(&rules.resolve(&[]).unwrap());
+    assert_eq!(actual.len(), 1);
+    assert_eq!(actual[0].sets, expected[0].sets);
+    assert_eq!(actual[0].pair, expected[0].pair);
+}
