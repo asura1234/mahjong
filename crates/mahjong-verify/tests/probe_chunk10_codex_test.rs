@@ -316,3 +316,67 @@ fn a_pair_is_one_replacement_from_a_gen_wait_even_with_a_standard_alternative() 
         (1, 1)
     );
 }
+
+#[test]
+fn a_called_fly_counts_as_the_third_east_for_a_gen_wait() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let mut preset = preset_by_id("malaysia-3p").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        if let Effect::AcceptShape(HandPattern::SevenPairs { .. }) = &clause.effect {
+            clause.effect = Effect::AcceptShape(HandPattern::Custom("gen".into()));
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let east = TileKind::Wind(Wind::East);
+    let pong = Meld {
+        id: MeldId(0),
+        kind: MeldKind::Pong,
+        tiles: vec![east, east, TileKind::Joker(JokerSlot::General)],
+        from: Some(SeatId::SOUTH),
+        claimed_tile: Some(east),
+        concealed: false,
+    };
+    let mut hand = tiles("", "13579", "");
+    hand.extend([Wind::South, Wind::West, Wind::North].map(TileKind::Wind));
+    hand.extend([Dragon::Red, Dragon::Green].map(TileKind::Dragon));
+    check_wait(&r, hand, &[pong], east);
+}
+
+#[test]
+fn an_all_simples_alternative_preserves_the_improving_draw_to_a_standard_wait() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let mut preset = preset_by_id("riichi-wrc-2025").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        if let Effect::AcceptShape(HandPattern::ThirteenOrphans) = &clause.effect {
+            let terminal_or_honor = HandPattern::Custom("yao_jiu".into());
+            clause.effect = Effect::AcceptShape(HandPattern::Not(Box::new(terminal_or_honor)));
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let mut hand = tiles("123456789", "1", "9");
+    hand.extend([Wind::East, Wind::South].map(TileKind::Wind));
+    let one = TileKind::suited(Suit::Tong, 1);
+    let nine = TileKind::suited(Suit::Tiao, 9);
+
+    // Six terminals or honors rule out all simples after either replacement.
+    let faces: std::collections::BTreeSet<_> =
+        mahjong_rules_core::expand_inventory(&r.setup.tile_inventory)
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+    assert!(winning_tiles(&r, &hand, &[], &[], None, None).is_empty());
+    for i in 0..hand.len() {
+        for &tile in &faces {
+            let mut after = hand.clone();
+            after[i] = tile;
+            assert!(winning_tiles(&r, &after, &[], &[], None, None).is_empty());
+        }
+    }
+    let ready = tiles("123456789", "111", "9");
+    assert!(winning_tiles(&r, &ready, &[], &[], None, None).contains(&nine));
+    let before = shanten(&r, &hand, &[], None);
+    hand.push(one);
+    assert_eq!((before, shanten(&r, &hand, &[], None)), (2, 1));
+}
