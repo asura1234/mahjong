@@ -1,0 +1,1 @@
+../../_mahjong/scripts/submodule_state.py
