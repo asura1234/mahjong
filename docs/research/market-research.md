@@ -1,5 +1,7 @@
 # Market research for a Mahjong trainer
 
+Treat storefront ratings, download counts and rank records as separate indicators of reach. They cannot establish regional market share, exclusive three-seat preference or willingness to pay. Test those questions directly.
+
 25 December 2026 · Mainland China focus · Variant rankings updated 29 December 2026
 
 ## Commercial verdict
@@ -79,7 +81,7 @@ The [21 October 2026 牌譜屋 analysis](https://renaiyajun.info/mahjong-soul-ra
 | --- | --- | --- |
 | Keep four seats | 四川血战到底、广东鸡平胡、国标、四人立直 | Reuse seat locations. Adapt call prompts, scoring, indicators and the display of seats that have finished. |
 | Keep four seats and test tile spacing | [台湾十六张](https://www.hefenmahjong.com/zh-hant/rules/taiwanese), [Singapore animal tiles](https://mahjongsingapore.blogspot.com/2010/02/animal-tiles-and-their-use.html) | Check room for longer hands, exposed flowers and bonus tiles. |
-| Evaluate a separate three-seat layout | [湖北卡五星](https://mahjong-manual.readthedocs.io/zh-cn/latest/variants/hubei.html), [日本三麻](https://maru-jan.com/guide/table/game_3ma_rule.html), [Malaysian three-player Mahjong](https://www.sloperama.com/mahjongg/malaysian.html) | Choose opponent positions, remap discard areas and call directions, and check three-seat settlement and replay. |
+| Evaluate a separate three-seat layout | [湖北卡五星](https://mahjong-manual.readthedocs.io/zh-cn/latest/variants/hubei.html), [日本三麻](https://www.maru-jan.com/guide/table/game_3ma_rule.html), [Malaysian three-player Mahjong](https://www.sloperama.com/mahjongg/malaysian.html) | Choose opponent positions, remap discard areas and call directions, and check three-seat settlement and replay. |
 
 The most useful follow-up for the mainland audience is the share who normally play **only** a three-seat variant. Ask which game they played most in the last 30 days, how many seats it used and whether they also play four-seat Mahjong. Report answers separately for Hubei and the other target regions. Until then, the cost of deferring three seats in lost users is unknown.
 
@@ -89,7 +91,7 @@ The most useful follow-up for the mainland audience is the share who normally pl
 
 | Rank | Variant or family | Sample app | Ratings | Coverage |
 | ---: | --- | --- | ---: | --- |
-| 1 | 四川麻将 | [指尖四川麻将](https://apps.apple.com/cn/app/指尖四川麻将/id891616303) | ~220,000 | 血战到底、血流成河 and [other modes](https://game.xiaomi.com/viewpoint/1543958016_1774408104917_149) |
+| 1 | 四川麻将 | [指尖四川麻将](https://apps.apple.com/cn/app/指尖四川麻将/id891616303) | ~220,000 | 血战到底、血流红中、血流换三张 |
 | 2 | 广东麻将 | [雀神广东麻将](https://apps.apple.com/cn/app/雀神广东麻将-小程序官方版/id1539373908) | ~34,000 | 推倒胡、100张、红中王 |
 | 3 | 日本立直 / 川麻 | [雀姬麻将](https://apps.apple.com/cn/app/雀姬麻将/id1448486874) | ~10,000 | Includes 红中血流 alongside 立直 |
 | 4 | 国标麻将 | [国标麻将13张](https://apps.apple.com/cn/app/国标麻将13张/id551252620) | 2,474 | Marketed as 国标. Exact competition edition unverified |
