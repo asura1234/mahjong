@@ -84,7 +84,6 @@ dependencies = [
  "mahjong-types",
  "serde",
  "serde_json",
- "thiserror",
 ]
 
 [[package]]

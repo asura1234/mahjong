@@ -1,0 +1,196 @@
+use mahjong_rules_core::{find_decompositions, shanten, winning_tiles, RulesetExt};
+use mahjong_rules_presets::preset_by_id;
+use mahjong_types::*;
+use Suit::{Tiao, Tong, Wan};
+
+fn rules(id: &str) -> ResolvedRuleset {
+    preset_by_id(id).unwrap().resolve(&[]).unwrap()
+}
+
+fn suited(suit: Suit, ranks: &str) -> Vec<TileKind> {
+    ranks
+        .chars()
+        .map(|c| TileKind::suited(suit, c.to_digit(10).unwrap() as u8))
+        .collect()
+}
+
+fn meld(kind: MeldKind, tiles: Vec<TileKind>) -> Meld {
+    Meld {
+        id: MeldId(0),
+        tiles,
+        kind,
+        claimed_tile: None,
+        from: Some(SeatId::SOUTH),
+        concealed: false,
+    }
+}
+
+#[test]
+fn all_of_shape_distance_does_not_report_ready_on_non_flush_14_tile_hand() {
+    let r = rules("wuhan-hongzhong-gang");
+    let mut hand = suited(Wan, "12399");
+    hand.extend(suited(Tong, "456"));
+    hand.extend(suited(Tiao, "789111"));
+    assert_eq!(hand.len(), 14);
+    assert!(find_decompositions(&r, &hand[..13], hand[13], &[], &[]).is_empty());
+    for drop_idx in 0..hand.len() {
+        let mut rem = hand.clone();
+        rem.remove(drop_idx);
+        assert!(
+            winning_tiles(&r, &rem, &[], &[], None, None).is_empty(),
+            "discarding index {drop_idx} should not be tenpai"
+        );
+    }
+    assert!(
+        shanten(&r, &hand, &[], None) >= 1,
+        "14-tile hand with no win and no tenpai discard must have shanten >= 1, got {}",
+        shanten(&r, &hand, &[], None)
+    );
+}
+
+#[test]
+fn zi_shun_complete_and_tenpai_hands_report_negative_one_and_zero_shanten() {
+    let r = rules("nanchang");
+    let mut hand = vec![
+        TileKind::Wind(Wind::East),
+        TileKind::Wind(Wind::South),
+        TileKind::Wind(Wind::West),
+        TileKind::Dragon(Dragon::Red),
+        TileKind::Dragon(Dragon::Green),
+        TileKind::Dragon(Dragon::White),
+    ];
+    hand.extend(suited(Wan, "123"));
+    hand.extend(suited(Tong, "456"));
+    hand.extend(suited(Tiao, "77"));
+    assert_eq!(hand.len(), 14);
+    assert!(
+        !find_decompositions(&r, &hand[..13], hand[13], &[], &[]).is_empty(),
+        "zi_shun 14-tile hand must decompose as a legal win"
+    );
+    assert!(
+        winning_tiles(&r, &hand[..13], &[], &[], None, None).contains(&TileKind::suited(Tiao, 7)),
+        "zi_shun 13-tile hand must wait on 7s"
+    );
+    assert_eq!(shanten(&r, &hand, &[], None), -1);
+    assert_eq!(shanten(&r, &hand[..13], &[], None), 0);
+}
+
+#[test]
+fn four_of_a_kind_split_across_meld_and_concealed_is_not_tenpai() {
+    let r = rules("riichi-wrc-2025");
+    let one_m = TileKind::suited(Wan, 1);
+    let melds = [meld(MeldKind::Pong, vec![one_m; 3])];
+    let mut concealed = vec![one_m];
+    concealed.extend(suited(Tong, "456"));
+    concealed.extend(suited(Tiao, "789234"));
+    assert_eq!(concealed.len(), 10);
+    assert!(
+        winning_tiles(&r, &concealed, &melds, &[], None, None).is_empty(),
+        "all four copies of 1m are held across meld and concealed"
+    );
+    assert!(
+        shanten(&r, &concealed, &melds, None) >= 1,
+        "hand with zero winning tiles must not report shanten <= 0, got {}",
+        shanten(&r, &concealed, &melds, None)
+    );
+}
+
+#[test]
+fn fourth_copy_of_honor_after_triplet_does_not_reduce_shanten() {
+    let r = rules("riichi-wrc-2025");
+    let concealed = vec![
+        TileKind::Wind(Wind::East),
+        TileKind::Wind(Wind::East),
+        TileKind::Wind(Wind::East),
+        TileKind::Wind(Wind::East),
+        TileKind::Wind(Wind::South),
+        TileKind::Wind(Wind::South),
+        TileKind::Wind(Wind::South),
+        TileKind::Wind(Wind::South),
+        TileKind::Wind(Wind::West),
+        TileKind::Wind(Wind::West),
+        TileKind::Wind(Wind::West),
+        TileKind::Wind(Wind::North),
+        TileKind::Wind(Wind::North),
+    ];
+    assert_eq!(concealed.len(), 13);
+    // 3 triplets + pair = 11 tiles; 4th E and 4th S cannot start a 4th set (honors have no sequences
+    // and no 5th copy exists). Needs 3 copies of another tile => 2 draws to tenpai => shanten 2.
+    assert_eq!(shanten(&r, &concealed, &[], None), 2);
+}
+
+#[test]
+fn constrained_wildcard_14_tile_hand_without_tenpai_discard_is_not_zero_shanten() {
+    let mut r = rules("riichi-wrc-2025");
+    let j = TileKind::Joker(JokerSlot::General);
+    r.setup.wildcards.push(WildcardConfig {
+        wildcards: vec![j],
+        constraint: WildcardConstraint::HonorOnly,
+        dynamic_indicator: None,
+        max_per_hand: None,
+        no_wildcard_bonus_fan: None,
+    });
+    let mut hand = suited(Wan, "123456789");
+    hand.extend(suited(Tong, "15"));
+    hand.extend(suited(Tiao, "9"));
+    hand.push(j);
+    hand.push(j);
+    assert_eq!(hand.len(), 14);
+    assert!(find_decompositions(&r, &hand[..13], hand[13], &[], &[]).is_empty());
+    for drop_idx in 0..hand.len() {
+        let mut rem = hand.clone();
+        rem.remove(drop_idx);
+        assert!(
+            winning_tiles(&r, &rem, &[], &[], None, None).is_empty(),
+            "discarding index {drop_idx} should not be tenpai"
+        );
+    }
+    assert!(
+        shanten(&r, &hand, &[], None) >= 1,
+        "14-tile hand with HonorOnly wildcards and no tenpai discard must have shanten >= 1, got {}",
+        shanten(&r, &hand, &[], None)
+    );
+}
+
+#[test]
+fn all_honors_distance_rejects_suited_declared_melds() {
+    let mut r = rules("riichi-wrc-2025");
+    r.winning.accepted_shapes = vec![HandPattern::AllHonors];
+    let melds = [
+        meld(MeldKind::Chi, suited(Wan, "123")),
+        meld(MeldKind::Chi, suited(Tong, "456")),
+        meld(MeldKind::Chi, suited(Tiao, "789")),
+        meld(MeldKind::Pong, suited(Wan, "222")),
+    ];
+    let concealed = vec![TileKind::Wind(Wind::East), TileKind::Wind(Wind::South)];
+    assert!(find_decompositions(&r, &concealed[..1], concealed[1], &melds, &[]).is_empty());
+    assert!(winning_tiles(&r, &concealed[..1], &melds, &[], None, None).is_empty());
+    assert_eq!(shanten(&r, &concealed, &melds, None), 99);
+}
+
+#[test]
+fn a_single_called_fly_can_complete_a_chi_but_two_cannot() {
+    let r = rules("malaysia-3p");
+    let fly = TileKind::Joker(JokerSlot::General);
+    let mut chi = meld(
+        MeldKind::Chi,
+        vec![TileKind::suited(Tong, 2), TileKind::suited(Tong, 3), fly],
+    );
+    let hand = suited(Tong, "4567891119");
+    assert_eq!(shanten(&r, &hand, std::slice::from_ref(&chi), None), 0);
+    chi.tiles[0] = fly;
+    assert_eq!(shanten(&r, &hand, &[chi], None), 99);
+}
+
+#[test]
+fn multiple_vietnamese_slots_must_fit_their_own_groups() {
+    let r = rules("vietnam-160");
+    let joker = |slot| TileKind::Joker(JokerSlot::Specific(slot));
+    let mut hand = suited(Wan, "123456");
+    hand.extend(suited(Tong, "12"));
+    hand.extend(suited(Tiao, "789"));
+    hand.extend([TileKind::Dragon(Dragon::Green), joker(1), joker(5)]);
+    assert_eq!(shanten(&r, &hand, &[], None), -1);
+    hand[13] = joker(6);
+    assert!(shanten(&r, &hand, &[], None) >= 0);
+}

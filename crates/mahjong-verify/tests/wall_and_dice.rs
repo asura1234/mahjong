@@ -17,6 +17,8 @@ const WRC: &str = "riichi-wrc-2025";
 fn config(id: &str, seed: u64) -> GameConfig {
     let ruleset = preset_by_id(id).unwrap().resolve(&[]).unwrap();
     GameConfig {
+        dealer_streak: 0,
+        honba: 0,
         id: id.into(),
         seats: ruleset
             .seat_count()
@@ -52,13 +54,7 @@ fn sichuan_four_plus_three_walks_west_south_east_north_then_west() {
     assert_eq!(wall.procedure().seat_stacks, [14, 13, 14, 13]);
     assert_eq!(wall.total_tile_count(), 108);
     assert_eq!(wall.break_index(), 2 * (14 + 13 + 3));
-    assert_eq!(
-        wall.dice_rolls(),
-        [DiceRoll {
-            dice: vec![4, 3],
-            sum: 7
-        }]
-    );
+    assert_eq!(wall.dice_rolls(), [DiceRoll::new(vec![4, 3])]);
     let mut outside = vec![];
     for (seat, stacks) in [(W, 3..14), (S, 0..13), (E, 0..14), (N, 0..13), (W, 0..3)] {
         for stack_from_right in stacks {
@@ -117,7 +113,49 @@ fn seeded_deal_dice_and_full_wall_survive_restore_and_jsonl() {
             .map(|_| DiceRoll::new((0..p.dice.num_dice).map(|_| rng.roll_die(6)).collect()))
             .collect();
         assert_eq!(d.wall.dice_rolls, rolls);
-        ring.rotate_left(d.wall.break_index);
+        let expected_break_index = {
+            let clockwise = [0usize, 3, 2, 1];
+            let first_sum = rolls[0].sum() as usize;
+            let break_seat = (cfg.dealer.index() + first_sum - 1) % p.seat_stacks.len();
+            let seat_start_stack: usize = clockwise
+                .iter()
+                .take_while(|&&s| s != break_seat)
+                .map(|&s| usize::from(p.seat_stacks[s]))
+                .sum();
+            let skip_stacks: usize = match p.dice.break_policy {
+                WallBreakPolicy::StandardDiceSum {
+                    skip_rule: StackSkipRule::MinDie,
+                    ..
+                } => usize::from(*rolls.last().unwrap().dice().iter().min().unwrap()),
+                WallBreakPolicy::StandardDiceSum {
+                    skip_rule: StackSkipRule::Sum,
+                    ..
+                } => rolls.iter().map(|r| r.sum() as usize).sum(),
+                other => panic!("unexpected break policy {other:?} for {id}"),
+            };
+            let total_stacks: usize = p.seat_stacks.iter().map(|&s| usize::from(s)).sum();
+            ((seat_start_stack + skip_stacks) % total_stacks) * 2
+        };
+        if id == "mcr-144" {
+            // Seed 2077 stream 1: first throw [5, 4] (sum 9 -> East), second throw [3, 6]
+            // (combined skip 18 stacks = tile offset 36).
+            assert_eq!(
+                rolls,
+                vec![DiceRoll::new(vec![5, 4]), DiceRoll::new(vec![3, 6])]
+            );
+            assert_eq!(expected_break_index, 36);
+            assert_eq!(
+                [ring[36].0, ring[37].0, ring[38].0, ring[39].0,],
+                [
+                    PhysicalTileId(7),
+                    PhysicalTileId(62),
+                    PhysicalTileId(30),
+                    PhysicalTileId(58),
+                ]
+            );
+        }
+        assert_eq!(d.wall.break_index, expected_break_index, "{id}");
+        ring.rotate_left(expected_break_index);
         assert_eq!(d.wall.wall_order, ring);
         for (seat, hand) in d.hands.iter() {
             // Three rounds of four, then one tile each and a final tile to East.
@@ -547,33 +585,89 @@ fn robbing_souths_added_kong_preserves_the_pong_dora_and_live_wall() {
 
 #[test]
 fn last_flower_cannot_take_a_protected_indicator() {
-    // Combine a flower inventory with a protected tail to test the boundary
-    // independently of any one preset's bonus scoring.
-    let mut procedure = WallProcedure::standard_144();
-    procedure.dead_wall = WallProcedure::riichi_wrc_136().dead_wall;
-    let mut ring = expand_inventory(&TileInventorySpec::Standard144);
-    let spring = ring
-        .iter()
-        .position(|t| t.1 == TileKind::Flower(Flower::Spring))
-        .unwrap();
-    ring.swap(spring, 129);
-    procedure.dice.break_policy = WallBreakPolicy::SequentialFromIndex;
-    let mut wall =
-        Wall::build_with_fixed_dice(procedure, ring.clone(), E, vec![DiceRoll::new(vec![4, 3])])
-            .unwrap();
-    let mut outside = vec![];
-    for &tile in &ring[..130] {
-        assert_eq!(wall.draw_head(), Some(tile));
-        outside.push(tile.0);
+    // Ningbo-three has 8 mandatory flowers and a protected tail indicator at slot 143.
+    // Seven opening flowers consume replacement slots 142..136 (tail -> 136).
+    // Placing the eighth flower at slot 135 makes it the final live draw (live_remaining == 0).
+    let mut slots: Vec<_> = [0, 1, 2, 4, 5, 8, 9, 135]
+        .into_iter()
+        .zip(Flower::STANDARD_EIGHT.map(TileKind::Flower))
+        .collect();
+    slots.push((143, TileKind::suited(Tong, 4)));
+    let (mut g, t) = fixed_game("ningbo-three", &slots);
+    let indicator = deal(&t).wall.wall_order[143];
+    let last_flower = deal(&t).wall.wall_order[135];
+    assert_eq!(last_flower.1, TileKind::Flower(Flower::Chrysanthemum));
+    let bindings = g.bind_seats();
+    assert_eq!(
+        g.view(bindings.get(E).unwrap())
+            .unwrap()
+            .public_indicator_faces,
+        vec![indicator.1]
+    );
+    assert_eq!(g.snapshot().wall.cursor.tail, 136);
+    assert_eq!(
+        (
+            g.snapshot().wall.cursor.dead_wall_start,
+            g.snapshot().wall.cursor.dead_wall_end,
+        ),
+        (143, 144)
+    );
+
+    for index in 53..=135 {
+        let snap = g.snapshot();
+        let p = snap.turn.unwrap();
+        let h = snap.seat_states[p.index()].drawn.unwrap();
+        play(&mut g, p, |a| *a == Action::Discard(h));
+        respond(&mut g, None);
+        let draw = play(&mut g, p.next(SeatCount::Four), |a| *a == Action::Draw);
+        assert!(draw.events.iter().any(
+            |e| matches!(e.kind, EventKind::Drawn(d) if d.tile == deal(&t).wall.wall_order[index].0)
+        ));
     }
-    assert_eq!(ring[129].1, TileKind::Flower(Flower::Spring));
-    let exhausted = wall.snapshot();
-    assert_eq!(wall.draw_replacement(), None);
-    assert_eq!(wall.draw_head(), None);
-    assert_eq!(wall.snapshot(), exhausted);
-    assert_eq!(wall.dead_wall_unconsumed_count(), 14);
-    assert_eq!(wall.revealed_indicators(), [ring[138]]);
-    wall.verify_conservation(&outside).unwrap();
+
+    let snap = g.snapshot();
+    let p = snap.turn.unwrap();
+    assert_eq!(snap.wall.cursor.live_remaining, 0);
+    assert_eq!(
+        (
+            snap.wall.cursor.dead_wall_start,
+            snap.wall.cursor.dead_wall_end,
+        ),
+        (143, 144)
+    );
+    let flower_handle = snap.seat_states[p.index()]
+        .hand
+        .iter()
+        .find(|t| t.0 == last_flower.0)
+        .unwrap()
+        .1;
+    let end = play(&mut g, p, |a| *a == Action::ExposeFlower(flower_handle));
+    assert!(matches!(end.status, GameStatus::Finished(_)));
+    assert!(end.events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::HandSettled(s) if s.reason == SettlementReason::WallExhausted
+    )));
+    let after = g.snapshot();
+    let bindings = g.bind_seats();
+    assert_eq!(
+        g.view(bindings.get(E).unwrap())
+            .unwrap()
+            .public_indicator_faces,
+        vec![indicator.1]
+    );
+    assert_eq!(
+        (
+            after.wall.cursor.dead_wall_start,
+            after.wall.cursor.dead_wall_end,
+        ),
+        (143, 144)
+    );
+    assert_eq!(after.wall.cursor.tail, snap.wall.cursor.tail);
+    assert!(!end
+        .events
+        .iter()
+        .any(|e| matches!(e.kind, EventKind::Drawn(_))));
+    g.verify_tile_conservation().unwrap();
 }
 
 #[test]

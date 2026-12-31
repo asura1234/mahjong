@@ -1,7 +1,9 @@
-//! Independent v1 expectations from temp/orchestration/ruleset-clarifications.md.
+//! Independent v1 expectations from docs/product/rulesets.md.
 //! Keep this fixture self-contained so a checkout without temp/ still runs it.
 use mahjong_core::{Game, ReplayJsonl};
-use mahjong_rules_core::{expand_inventory, resolve_ruleset};
+use mahjong_rules_core::{
+    compute_win_transfers, expand_inventory, resolve_ruleset, ResolvedRulesetExt,
+};
 use mahjong_rules_presets::{all_presets, preset_by_id};
 use mahjong_runner::{
     Bot, Controller, DrawDiscardBot, FakeClock, RunLimits, RunMode, Runner, SeatBot, TreeSearchBot,
@@ -17,6 +19,8 @@ fn rules(id: &str) -> ResolvedRuleset {
 fn config(r: &ResolvedRuleset, seed: u64) -> GameConfig {
     let n = r.seat_count();
     GameConfig {
+        dealer_streak: 0,
+        honba: 0,
         id: GameId::new(format!("{}-{seed}", r.id)),
         ruleset: r.clone(),
         seats: n
@@ -101,6 +105,313 @@ fn play(r: &ResolvedRuleset, seed: u64, mixed: bool) {
     }
 }
 
+fn parse_tiles(text: &str) -> Vec<TileKind> {
+    let mut result = vec![];
+    for group in text.split_whitespace() {
+        let (ranks, suffix) = group.split_at(group.len() - 1);
+        for digit in ranks.chars() {
+            let rank = digit.to_digit(10).unwrap() as u8;
+            if suffix == "z" {
+                let kind = match rank {
+                    1..=4 => TileKind::Wind(Wind::ALL[rank as usize - 1]),
+                    5 => TileKind::Dragon(Dragon::White),
+                    6 => TileKind::Dragon(Dragon::Green),
+                    7 => TileKind::Dragon(Dragon::Red),
+                    _ => panic!("bad honor {group}"),
+                };
+                result.push(kind);
+            } else {
+                let suit = match suffix {
+                    "m" => Suit::Wan,
+                    "p" => Suit::Tong,
+                    "s" => Suit::Tiao,
+                    _ => panic!("bad group {group}"),
+                };
+                result.push(TileKind::suited(suit, rank));
+            }
+        }
+    }
+    result
+}
+
+fn ref_input(r: &ResolvedRuleset, winner: SeatId, hand_text: &str, source: WinSource) -> WinInput {
+    let mut concealed = parse_tiles(hand_text);
+    let winning_tile = concealed.pop().unwrap();
+    let seats: Vec<SeatId> = r.seat_count().seats().collect();
+    WinInput {
+        hand: CompletedHand {
+            concealed,
+            winning_tile,
+            melds: vec![],
+            flowers: vec![],
+            animals: vec![],
+        },
+        source,
+        context: ScoringContext {
+            ippatsu_eligible: false,
+            dealer_opening_hand: false,
+            first_uninterrupted_draw: false,
+            direct_kong_supplier: None,
+            visible_copies_of_winning_tile: 0,
+            wait_count: 0,
+            nine_gates_true_wait: false,
+            drawable_tiles_remaining: None,
+            dealer_streak: 0,
+            honba: 0,
+            winner,
+            dealer: SeatId::EAST,
+            active_seats: seats,
+            starting_seat_count: r.seat_count(),
+            seat_wind: Wind::ALL[winner.index()],
+            round_wind: Wind::East,
+            missing_suit: None,
+            declared: vec![],
+            is_last_wall_tile: false,
+            is_last_discard: false,
+            first_discard_after_kong: false,
+            chained_kong: false,
+            linked_kong_event: None,
+            dora_indicators: vec![],
+            ura_dora_indicators: vec![],
+            wildcards: vec![],
+            post_win_flips: vec![],
+        },
+    }
+}
+
+fn open_meld(input: &mut WinInput, kind: MeldKind, text: &str, from: SeatId) {
+    let tiles = parse_tiles(text);
+    input.hand.melds.push(Meld {
+        id: MeldId(input.hand.melds.len() as u16),
+        kind,
+        claimed_tile: tiles.first().copied(),
+        tiles,
+        from: Some(from),
+        concealed: false,
+    });
+}
+
+fn verify_reference_win(r: &ResolvedRuleset, expected_gain: i128) {
+    let ron = |from: SeatId| WinSource::Discard {
+        discard: EventId(20),
+        from,
+    };
+    let self_draw = WinSource::SelfDraw {
+        draw: EventId(20),
+        cause: DrawCause::Ordinary,
+    };
+    let e = SeatId::EAST;
+    let s = SeatId::SOUTH;
+    let w = SeatId::WEST;
+
+    let input = match r.id.as_str() {
+        "mcr-144" | "mcr-botzone-136" => {
+            // 8-point 无番和 ron: 16 + 8 + 8 = 32
+            let mut i = ref_input(r, e, "234m 123p 33z 67s 8s", ron(s));
+            open_meld(&mut i, MeldKind::Pong, "555p", s);
+            i
+        }
+        "hong-kong-qingzhang" => {
+            // Open 3-fan ron (all triplets, 1 non-seat flower -> 3 fan = 2 * 8 = 16)
+            let mut i = ref_input(r, s, "444p 666s 22p 88m 8m", ron(w));
+            open_meld(&mut i, MeldKind::Pong, "222m", e);
+            i.hand.flowers.push(TileKind::Flower(Flower::Autumn));
+            i
+        }
+        "taiwan-16" => {
+            // Nondealer 0-tai ron (5 sets + pair, includes a triplet to avoid ping_hu): 30
+            let mut i = ref_input(r, s, "222m 456m 789p 55p 67s 8s", ron(w));
+            open_meld(&mut i, MeldKind::Chi, "123p", e);
+            i
+        }
+        "riichi-wrc-2025" | "riichi-red-five" => {
+            // Nondealer 1 han 30 fu pinfu ron: 1000
+            ref_input(r, s, "123789s 456p 77m 45m 3m", ron(e))
+        }
+        "sanma-nuki" | "sanma-kita" => {
+            // Nondealer 1 han 30 fu tsumo (500 + 300 = 800): open tanyao with 30 fu
+            let mut i = ref_input(r, s, "234p 567p 345s 8p 8p", self_draw);
+            open_meld(&mut i, MeldKind::Pong, "222s", w);
+            i
+        }
+        "sichuan-xuezhan" | "sichuan-xueliu" => {
+            let mut i = ref_input(r, e, "123456m 23455p 78m 9m", ron(s));
+            i.context.missing_suit = Some(Suit::Tiao);
+            i
+        }
+        "sichuan-hongzhong" => {
+            // Soft reference uses one 红中 (no zero-wildcard doubling): 1
+            let mut i = ref_input(r, e, "123456m 2345p 7z 78m 9m", ron(s));
+            i.context.missing_suit = Some(Suit::Tiao);
+            i.context.wildcards = vec![RED];
+            i
+        }
+        "guangdong-jipinghu" => {
+            // 鸡胡 ron: 1 (no wind/dragon triplets)
+            ref_input(r, e, "123m 456p 789s 222p 55m", ron(s))
+        }
+        "guangdong-tuidaohu"
+        | "guangdong-100"
+        | "guangdong-huizhou"
+        | "guangdong-hongzhong-wang" => {
+            // Small self-draw 3 x 1 = 3
+            let hand = if r.id.as_str() == "guangdong-100" {
+                "123p 456p 789s 234s 55p"
+            } else {
+                "123m 456p 789s 234m 55p"
+            };
+            ref_input(r, e, hand, self_draw)
+        }
+        "wuhan-kaikoufan" | "wuhan-qipi-silai" => {
+            // Open soft ron with one wildcard in concealed hand (2/5/8 pair, 1 opening fan = 2)
+            let mut i = ref_input(r, e, "456p 789s 55m 2m 6z 4m", ron(s));
+            open_meld(&mut i, MeldKind::Chi, "123m", w);
+            i.context.wildcards = vec![TileKind::Dragon(Dragon::Green)];
+            i
+        }
+        "wuhan-hongzhong-gang" | "wuhan-hongzhong-facai-gang" => {
+            // Open ron (2/5/8 pair, 1 opening fan = 2)
+            let mut i = ref_input(r, e, "456p 789s 55m 23m 4m", ron(s));
+            open_meld(&mut i, MeldKind::Chi, "123m", w);
+            i
+        }
+        "hubei-kawuxing" | "kawuxing-xiaogan" | "kawuxing-suizhou" | "kawuxing-shiyan"
+        | "kawuxing-yicheng" => {
+            // 3-player plain self-draw (no 46+5 ka_wu_xing): 2 x 1 = 2
+            ref_input(r, e, "123p 789p 789s 234s 22p", self_draw)
+        }
+        "changsha" => {
+            // Nondealer 小胡 ron (2/5/8 pair): 1
+            ref_input(r, s, "123m 456p 789s 234m 55p", ron(w))
+        }
+        "hunan-hongzhong" => {
+            // Self-draw 3 x 2 = 6 (no birds)
+            ref_input(r, e, "123m 456p 789s 234m 55p", self_draw)
+        }
+        "hunan-zhuanzhuan"
+        | "guiyang-shangji"
+        | "guiyang-shangxiaji"
+        | "ningbo-three"
+        | "ningbo-seven"
+        | "ningbo-xueliu-seven" => {
+            // Plain ron: 1
+            ref_input(r, e, "123m 456p 789s 234m 55p", ron(s))
+        }
+        "dazhong-jj" => {
+            // Basic ron: 6
+            ref_input(r, e, "123m 456p 789s 234m 55p", ron(s))
+        }
+        "jilin" => {
+            // Two-sided ron (3 suits, terminal/honor, triplet/honor pair, 67s+8s wait): 1
+            ref_input(r, e, "123m 456p 111m 55p 67s 8s", ron(s))
+        }
+        "shanghai-qiaoma" => {
+            // Declared 敲 ron, 0 flowers: 1
+            let mut i = ref_input(r, e, "123m 456p 789s 234m 55p", ron(s));
+            i.context.declared.push(DeclarationKind::Qiao);
+            i
+        }
+        "shanghai-baida" => {
+            // Self-draw 3 x 1 = 3, 0 flowers
+            ref_input(r, e, "123m 456p 789s 234m 55p", self_draw)
+        }
+        "shanghai-qinghunpeng" => {
+            // All-triplets ron, 0 flowers: 1
+            ref_input(r, e, "111m 444p 777s 222m 55p", ron(s))
+        }
+        "hangzhou-white" | "hangzhou-flip" => {
+            // Nondealer self-draw: dealer pays 2, other two pay 1 each = 4
+            ref_input(r, s, "123m 456p 789s 234m 55p", self_draw)
+        }
+        "shenyang" => {
+            // Open ron (open set, 3 suits, terminal/honor, triplet/dragon pair): 1
+            let mut i = ref_input(r, e, "456p 789s 111m 55p", ron(s));
+            open_meld(&mut i, MeldKind::Chi, "123m", w);
+            i
+        }
+        "nanjing" => {
+            // Open small hand with 4 hard flowers, two-sided wait ron (0 soft flowers): 10 + 2*4 = 18
+            let mut i = ref_input(r, e, "456p 789s 55p 23m 4m", ron(s));
+            open_meld(&mut i, MeldKind::Chi, "123m", w);
+            i.hand.flowers.extend([
+                TileKind::Flower(Flower::Spring),
+                TileKind::Flower(Flower::Summer),
+                TileKind::Flower(Flower::Autumn),
+                TileKind::Flower(Flower::Winter),
+            ]);
+            i
+        }
+        "nanchang" => {
+            // Ron 2 + 1 + 1 = 4 (0 jing)
+            ref_input(r, e, "123m 456p 789s 234m 55p", ron(s))
+        }
+        "fuzhou" => {
+            // Ron 3 x 3 = 9 (5 sets + pair, 0 flowers, 0 gold)
+            ref_input(r, e, "123m 456m 789p 234s 567s 55p", ron(s))
+        }
+        "harbin" => {
+            // Declared 听 open ron (open set, sequence, triplet/red pair, terminal/red, >=2 suits): 1
+            let mut i = ref_input(r, e, "456p 789s 111m 55p", ron(s));
+            open_meld(&mut i, MeldKind::Chi, "123m", w);
+            i.context.declared.push(DeclarationKind::ChiTing);
+            i
+        }
+        "singapore" => {
+            // 1-tai ron (dragon triplet = 1 tai -> 2^1 = 2)
+            ref_input(r, e, "123m 456p 789s 777z 55p", ron(s))
+        }
+        "malaysia-3p" => {
+            // 5-fan ron: pure dots (3) + all triplets (2) = 5 fan -> 20*5 = 100 share -> 200 + 100 = 300
+            ref_input(r, e, "111p 333p 555p 777p 99p", ron(s))
+        }
+        "vietnam-160" => {
+            // 0-phan ron: 2 + 1 + 1 = 4
+            ref_input(r, e, "123m 456p 789s 234m 55p", ron(s))
+        }
+        other => panic!("missing reference win fixture for preset {other}"),
+    };
+
+    let score = r
+        .score_win(&input)
+        .unwrap_or_else(|e| panic!("{} reference win failed to score: {e:?}", r.id));
+    assert_eq!(
+        score.native_gain,
+        NativeAmount(expected_gain),
+        "{}: expected native gain {expected_gain}, got {score:?}",
+        r.id
+    );
+    assert_eq!(
+        score.gold_beans,
+        ExactRatio::from_int(100),
+        "{}: reference win must earn 100 gold beans",
+        r.id
+    );
+    let transfers = compute_win_transfers(r, &input, &score);
+    assert!(
+        !transfers.is_empty(),
+        "{}: expected non-empty transfers",
+        r.id
+    );
+    for t in &transfers {
+        assert_eq!(t.to, Account::Seat(input.context.winner), "{}", r.id);
+        assert_ne!(t.from, Account::Seat(input.context.winner), "{}", r.id);
+    }
+    let total_native: ExactRatio = transfers.iter().map(|t| t.native).sum();
+    let total_beans: ExactRatio = transfers.iter().map(|t| t.beans).sum();
+    assert_eq!(
+        total_native,
+        ExactRatio::from_int(expected_gain),
+        "{}: transfer native sum mismatch",
+        r.id
+    );
+    assert_eq!(
+        total_beans,
+        ExactRatio::from_int(100),
+        "{}: transfer beans sum mismatch",
+        r.id
+    );
+}
+
 // One test per preset keeps failures in one family from hiding the others.
 macro_rules! matrix {
     ($($case:ident, $id:literal, $stacks:expr, $size:literal, $gain:literal;)*) => {
@@ -117,6 +428,7 @@ macro_rules! matrix {
                     2 * stacks.iter().map(|&s| usize::from(s)).sum::<usize>());
                 assert!(r.reference_rate.is_positive());
                 assert_eq!(r.reference_rate, ExactRatio::new(100, $gain).unwrap());
+                verify_reference_win(&r, $gain);
                 play(&r, 17, false);
                 play(&r, 42, false);
                 play(&r, 2025, true);
@@ -543,6 +855,32 @@ fn harbin_only_the_accepted_chi_ting_declarer_learns_the_treasure() {
             .unwrap();
         table.act(west, chi.clone());
         table.pass_window();
+        let between_views = table
+            .access
+            .iter()
+            .map(|(_, a)| table.game.view(a).unwrap())
+            .collect::<Vec<_>>();
+        let bao_faces = |seat_views: &[SeatView]| -> Vec<(SeatId, Vec<TileKind>)> {
+            seat_views
+                .iter()
+                .map(|v| {
+                    let faces = v
+                        .table
+                        .iter()
+                        .flat_map(|s| s.revealed.iter())
+                        .filter(|r| r.reason == "bao")
+                        .map(|r| r.kind)
+                        .collect();
+                    (v.seat, faces)
+                })
+                .collect()
+        };
+        assert!(
+            bao_faces(&between_views)
+                .iter()
+                .all(|(_, faces)| faces.is_empty()),
+            "no seat may see private 宝 while the declaration discard awaits responses"
+        );
         table.pass_window();
         let views = table
             .access
@@ -553,6 +891,17 @@ fn harbin_only_the_accepted_chi_ting_declarer_learns_the_treasure() {
             .own
             .declared
             .contains(&DeclarationKind::ChiTing));
+        for (seat, faces) in bao_faces(&views) {
+            if seat == west {
+                assert_eq!(
+                    faces,
+                    vec![tail],
+                    "West must privately see the exact tail 宝 face"
+                );
+            } else {
+                assert!(faces.is_empty(), "{seat:?} must not see private 宝");
+            }
+        }
         (d, views)
     };
     let (before_a, a) = views(dots(6), dots(7));
@@ -635,7 +984,7 @@ fn shanghai_dragon_or_flower_indicator_makes_east_wild() {
 fn hangzhou_records_a_separate_post_deal_die() {
     let (game, _) = Game::start(config(&rules("hangzhou-flip"), 17)).unwrap();
     let wall = game.snapshot().wall;
-    let rolls: Vec<_> = wall.dice_rolls.iter().map(|r| r.dice.len()).collect();
+    let rolls: Vec<_> = wall.dice_rolls.iter().map(|r| r.dice().len()).collect();
     assert_eq!(
         rolls,
         [2, 1],
@@ -777,13 +1126,39 @@ fn malaysia_three_seats_and_four_fly_opening_win() {
         snap.wall.wall_order.iter().filter(|t| t.1 == fly).count(),
         4
     );
-    table.act(EAST, Action::OpeningWin);
-    table.pass_window();
+    let bot = DrawDiscardBot::new();
+    if let GameStatus::Waiting(keys) = table.game.status() {
+        for key in keys {
+            let access = table.access.get(key.seat).unwrap();
+            let decision = table.game.decision(access, key).unwrap();
+            assert_eq!(decision.view().phase, Phase::Setup);
+            let action = bot.choose(&decision.draw_discard_input()).unwrap();
+            table
+                .game
+                .submit(
+                    access,
+                    Command::Attempt {
+                        key: decision.key,
+                        action,
+                    },
+                )
+                .unwrap();
+        }
+    }
+    conserved(&table.game);
     let GameStatus::Finished(result) = table.game.status() else {
-        panic!("four Fly should end the hand")
+        panic!("four dealt Fly should settle at opening before any discard")
     };
     // Two opponents paying two shares each at 20 × 10 fan.
     assert_eq!(result.final_scores.get(EAST), Some(&NativeScore(800)));
+    assert_eq!(
+        result.final_scores.get(SeatId::SOUTH),
+        Some(&NativeScore(-400))
+    );
+    assert_eq!(
+        result.final_scores.get(SeatId::WEST),
+        Some(&NativeScore(-400))
+    );
 }
 
 #[test]
@@ -899,11 +1274,14 @@ fn ningbo_tail_face_and_successor_are_both_wild_only_in_seven() {
 #[test]
 fn fuzhou_repeats_bonus_flips_and_protects_the_suited_gold() {
     let spring = TileKind::Flower(Flower::Spring);
-    let table = Table::fixed(
+    let mut table = Table::fixed(
         "fuzhou",
         &[dots(7)],
         &[(143, spring), (142, dots(7)), (65, dots(4))],
     );
+    if table.decision(EAST).view().phase == Phase::Setup {
+        table.pass_window();
+    }
     let input = table.decision(EAST).tree_search_input();
     assert_eq!(
         (
@@ -913,6 +1291,13 @@ fn fuzhou_repeats_bonus_flips_and_protects_the_suited_gold() {
         (vec![spring], vec![dots(7)]),
         "runtime enforcement gap: East keeps bonus marker and repeats to suited gold"
     );
+    let gold = input.hand.iter().find(|t| t.kind == dots(7)).unwrap();
+    assert!(
+        !input.legal.contains(&Action::Discard(gold.handle)),
+        "suited gold must remain protected from discard"
+    );
+    let cursor = table.game.snapshot().wall.cursor;
+    assert_eq!(cursor.dead_wall_end - cursor.dead_wall_start, 1);
 }
 
 #[test]

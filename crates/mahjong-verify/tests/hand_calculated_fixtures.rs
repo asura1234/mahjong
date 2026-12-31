@@ -77,6 +77,16 @@ fn input(winner: SeatId, hand: &str, source: WinSource) -> WinInput {
         },
         source,
         context: ScoringContext {
+            ippatsu_eligible: false,
+            dealer_opening_hand: false,
+            first_uninterrupted_draw: false,
+            direct_kong_supplier: None,
+            visible_copies_of_winning_tile: 0,
+            wait_count: 0,
+            nine_gates_true_wait: false,
+            drawable_tiles_remaining: None,
+            dealer_streak: 0,
+            honba: 0,
             winner,
             dealer: E,
             active_seats: SEATS.to_vec(),
@@ -404,6 +414,8 @@ impl Table {
         .break_index();
         ring.rotate_right(offset);
         let config = GameConfig {
+            dealer_streak: 0,
+            honba: 0,
             id: "worked".into(),
             ruleset: r,
             sorting: SeatMap::new(),

@@ -32,8 +32,25 @@ fn seeded_sichuan_matchups_conserve_tiles_and_beans_after_every_action() {
             stats.seat_net_beans,
         );
         assert_eq!(stats.games_completed, GAMES, "{config}");
-        assert_eq!(stats.tile_conservation_failures, 0, "{config}");
-        assert_eq!(stats.ledger_conservation_failures, 0, "{config}");
+        assert!(
+            stats.total_decisions > 0,
+            "{config}: zero decisions recorded"
+        );
+        assert_eq!(
+            stats.tile_conservation_failures, 0,
+            "{config}: first conservation failure = {:?}",
+            stats.first_conservation_failure
+        );
+        assert_eq!(
+            stats.ledger_conservation_failures, 0,
+            "{config}: first conservation failure = {:?}",
+            stats.first_conservation_failure
+        );
+        assert!(
+            stats.first_conservation_failure.is_none(),
+            "{config}: unexpected conservation failure {:?}",
+            stats.first_conservation_failure
+        );
         assert_eq!(stats.seat_net_beans.len(), 4, "{config}");
         assert_eq!(
             stats.seat_net_beans.values().copied().sum::<ExactRatio>(),

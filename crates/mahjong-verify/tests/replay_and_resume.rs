@@ -75,6 +75,8 @@ fn fixture(id: &str, change_hidden: bool) -> (Table, Transition) {
         }
     }
     let config = GameConfig {
+        dealer_streak: 0,
+        honba: 0,
         id: id.into(),
         dealer: E,
         ruleset,

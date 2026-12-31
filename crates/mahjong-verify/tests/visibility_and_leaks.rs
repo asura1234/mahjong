@@ -1,8 +1,13 @@
 //! End-to-end information boundaries. Only the fixture builder sees the physical wall.
 use mahjong_bots::{Bot, TreeSearchBot};
-use mahjong_core::{input::check_pooled_ambiguity, Game, ReplayJsonl, SeatAccess};
+use mahjong_core::{
+    input::{build_policy_input, check_pooled_ambiguity},
+    Game, ReplayJsonl, SeatAccess,
+};
 use mahjong_rules_core::{expand_inventory, RulesetExt};
-use mahjong_rules_presets::{hubei_hunan::hubei_kawuxing, sichuan_xuezhan};
+use mahjong_rules_presets::{
+    hubei_hunan::hubei_kawuxing, riichi::riichi_wrc_2025, sichuan_xuezhan,
+};
 use mahjong_types::*;
 
 const E: SeatId = SeatId::EAST;
@@ -113,6 +118,8 @@ impl Table {
         let dice =
             vec![DiceRoll::new(vec![3; spec.num_dice as usize]); spec.rolls_per_hand as usize];
         let config = GameConfig {
+            dealer_streak: 0,
+            honba: 0,
             id: "visibility".into(),
             ruleset,
             dealer: E,
@@ -272,6 +279,33 @@ fn hidden_count(r: ResolvedRuleset, target: TileKind) {
         bot.choose(&before.tree_search_input()).unwrap(),
         bot.choose(&other.tree_search_input()).unwrap()
     );
+
+    // Repeat hidden-swap invisibility across forked games and JSONL saved-position resumes.
+    let fork_a = Table::bind(a.game.fork(BranchId(1)).unwrap().0);
+    let fork_b = Table::bind(b.game.fork(BranchId(1)).unwrap().0);
+    assert_private_change_invisible(&fork_a.decision(E), &fork_b.decision(E));
+
+    let resume_through_jsonl = |g: &Game, label: &str| {
+        let snap = g.snapshot();
+        let saved = SavedPosition {
+            source: RecordRef {
+                game_id: snap.game_id.clone(),
+                archive_path: None,
+                run_id: None,
+            },
+            at: snap.cursor,
+            snapshot: snap,
+        };
+        let mut line = vec![];
+        ReplayJsonl::write_position(&mut line, &saved).unwrap();
+        let decoded = ReplayJsonl::read_position(&mut line.as_slice())
+            .unwrap()
+            .unwrap();
+        Table::bind(Game::resume_from(&decoded, label.into()).unwrap())
+    };
+    let resumed_a = resume_through_jsonl(&a.game, "resumed-hidden-swap");
+    let resumed_b = resume_through_jsonl(&b.game, "resumed-hidden-swap");
+    assert_private_change_invisible(&resumed_a.decision(E), &resumed_b.decision(E));
     for table in [&mut a, &mut b] {
         table.pass();
         table.play(W, Action::Draw);
@@ -873,6 +907,62 @@ fn pooled_ambiguity_covers_furiten_missed_win_and_incomplete_coverage() {
 }
 
 #[test]
+fn pooled_policy_hides_active_furiten_restrictions_and_attempt_ordering() {
+    let r = riichi_wrc_2025().resolve(&[]).unwrap();
+    let mut base_hand = vec![m(3), m(4), p(2), p(2)];
+    base_hand.extend((1..=9).map(p));
+    let mut east_a = base_hand.clone();
+    east_a.push(m(5));
+    let mut east_b = base_hand;
+    east_b.push(t(1));
+    let draws = [t(2), t(3), t(4), t(5), m(5)];
+
+    let wall_a = ring(&r, [east_a, vec![t(1)], vec![], vec![]], &draws);
+    let wall_b = ring(&r, [east_b, vec![m(5)], vec![], vec![]], &draws);
+    let mut a = Table::start(r.clone(), wall_a);
+    let mut b = Table::start(r, wall_b);
+
+    a.discard(E, m(5));
+    a.pass();
+    a.draw_and_discard(S, t(1));
+    a.pass();
+
+    b.discard(E, t(1));
+    b.pass();
+    b.draw_and_discard(S, m(5));
+    b.pass();
+
+    for g in [&mut a, &mut b] {
+        g.draw_and_discard(W, t(3));
+        g.pass();
+        g.draw_and_discard(N, t(4));
+        g.pass();
+        g.draw_and_discard(E, t(5));
+        g.pass();
+        g.draw_and_discard(S, m(5));
+    }
+
+    let dec_a = a.decision(E);
+    let dec_b = b.decision(E);
+    assert!(dec_a.view().own.in_furiten);
+    assert!(!dec_b.view().own.in_furiten);
+
+    let direct_a = dec_a.policy_input(DiscardMode::Pooled, ArrangementMode::WithMoves);
+    let direct_b = dec_b.policy_input(DiscardMode::Pooled, ArrangementMode::WithMoves);
+    assert_eq!(direct_a.discards, direct_b.discards);
+    assert_eq!(direct_a.own, direct_b.own);
+    assert_eq!(direct_a.attempts, direct_b.attempts);
+    assert_eq!(bytes(&direct_a), bytes(&direct_b));
+
+    let guarded_a = build_policy_input(&dec_a, DiscardMode::Pooled, ArrangementMode::Hidden, true);
+    let guarded_b = build_policy_input(&dec_b, DiscardMode::Pooled, ArrangementMode::Hidden, true);
+    assert_eq!(guarded_a.discards, guarded_b.discards);
+    assert_eq!(guarded_a.own, guarded_b.own);
+    assert_eq!(guarded_a.attempts, guarded_b.attempts);
+    assert_eq!(bytes(&guarded_a), bytes(&guarded_b));
+}
+
+#[test]
 fn rearrangement_freezes_the_entire_window_and_only_later_exposes_layout() {
     let mut g = multi_window();
     let frozen = g.decisions();
@@ -937,6 +1027,25 @@ fn rearrangement_freezes_the_entire_window_and_only_later_exposes_layout() {
     assert_eq!(
         pooled,
         next.policy_input(DiscardMode::Pooled, ArrangementMode::LayoutOnly)
+    );
+    let ordered_layout = next.policy_input(DiscardMode::OrderedBySeat, ArrangementMode::LayoutOnly);
+    assert_eq!(
+        ordered_layout.others.get(W),
+        Some(&ArrangementView::LayoutOnly(layout.clone()))
+    );
+    let DiscardView::OrderedBySeat {
+        piles,
+        history: Some(events),
+    } = &ordered_layout.discards
+    else {
+        panic!("expected ordered discard history for LayoutOnly");
+    };
+    assert!(!piles.get(E).unwrap().is_empty());
+    assert!(
+        !events
+            .iter()
+            .any(|ev| matches!(ev, VisibleEvent::Arranged(mv) if mv.seat == W)),
+        "OrderedBySeat + LayoutOnly must not expose opponent movement events in history"
     );
     assert!(matches!(
         pooled.discards,

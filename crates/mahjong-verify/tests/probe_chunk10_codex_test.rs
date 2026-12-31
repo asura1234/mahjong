@@ -1,0 +1,166 @@
+use mahjong_rules_core::{find_decompositions, resolve_ruleset, shanten, winning_tiles};
+use mahjong_rules_presets::preset_by_id;
+use mahjong_types::{
+    Dragon, JokerSlot, Meld, MeldId, MeldKind, ResolvedRuleset, SeatId, Suit, TileKind, Wind,
+};
+
+fn rules(id: &str) -> ResolvedRuleset {
+    resolve_ruleset(&preset_by_id(id).unwrap(), &[]).unwrap()
+}
+
+fn tiles(wan: &str, tong: &str, tiao: &str) -> Vec<TileKind> {
+    Suit::ALL
+        .into_iter()
+        .zip([wan, tong, tiao])
+        .flat_map(|(suit, ranks)| ranks.bytes().map(move |r| TileKind::suited(suit, r - b'0')))
+        .collect()
+}
+
+fn check_wait(r: &ResolvedRuleset, mut hand: Vec<TileKind>, melds: &[Meld], draw: TileKind) {
+    assert!(winning_tiles(r, &hand, melds, &[], None, None).contains(&draw));
+    assert!(!find_decompositions(r, &hand, draw, melds, &[]).is_empty());
+    let before = shanten(r, &hand, melds, None);
+    hand.push(draw);
+    assert_eq!((before, shanten(r, &hand, melds, None)), (0, -1));
+}
+
+#[test]
+fn shanten_counts_nanchang_wind_run() {
+    let mut hand = tiles("1235", "456", "789");
+    hand.extend([Wind::East, Wind::South, Wind::West].map(TileKind::Wind));
+    check_wait(
+        &rules("nanchang"),
+        hand,
+        &[],
+        TileKind::suited(Suit::Wan, 5),
+    );
+}
+
+#[test]
+fn shanten_counts_called_fly_pong_as_one_set() {
+    let east = TileKind::Wind(Wind::East);
+    let pong = Meld {
+        id: MeldId(0),
+        kind: MeldKind::Pong,
+        tiles: vec![east, east, TileKind::Joker(JokerSlot::General)],
+        from: Some(SeatId::SOUTH),
+        claimed_tile: Some(east),
+        concealed: false,
+    };
+    let five = TileKind::suited(Suit::Tong, 5);
+    let mut hand = vec![five];
+    for dragon in Dragon::ALL {
+        hand.extend([TileKind::Dragon(dragon); 3]);
+    }
+    check_wait(&rules("malaysia-3p"), hand, &[pong], five);
+}
+
+fn check_no_ready_discard(r: &ResolvedRuleset, hand: &[TileKind], melds: &[Meld]) {
+    let (draw, rest) = hand.split_last().unwrap();
+    assert!(find_decompositions(r, rest, *draw, melds, &[]).is_empty());
+    for i in 0..hand.len() {
+        let mut after = hand.to_vec();
+        after.remove(i);
+        let waits = winning_tiles(r, &after, melds, &[], None, None);
+        assert!(waits.is_empty(), "discard {:?} leaves {waits:?}", hand[i]);
+    }
+    assert_eq!(shanten(r, hand, melds, None), 1);
+}
+
+#[test]
+fn shanten_does_not_wait_on_a_declared_kong() {
+    let r = rules("kawuxing-suizhou");
+    let kong = Meld {
+        id: MeldId(0),
+        kind: MeldKind::ConcealedKong,
+        tiles: vec![TileKind::suited(Suit::Tong, 3); 4],
+        from: None,
+        claimed_tile: None,
+        concealed: true,
+    };
+    let mut hand = tiles("", "12", "12345699");
+    assert!(winning_tiles(&r, &hand, std::slice::from_ref(&kong), &[], None, None).is_empty());
+    let before = shanten(&r, &hand, std::slice::from_ref(&kong), None);
+    hand.push(TileKind::Dragon(Dragon::Red));
+    let after = shanten(&r, &hand, std::slice::from_ref(&kong), None);
+    assert_eq!((before, after), (1, 1));
+}
+
+#[test]
+fn shanten_requires_a_live_discard_after_drawing_with_four_copies() {
+    let r = rules("kawuxing-suizhou");
+    let kong = Meld {
+        id: MeldId(0),
+        kind: MeldKind::ConcealedKong,
+        tiles: vec![TileKind::suited(Suit::Tong, 3); 4],
+        from: None,
+        claimed_tile: None,
+        concealed: true,
+    };
+    let mut hand = tiles("", "12", "55777789");
+    assert_eq!(shanten(&r, &hand, std::slice::from_ref(&kong), None), 1);
+    hand.push(TileKind::Dragon(Dragon::Red));
+    check_no_ready_discard(&r, &hand, &[kong]);
+}
+
+#[test]
+fn shanten_requires_a_legal_changsha_pair_after_discard() {
+    let r = rules("changsha");
+    check_no_ready_discard(&r, &tiles("123456", "12399", "789"), &[]);
+}
+
+#[test]
+fn shanten_respects_dragon_only_joker_beyond_tenpai() {
+    let r = rules("vietnam-160");
+    let melds: Vec<_> = [2, 5, 8]
+        .into_iter()
+        .enumerate()
+        .map(|(i, rank)| {
+            let tile = TileKind::suited(Suit::Tong, rank);
+            Meld {
+                id: MeldId(i as _),
+                kind: MeldKind::Pong,
+                tiles: vec![tile; 3],
+                from: Some(SeatId::SOUTH),
+                claimed_tile: Some(tile),
+                concealed: false,
+            }
+        })
+        .collect();
+    let mut hand = tiles("1", "", "9");
+    hand.extend([
+        TileKind::Wind(Wind::East),
+        TileKind::Joker(JokerSlot::Specific(5)),
+    ]);
+    // The four faces belong to disjoint groups. A set and pair can retain at most two.
+    let faces: std::collections::BTreeSet<_> =
+        mahjong_rules_core::expand_inventory(&r.setup.tile_inventory)
+            .into_iter()
+            .map(|(_, tile)| tile)
+            .filter(|t| !t.is_bonus())
+            .collect();
+    for i in 0..hand.len() {
+        for &replacement in &faces {
+            let mut after = hand.clone();
+            after[i] = replacement;
+            let waits = winning_tiles(&r, &after, &melds, &[], None, None);
+            assert!(waits.is_empty(), "{after:?} waits on {waits:?}");
+        }
+    }
+    let ready = tiles("111", "", "9");
+    assert!(winning_tiles(&r, &ready, &melds, &[], None, None)
+        .contains(&TileKind::suited(Suit::Tiao, 9)));
+    assert_eq!(shanten(&r, &hand, &melds, None), 2);
+}
+
+#[test]
+fn active_indicator_wild_changes_shanghai_distance() {
+    use mahjong_rules_core::shanten_with_wildcards;
+    let r = rules("shanghai-baida");
+    let east = TileKind::Wind(Wind::East);
+    let mut hand = tiles("123456", "1235", "789");
+    assert_eq!(shanten_with_wildcards(&r, &hand, &[], None, &[east]), 0);
+    hand.push(east);
+    assert_eq!(shanten(&r, &hand, &[], None), 0);
+    assert_eq!(shanten_with_wildcards(&r, &hand, &[], None, &[east]), -1);
+}

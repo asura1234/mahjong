@@ -24,6 +24,8 @@ fn start(preset: Ruleset, seed: u64, limits: RunLimits) -> Runner {
     let ruleset = resolve_ruleset(&preset, &[]).unwrap();
     let count = ruleset.seat_count();
     let config = GameConfig {
+        dealer_streak: 0,
+        honba: 0,
         id: GameId::new(format!("{}-{seed}", ruleset.id)),
         ruleset,
         seats: count
