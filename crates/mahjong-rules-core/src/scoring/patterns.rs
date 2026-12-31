@@ -539,6 +539,13 @@ impl Interpretation<'_> {
             "di_hu" if self.has_pattern("ren_hu") => first_discard(),
             "di_hu" => first_draw() || (self.r.setup.starting_hand_size == 16 && first_discard()),
             "ren_hu" => first_draw(),
+            "renho" => {
+                !self.draw()
+                    && matches!(self.input.source, WinSource::Discard { .. })
+                    && c.winner != c.dealer
+                    && self.closed
+                    && (c.first_uninterrupted_draw || first_discard())
+            }
             "ka_wu_xing" => won.rank() == Some(5) && self.wait == ClosedWait,
             "shu_kan" => return Some((concealed + light) as u32),
             "hong_zhong_gang" | "fa_cai_gang" | "lai_zi_gang" | "pi_gang" => {

@@ -352,6 +352,18 @@ impl Interpretation<'_> {
                 });
             }
         }
+        // WRC §11.5.4: renho is a standalone mangan. Dora can raise the
+        // ordinary alternative only if that hand has its own yaku.
+        if self.riichi() {
+            if let Some(i) = result.iter().position(|a| a.pattern.as_str() == "renho") {
+                let renho = result.remove(i);
+                if !result.iter().any(|a| a.qualifying)
+                    || self.share(&result)? <= self.share(std::slice::from_ref(&renho))?
+                {
+                    result = vec![renho];
+                }
+            }
+        }
         let bonus = self.bonus();
         let min = self.r.winning.min_score_points;
         let mut qualifying = 0;

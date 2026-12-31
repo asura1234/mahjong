@@ -101,7 +101,81 @@ impl Interpretation<'_> {
         }
     }
 
-    fn share(&self, awards: &[PatternAward]) -> Option<i128> {
+    // WRC §9.1.1. Concealed quads count as visible but cannot be fed.
+    // An added kong retains the ID and supplier of its original pong. The
+    // upgrade itself is self-supplied, so use completion order for four quads.
+    fn pao_supplier(&self, award: &PatternAward) -> Option<SeatId> {
+        use MeldKind::*;
+        if !award.qualifying || award.fan < 13 {
+            return None;
+        }
+        let name = award.pattern.as_str();
+        let melds = &self.input.hand.melds;
+        let last = match name {
+            "si_gang" => melds
+                .iter()
+                .filter(|m| matches!(m.kind, OpenKong | AddedKong | ConcealedKong))
+                .nth(3)
+                .filter(|m| m.kind == OpenKong)?,
+            "daisangen" | "da_si_xi" => {
+                let dragons = name == "daisangen";
+                let visible = melds.iter().filter(|m| {
+                    matches!(m.kind, Pong | OpenKong | AddedKong | ConcealedKong)
+                        && matches!(
+                            (dragons, m.tiles.first()),
+                            (true, Some(TileKind::Dragon(_))) | (false, Some(TileKind::Wind(_)))
+                        )
+                });
+                let required = if dragons { 3 } else { 4 };
+                if visible.clone().count() != required {
+                    return None;
+                }
+                visible
+                    .max_by_key(|m| m.id)
+                    .filter(|m| m.kind != ConcealedKong)?
+            }
+            _ => return None,
+        };
+        let c = &self.input.context;
+        last.from
+            .filter(|p| *p != c.winner && c.active_seats.contains(p))
+    }
+
+    fn riichi_payment(&self, seat: SeatId, base: i128, awards: &[PatternAward]) -> i128 {
+        let c = &self.input.context;
+        let from = supplier(self.input);
+        let dealer_win = c.winner == c.dealer;
+        let opponents = i128::from(c.starting_seat_count.as_u8() - 1);
+        let ron = if dealer_win { 6 } else { 4 };
+        let (units, counters) = match from {
+            Some(p) if p == seat => (ron, opponents),
+            Some(_) => (0, 0),
+            None => (if dealer_win || seat == c.dealer { 2 } else { 1 }, 1),
+        };
+        let honba = i128::from(c.honba) * 100;
+        let mut amount = (base * units + 99) / 100 * 100 + honba * counters;
+        // WRC §11.2.1. Reassign just the fed yakuman. The discarder
+        // keeps all counters on ron. Only a single-yakuman tsumo moves them.
+        for liable in awards.iter().filter_map(|a| self.pao_supplier(a)) {
+            let responsible = i128::from(seat == liable);
+            if from.is_some() {
+                amount += (responsible * ron - units) * 4000;
+            } else {
+                let total = if dealer_win {
+                    2 * opponents
+                } else {
+                    opponents + 1
+                };
+                amount += (responsible * total - units) * 8000;
+                if base == 8000 {
+                    amount += (responsible * opponents - 1) * honba;
+                }
+            }
+        }
+        amount
+    }
+
+    pub(super) fn share(&self, awards: &[PatternAward]) -> Option<i128> {
         let r = self.r;
         let has = |name: &str| awards.iter().any(|a| a.pattern.as_str() == name);
         let mut bonus = self.bonus().0;
@@ -136,7 +210,10 @@ impl Interpretation<'_> {
             );
         }
         if self.riichi() {
-            return Some(self.riichi_base(awards, fan + u32::try_from(bonus).ok()?));
+            if !has("renho") {
+                fan = fan.checked_add(u32::try_from(bonus).ok()?)?;
+            }
+            return Some(self.riichi_base(awards, fan));
         }
         let is_sichuan = self.sichuan();
         if is_sichuan {
@@ -410,48 +487,21 @@ impl Interpretation<'_> {
             } else if let McrStandard { base_per_seat } = r.payments.self_draw {
                 base_per_seat.0 + if pays { share } else { 0 }
             } else if self.riichi() {
-                let units = if !pays {
-                    0
-                } else if from.is_some() {
-                    if c.winner == c.dealer {
-                        6
-                    } else {
-                        4
-                    }
-                } else if dealer {
-                    2
-                } else {
-                    1
-                };
-                (share * units + 99) / 100 * 100
+                self.riichi_payment(seat, share, awards)
             } else if matches!(
                 r.setup.tile_inventory,
                 TileInventorySpec::Malaysian3p84 | TileInventorySpec::Vietnamese160
             ) || self.has_pattern("shi_san_lan")
             {
-                share
-                    * if rob && robbery.is_none() && self.has_pattern("shi_san_lan") && pays {
-                        4
-                    } else if pays {
-                        2
-                    } else {
-                        1
-                    }
+                share * if pays { 2 } else { 1 }
             } else if self.has_pattern("fuzhou_base") {
                 share
             } else if !pays {
                 0
             } else if self.has_pattern("xiao_hua_hu") {
-                share
-                    * if rob && robbery.is_none() {
-                        3
-                    } else if from.is_some() {
-                        2
-                    } else {
-                        1
-                    }
+                share * if from.is_some() { 2 } else { 1 }
             } else if self.has_pattern("di") && dealer {
-                share + 10
+                share + 10 + 20 * i128::from(c.dealer_streak)
             } else if self.has_pattern("jiang_jiang_hu") && dealer {
                 share + 1
             } else if from.is_none()
