@@ -45,45 +45,10 @@ pub fn shanten_with_wildcards(
     {
         return 99;
     }
-    // A fifth represented copy needs a joker, either held or drawable.
-    // Credit the extra natural tile here, never the future draw itself.
-    let mut quad_wild = vec![];
-    let configs = &ruleset.setup.wildcards;
-    if b.n.contains(&4) && (!configs.is_empty() || !dynamic.is_empty()) {
-        let mut used = vec![0; configs.len()];
-        let mut exposed =
-            TileCounts::from_tiles(melds.iter().flat_map(|m| m.tiles.iter().copied()));
-        for (_, t) in expand_inventory(&ruleset.setup.tile_inventory) {
-            if exposed.remove(t, 1)
-                || t.is_bonus()
-                || missing_suit.is_some_and(|s| t.suit() == Some(s))
-                || ruleset
-                    .setup
-                    .bonuses
-                    .iter()
-                    .any(|b| b.auto_replace && b.bonus_tiles.contains(&t))
-            {
-                continue;
-            }
-            if let Some((i, w)) = wild_config(t, configs, dynamic) {
-                used[i] += 1;
-                if configs[i]
-                    .max_per_hand
-                    .is_none_or(|m| used[i] <= usize::from(m))
-                {
-                    quad_wild.push(w);
-                }
-            } else if dynamic.contains(&t.base_kind()) {
-                quad_wild.push(Wild {
-                    rule: WildcardConstraint::AnyPlayable,
-                    slot: None,
-                });
-            }
-        }
-    }
-    let start = ruleset.setup.starting_hand_size;
     let shapes = &ruleset.winning.accepted_shapes;
-    let estimate_for = |bag: &Bag| best_estimate(shapes, bag, &locked, &quad_wild, start);
+    let (table, quad_wild) = table_stock(ruleset, melds, missing_suit, dynamic, b.n.contains(&4));
+    let start = usize::from(table.start);
+    let estimate_for = |bag: &Bag| best_estimate(shapes, bag, &locked, &quad_wild, &table);
     let estimate = estimate_for(&b);
     if let Some(bound) = estimate {
         if bound > 0 {
@@ -124,31 +89,18 @@ pub fn shanten_with_wildcards(
         }
     }
 
-    // A partial estimate can rank non-ready hands, but must never rule
-    // out a completion or wait supplied by an unestimated alternative.
-    let positive_fallback = || {
-        if estimate.is_none() {
-            known_estimate(shapes, &b, &locked, &quad_wild, start)
-                .unwrap_or(1)
-                .max(1)
-        } else {
-            1
-        }
-    };
+    // An unestimated alternative may beat every known distance. Once
+    // exact checks rule out wins and waits, only one is guaranteed.
     let len = concealed.len() + locked.len() * 3;
     let ready = |hand: &[TileKind]| {
         !winning_tiles_with_wildcards(ruleset, hand, melds, &[], missing_suit, None, dynamic)
             .is_empty()
     };
-    if len == usize::from(start) {
-        return if ready(concealed) {
-            0
-        } else {
-            positive_fallback()
-        };
+    if len == start {
+        return i8::from(!ready(concealed));
     }
-    if len != usize::from(start) + 1 {
-        return estimate.unwrap_or_else(positive_fallback);
+    if len != start + 1 {
+        return estimate.unwrap_or(1);
     }
     if tiles.len() == concealed.len()
         && solve(ruleset, concealed, melds, &[], dynamic, None)
@@ -186,7 +138,114 @@ pub fn shanten_with_wildcards(
         }
         rest.insert(i, t);
     }
-    positive_fallback()
+    1
+}
+
+#[derive(Clone, Copy)]
+struct TableStock {
+    start: u8,
+    declared: Counts,
+    stock: Counts,
+    wild_supply: Counts,
+}
+
+impl TableStock {
+    fn slots(&self, locked: &[SetGroup]) -> usize {
+        (usize::from(self.start) + 1).saturating_sub(locked.len() * 3)
+    }
+
+    fn held(&self, b: &Bag, i: usize) -> usize {
+        usize::from(b.n[i])
+            + usize::from(self.declared[i])
+            + b.wild.iter().filter(|w| w.permits(i, false)).count()
+    }
+}
+
+// Keep the ordinary search independent of inventory expansion.
+fn needs_stock(p: &HandPattern) -> bool {
+    match p {
+        HandPattern::AnyOf(ps) | HandPattern::AllOf(ps) => ps.iter().any(needs_stock),
+        HandPattern::Custom(id) => matches!(id.as_str(), "gen" | "yao_jiu"),
+        _ => false,
+    }
+}
+
+fn table_stock(
+    ruleset: &ResolvedRuleset,
+    melds: &[Meld],
+    missing_suit: Option<Suit>,
+    dynamic: &[TileKind],
+    has_quad: bool,
+) -> (TableStock, Vec<Wild>) {
+    let setup = &ruleset.setup;
+    let mut table = TableStock {
+        start: setup.starting_hand_size,
+        declared: [0; 34],
+        stock: [0; 34],
+        wild_supply: [0; 34],
+    };
+    let mut quad_wild = vec![];
+    let configs = &setup.wildcards;
+    let need_quad = has_quad && (!configs.is_empty() || !dynamic.is_empty());
+    if !need_quad && !ruleset.winning.accepted_shapes.iter().any(needs_stock) {
+        return (table, quad_wild);
+    }
+    for &t in melds.iter().filter(|m| ordinary(m)).flat_map(|m| &m.tiles) {
+        if let Some(i) = index(t) {
+            table.declared[i] += 1;
+        }
+    }
+
+    // Table stock includes calls. A fifth represented copy for a standard
+    // set and pair can use only a joker outside those calls.
+    let mut exposed = TileCounts::from_tiles(melds.iter().flat_map(|m| m.tiles.iter().copied()));
+    let mut used = vec![(0usize, 0usize); configs.len()];
+    for (_, t) in expand_inventory(&setup.tile_inventory) {
+        if t.is_bonus()
+            || missing_suit.is_some_and(|s| t.suit() == Some(s))
+            || setup
+                .bonuses
+                .iter()
+                .any(|b| b.auto_replace && b.bonus_tiles.contains(&t))
+        {
+            continue;
+        }
+        let printed = index(t);
+        if let Some(i) = printed {
+            table.stock[i] = table.stock[i].saturating_add(1);
+        }
+        let available = need_quad && !exposed.remove(t, 1);
+        let wild = if let Some((k, w)) = wild_config(t, configs, dynamic) {
+            let (total, free) = &mut used[k];
+            *total += 1;
+            *free += usize::from(available);
+            let limit = configs[k].max_per_hand.map_or(usize::MAX, usize::from);
+            if available && *free <= limit {
+                quad_wild.push(w);
+            }
+            if *total > limit {
+                continue;
+            }
+            w
+        } else if dynamic.contains(&t.base_kind()) {
+            let w = Wild {
+                rule: WildcardConstraint::AnyPlayable,
+                slot: None,
+            };
+            if available {
+                quad_wild.push(w);
+            }
+            w
+        } else {
+            continue;
+        };
+        for (i, supply) in table.wild_supply.iter_mut().enumerate() {
+            if printed != Some(i) && wild.permits(i, false) {
+                *supply = supply.saturating_add(1);
+            }
+        }
+    }
+    (table, quad_wild)
 }
 
 // An unestimated alternative could beat every known distance. Only prune
@@ -196,28 +255,11 @@ fn best_estimate(
     b: &Bag,
     locked: &[SetGroup],
     quad_wild: &[Wild],
-    start: u8,
+    table: &TableStock,
 ) -> Option<i8> {
     ps.iter().try_fold(99, |best, p| {
-        Some(best.min(distance(p, b, locked, quad_wild, start)?))
+        Some(best.min(distance(p, b, locked, quad_wild, table)?))
     })
-}
-
-// An impossible shape offers no useful distance when a sibling is unknown.
-fn known_estimate(
-    ps: &[HandPattern],
-    b: &Bag,
-    locked: &[SetGroup],
-    quad_wild: &[Wild],
-    start: u8,
-) -> Option<i8> {
-    ps.iter()
-        .filter_map(|p| match p {
-            HandPattern::AnyOf(options) => known_estimate(options, b, locked, quad_wild, start),
-            _ => distance(p, b, locked, quad_wild, start),
-        })
-        .filter(|&bound| bound < 99)
-        .min()
 }
 
 // None means there is no estimate for this predicate. A known impossible
@@ -227,7 +269,7 @@ fn distance(
     b: &Bag,
     locked: &[SetGroup],
     quad_wild: &[Wild],
-    start: u8,
+    table: &TableStock,
 ) -> Option<i8> {
     let wild = b.wild.len() as i8;
     Some(match p {
@@ -291,12 +333,12 @@ fn distance(
             let pair = ORPHANS.iter().any(|&i| b.n[i] > 1);
             (13 - distinct - i8::from(pair) - wild).max(-1)
         }
-        HandPattern::AnyOf(ps) => return best_estimate(ps, b, locked, quad_wild, start),
-        HandPattern::AllOf(ps) => return conjunction_distance(ps, b, locked, quad_wild, start),
+        HandPattern::AnyOf(ps) => return best_estimate(ps, b, locked, quad_wild, table),
+        HandPattern::AllOf(ps) => return conjunction_distance(ps, b, locked, quad_wild, table),
         HandPattern::Custom(id)
             if matches!(id.as_str(), "qing_yi_se" | "hun_yi_se" | "jiang_jiang_hu") =>
         {
-            return conjunction_distance(std::slice::from_ref(p), b, locked, quad_wild, start)
+            return conjunction_distance(std::slice::from_ref(p), b, locked, quad_wild, table)
         }
         HandPattern::AllHonors => {
             if locked
@@ -310,19 +352,48 @@ fn distance(
                 .iter()
                 .filter(|w| (27..34).any(|i| w.permits(i, false)))
                 .count();
-            (start as i8
+            (table.start as i8
                 - b.n[27..].iter().sum::<u8>() as i8
                 - usable as i8
                 - 3 * locked.len() as i8)
                 .max(-1)
         }
         HandPattern::Custom(id) if id.as_str() == "zi_shun" => {
-            honor_distance(b, locked, 4, 0, quad_wild, start)
+            honor_distance(b, locked, 4, 0, quad_wild, table)
         }
         HandPattern::Custom(id) if id.as_str() == "san_jin_dao" => (2 - wild).max(-1),
         HandPattern::Custom(id) if id.as_str() == "si_hong_zhong" => (3 - wild).max(-1),
-        // Harbin's private treasure is awarded only at scoring time.
-        HandPattern::Custom(id) if id.as_str() == "mo_bao" => 99,
+        HandPattern::Custom(id) if id.as_str() == "gen" => {
+            let slots = table.slots(locked);
+            (0..34)
+                .filter_map(|i| {
+                    let held = table.held(b, i);
+                    if held >= 4 {
+                        Some(-1)
+                    } else if usize::from(table.declared[i]) + slots >= 4
+                        && table.stock[i].saturating_add(table.wild_supply[i]) >= 4
+                    {
+                        Some(3 - held as i8)
+                    } else {
+                        None
+                    }
+                })
+                .min()
+                .unwrap_or(99)
+        }
+        HandPattern::Custom(id) if id.as_str() == "yao_jiu" => {
+            if ORPHANS.iter().any(|&i| table.held(b, i) > 0) {
+                -1
+            } else if table.slots(locked) > 0
+                && ORPHANS
+                    .iter()
+                    .any(|&i| table.stock[i] > 0 || table.wild_supply[i] > 0)
+            {
+                0
+            } else {
+                99
+            }
+        }
         HandPattern::Custom(id)
             if matches!(
                 id.as_str(),
@@ -357,7 +428,7 @@ fn distance(
                         }
                         "zu_he_long" | "knitted_straight" if locked.len() <= 1 => {
                             9 - used
-                                + distance(&standard(1), &rest, locked, quad_wild, start)
+                                + distance(&standard(1), &rest, locked, quad_wild, table)
                                     .expect("standard distance")
                         }
                         _ => 99,
@@ -398,7 +469,9 @@ fn distance(
                         pair_ranks: None,
                     }
                 }
-                _ => return None,
+                // The solver rejects all other custom shapes, including
+                // mo_bao, which is awarded only at scoring time.
+                _ => return Some(99),
             };
             if matches!(id.as_str(), "qing_qi_dui" | "qing_long_qi_dui" | "qing_dui") {
                 return conjunction_distance(
@@ -406,10 +479,10 @@ fn distance(
                     b,
                     locked,
                     quad_wild,
-                    start,
+                    table,
                 );
             }
-            return distance(&shape, b, locked, quad_wild, start);
+            return distance(&shape, b, locked, quad_wild, table);
         }
         HandPattern::Not(_) => return None,
         _ => 99,
@@ -421,7 +494,7 @@ fn conjunction_distance(
     b: &Bag,
     locked: &[SetGroup],
     quad_wild: &[Wild],
-    start: u8,
+    table: &TableStock,
 ) -> Option<i8> {
     // A conjunction needs at least as many draws as every required
     // component. Apply face restrictions before retaining groups.
@@ -452,9 +525,12 @@ fn conjunction_distance(
             return Some(99);
         }
         let mut filtered = b.clone();
+        let mut table = *table;
         for (i, n) in filtered.n.iter_mut().enumerate() {
             if !allows(face(i)) {
-                *n = 0
+                *n = 0;
+                table.stock[i] = 0;
+                table.wild_supply[i] = 0;
             }
         }
         filtered
@@ -466,14 +542,14 @@ fn conjunction_distance(
                     if matches!(id.as_str(), "qing_yi_se" | "hun_yi_se" | "jiang_jiang_hu") =>
                 {
                     Some(
-                        (start as i8
+                        (table.start as i8
                             - 3 * locked.len() as i8
                             - filtered.n.iter().sum::<u8>() as i8
                             - filtered.wild.len() as i8)
                             .max(-1),
                     )
                 }
-                _ => distance(q, &filtered, locked, quad_wild, start),
+                _ => distance(q, &filtered, locked, quad_wild, &table),
             })
             .max()
     };
@@ -492,7 +568,7 @@ fn honor_distance(
     sets: u8,
     offset: usize,
     quad_wild: &[Wild],
-    start: u8,
+    table: &TableStock,
 ) -> i8 {
     if sets as usize <= locked.len() {
         return 99;
@@ -512,11 +588,11 @@ fn honor_distance(
         rest.wild.truncate(rest.wild.len() - used);
         let cost = (missing - used) as i8;
         best = best.min(
-            cost + distance(&standard(sets - 1), &rest, locked, quad_wild, start)
+            cost + distance(&standard(sets - 1), &rest, locked, quad_wild, table)
                 .expect("standard distance"),
         );
         if missing < 3 && cost <= best {
-            best = best.min(cost + honor_distance(&rest, locked, sets - 1, i, quad_wild, start));
+            best = best.min(cost + honor_distance(&rest, locked, sets - 1, i, quad_wild, table));
         }
     }
     best
@@ -704,6 +780,13 @@ mod tests {
         .unwrap()
     }
 
+    const STANDARD_TABLE: TableStock = TableStock {
+        start: 13,
+        declared: [0; 34],
+        stock: [4; 34],
+        wild_supply: [0; 34],
+    };
+
     fn two_replacements() -> [TileKind; 13] {
         // 123456789 wan, 1 tong, 9 tiao, East and South.
         [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 26, 27, 28].map(face)
@@ -719,7 +802,7 @@ mod tests {
         for id in ["kokushi", "shi_san_yao"] {
             let alias = HandPattern::Custom(id.into());
             // Six distinct orphans and no pair.
-            assert_eq!(distance(&alias, &b, &[], &[], 13), Some(7));
+            assert_eq!(distance(&alias, &b, &[], &[], &STANDARD_TABLE), Some(7));
             rules.winning.accepted_shapes = vec![standard(4), alias];
             assert_eq!(
                 (
@@ -737,7 +820,15 @@ mod tests {
         // Three tong triplets, a tong pair, and an East pair.
         let tiles = [9, 9, 9, 10, 10, 10, 11, 11, 11, 12, 12, 27, 27].map(face);
         let hand = bag(&tiles, &[], &[]).unwrap();
-        let estimate = |id: &str| distance(&HandPattern::Custom(id.into()), &hand, &[], &[], 13);
+        let estimate = |id: &str| {
+            distance(
+                &HandPattern::Custom(id.into()),
+                &hand,
+                &[],
+                &[],
+                &STANDARD_TABLE,
+            )
+        };
         for id in ["qi_dui", "long_qi_dui"] {
             assert_eq!(estimate(id), Some(1), "{id}");
         }
@@ -798,35 +889,150 @@ mod tests {
             [mixed, jiang.clone()],
             [jiang, AllHonors],
         ] {
-            assert_eq!(conjunction_distance(&pair, &hand, &[], &[], 13), Some(99));
+            assert_eq!(
+                conjunction_distance(&pair, &hand, &[], &[], &STANDARD_TABLE),
+                Some(99)
+            );
         }
     }
 
     #[test]
-    fn unknown_alternatives_preserve_positive_distances_and_exact_waits() {
+    fn gen_counts_each_copy_and_beats_a_more_distant_standard_shape() {
         use HandPattern::*;
         let mut rules = rules();
-        let unknown = Custom("gen".into());
-        let hand = two_replacements();
-        let mut drawn = hand.to_vec();
-        drawn.push(face(9));
-        let mut unhelpful = hand.to_vec();
-        unhelpful.push(face(29));
-        // Only gen can win with a fourth 1-wan among these scattered tiles.
-        let root = [0, 0, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 0].map(face);
+        let mut tiles = [0, 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 27, 1].map(face);
+        rules.winning.accepted_shapes = vec![standard(4)];
+        assert_eq!(shanten(&rules, &tiles[..13], &[], None), 3);
+        let root = Custom("gen".into());
         for shapes in [
-            vec![standard(4), unknown.clone()],
-            vec![AnyOf(vec![unknown.clone(), AnyOf(vec![standard(4)])])],
+            vec![standard(4), root.clone()],
+            vec![AnyOf(vec![root.clone(), AnyOf(vec![standard(4)])])],
         ] {
             rules.winning.accepted_shapes = shapes;
-            let score = |tiles: &[TileKind]| shanten(&rules, tiles, &[], None);
-            assert_eq!((score(&hand), score(&drawn)), (2, 1));
-            assert_eq!(score(&unhelpful), 2);
-            assert_eq!(score(&hand[..9]), 4);
-            assert_eq!((score(&root[..13]), score(&root)), (0, -1));
+            let score = |hand: &[TileKind]| shanten(&rules, hand, &[], None);
+            assert_eq!((score(&tiles[..13]), score(&tiles)), (1, 1));
         }
-        rules.winning.accepted_shapes = vec![Custom("mo_bao".into()), unknown];
+        rules.winning.accepted_shapes = vec![root];
+        assert_eq!(shanten(&rules, &tiles[1..], &[], None), 2);
+        tiles[12] = face(0);
+        tiles[13] = face(0);
+        assert_eq!(shanten(&rules, &tiles[..13], &[], None), 0);
+        assert_eq!(shanten(&rules, &tiles, &[], None), -1);
+    }
+
+    fn call(kind: MeldKind, faces: [usize; 3]) -> Meld {
+        Meld {
+            id: MeldId(faces[0] as u16),
+            kind,
+            tiles: faces.map(face).to_vec(),
+            from: Some(SeatId::SOUTH),
+            claimed_tile: Some(face(faces[0])),
+            concealed: false,
+        }
+    }
+
+    #[test]
+    fn gen_counts_declared_faces_and_requires_room_for_the_rest() {
+        let mut rules = rules();
+        rules.winning.accepted_shapes = vec![HandPattern::Custom("gen".into())];
+        let hand = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 0].map(face);
+        let pong = [call(MeldKind::Pong, [0; 3])];
+        assert_eq!(shanten(&rules, &hand[..10], &pong, None), 0);
+        assert_eq!(shanten(&rules, &hand, &pong, None), -1);
+        let chis = [0, 3, 9, 18].map(|i| call(MeldKind::Chi, [i, i + 1, i + 2]));
+        // The last face of the first chi pairs with the concealed 3-wan.
+        assert_eq!(shanten(&rules, &hand[..10], &chis[..1], None), 1);
+        // Four disjoint runs leave only two concealed slots.
+        assert_eq!(shanten(&rules, &[face(27)], &chis, None), 99);
+    }
+
+    #[test]
+    fn gen_ignores_a_pair_without_four_copies_in_stock() {
+        let mut rules = rules();
+        rules.winning.accepted_shapes = vec![HandPattern::Custom("gen".into())];
+        let hand = [1, 1, 0, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17].map(face);
         assert_eq!(shanten(&rules, &hand, &[], None), 1);
+        rules.setup.tile_inventory = TileInventorySpec::Sanma108;
+        // Sanma omits 2-wan. Only the singletons can reach four.
+        assert_eq!(shanten(&rules, &hand, &[], None), 2);
+    }
+
+    #[test]
+    fn gen_limits_wild_supply_and_never_counts_the_printed_face_twice() {
+        let mut rules = rules();
+        rules.winning.accepted_shapes = vec![HandPattern::Custom("gen".into())];
+        let wild = face(1);
+        rules.setup.tile_inventory = TileInventorySpec::Custom(vec![(face(0), 2), (wild, 2)]);
+        rules.setup.wildcards = vec![WildcardConfig {
+            wildcards: vec![wild],
+            constraint: WildcardConstraint::RestrictedSuit(Suit::Wan),
+            dynamic_indicator: None,
+            max_per_hand: Some(1),
+            no_wildcard_bonus_fan: None,
+        }];
+        let pair = [face(0); 2];
+        assert_eq!(shanten(&rules, &pair, &[], None), 99);
+        rules.setup.wildcards[0].max_per_hand = Some(2);
+        assert_eq!(shanten(&rules, &[face(0), wild], &[], None), 1);
+        rules.setup.wildcards[0].constraint = WildcardConstraint::HonorOnly;
+        assert_eq!(shanten(&rules, &pair, &[], None), 99);
+        rules.setup.wildcards.clear();
+        assert_eq!(shanten_with_wildcards(&rules, &pair, &[], None, &[wild]), 1);
+        rules.setup.tile_inventory = TileInventorySpec::Custom(vec![(wild, 2)]);
+        assert_eq!(
+            shanten_with_wildcards(&rules, &[wild], &[], None, &[wild]),
+            99
+        );
+    }
+
+    #[test]
+    fn yao_jiu_needs_a_held_or_drawable_terminal_or_honor() {
+        use HandPattern::*;
+        let mut rules = rules();
+        let yao = Custom("yao_jiu".into());
+        rules.winning.accepted_shapes = vec![yao.clone()];
+        let mut tiles = [1, 2, 3, 4, 5, 6, 7, 10, 11, 12, 13, 14, 15, 8].map(face);
+        assert_eq!(shanten(&rules, &tiles[..13], &[], None), 0);
+        assert_eq!(shanten(&rules, &tiles, &[], None), -1);
+        tiles[13] = face(27);
+        assert_eq!(shanten(&rules, &tiles, &[], None), -1);
+        let chi = [call(MeldKind::Chi, [6, 7, 8])];
+        assert_eq!(shanten(&rules, &tiles[..11], &chi, None), -1);
+        rules.setup.tile_inventory =
+            TileInventorySpec::Custom(tiles[..13].iter().map(|&t| (t, 4)).collect());
+        assert_eq!(shanten(&rules, &tiles[..13], &[], None), 99);
+        // A wildcard can supply a terminal only if the conjunction allows it.
+        assert_eq!(
+            shanten_with_wildcards(&rules, &tiles[..6], &[], None, &[face(7)]),
+            0
+        );
+        rules.setup.tile_inventory = TileInventorySpec::Standard136;
+        rules.winning.accepted_shapes = vec![AllOf(vec![yao, Custom("jiang_jiang_hu".into())])];
+        assert_eq!(shanten(&rules, &tiles[..13], &[], None), 99);
+        assert_eq!(
+            shanten_with_wildcards(&rules, &tiles[..6], &[], None, &[face(7)]),
+            99
+        );
+    }
+
+    #[test]
+    fn missing_suit_and_auto_replacement_remove_the_last_gen_targets() {
+        let mut rules = rules();
+        rules.winning.accepted_shapes = vec![HandPattern::Custom("gen".into())];
+        rules.setup.tile_inventory =
+            TileInventorySpec::Custom(vec![(face(0), 4), (face(27), 4), (face(10), 2)]);
+        rules.setup.bonuses.push(BonusConfig {
+            bonus_tiles: vec![face(27)],
+            role: BonusRole::HonorAsBonus,
+            auto_replace: true,
+            allow_discard: false,
+            flower_win_min: None,
+            score_per_bonus: 0,
+            counts_toward_minimum: false,
+        });
+        let hand = [face(10); 2];
+        assert_eq!(shanten(&rules, &hand, &[], None), 3);
+        assert_eq!(shanten(&rules, &hand, &[], Some(Suit::Wan)), 99);
     }
 
     #[test]
@@ -837,33 +1043,58 @@ mod tests {
             .to_vec();
         tiles.extend([TileKind::Wind(Wind::East); 3]);
         let hand = bag(&tiles, &[], &[]).unwrap();
-        let unknown = Custom("gen".into());
+        let unknown = Not(Box::new(AllHonors));
+        assert_eq!(distance(&unknown, &hand, &[], &[], &STANDARD_TABLE), None);
         let alternatives = AnyOf(vec![AllHonors, unknown.clone()]);
-        assert_eq!(distance(&alternatives, &hand, &[], &[], 13), None);
-        let shapes = [AnyOf(vec![unknown, standard(4)])];
-        assert_eq!(best_estimate(&shapes, &hand, &[], &[], 13), None);
+        assert_eq!(
+            distance(&alternatives, &hand, &[], &[], &STANDARD_TABLE),
+            None
+        );
+        let shapes = [AnyOf(vec![unknown.clone(), standard(4)])];
+        assert_eq!(
+            best_estimate(&shapes, &hand, &[], &[], &STANDARD_TABLE),
+            None
+        );
 
         let mut rules = rules();
-        let mixed = |other: &str| {
+        let mixed = |other| {
             AllOf(vec![
-                AnyOf(vec![standard(4), Custom(other.into())]),
+                AnyOf(vec![standard(4), other]),
                 Custom("hun_yi_se".into()),
             ])
         };
         let mut complete = tiles.clone();
         complete.push(TileKind::suited(Suit::Wan, 5));
         for shapes in [
-            vec![mixed("qi_dui")],
-            vec![mixed("gen")],
-            vec![mixed("gen"), ThirteenOrphans],
+            vec![mixed(Custom("qi_dui".into()))],
+            vec![mixed(Custom("gen".into()))],
+            vec![mixed(unknown.clone())],
+            vec![mixed(unknown.clone()), ThirteenOrphans],
         ] {
             // The mixed flush alone supplies a zero lower bound, even
             // when an alternative inside the conjunction is unknown.
-            assert_eq!(best_estimate(&shapes, &hand, &[], &[], 13), Some(0));
+            assert_eq!(
+                best_estimate(&shapes, &hand, &[], &[], &STANDARD_TABLE),
+                Some(0)
+            );
             rules.winning.accepted_shapes = shapes;
-            let shanten =
-                |tiles: &[TileKind]| shanten_with_wildcards(&rules, tiles, &[], None, &[]);
-            assert_eq!((shanten(&tiles), shanten(&complete)), (0, -1));
+            assert_eq!(shanten(&rules, &tiles, &[], None), 0);
+            assert_eq!(shanten(&rules, &complete, &[], None), -1);
+        }
+
+        rules.winning.accepted_shapes = vec![standard(4), unknown];
+        let scattered = two_replacements();
+        assert_eq!(shanten(&rules, &scattered, &[], None), 0);
+        let mut drawn = scattered.to_vec();
+        drawn.push(face(29));
+        assert_eq!(shanten(&rules, &drawn, &[], None), -1);
+        // With only honors available, negation cannot win. Seven distinct
+        // pairs are also too far from four sets to leave a standard wait.
+        rules.setup.tile_inventory =
+            TileInventorySpec::Custom((27..34).map(|i| (face(i), 4)).collect());
+        let honors = [27, 28, 29, 30, 31, 32, 33, 27, 28, 29, 30, 31, 32, 33].map(face);
+        for len in [9, 13, 14] {
+            assert_eq!(shanten(&rules, &honors[..len], &[], None), 1);
         }
     }
 
@@ -871,9 +1102,17 @@ mod tests {
     fn treasure_is_not_a_structural_wait_and_knitted_aliases_have_bounds() {
         let knitted = [0, 3, 6, 10, 13, 16, 20, 23, 26].map(face);
         let hand = bag(&knitted, &[], &[]).unwrap();
-        let estimate =
-            |id: &str| best_estimate(&[HandPattern::Custom(id.into())], &hand, &[], &[], 13);
+        let estimate = |id: &str| {
+            best_estimate(
+                &[HandPattern::Custom(id.into())],
+                &hand,
+                &[],
+                &[],
+                &STANDARD_TABLE,
+            )
+        };
         assert_eq!(estimate("mo_bao"), Some(99));
+        assert_eq!(estimate("nonexistent"), Some(99));
         // Seven unique honors, five unique honors, or one set and a pair.
         assert_eq!(estimate("greater_honors_and_knitted_tiles"), Some(6));
         assert_eq!(estimate("lesser_honors_and_knitted_tiles"), Some(4));

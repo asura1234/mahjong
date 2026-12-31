@@ -270,3 +270,49 @@ fn kokushi_alias_preserves_two_replacements_to_a_standard_wait() {
     hand.push(TileKind::suited(Suit::Tong, 1));
     assert_eq!((before, shanten(&r, &hand, &[], None)), (2, 1));
 }
+
+#[test]
+fn a_pair_is_one_replacement_from_a_gen_wait_even_with_a_standard_alternative() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let mut preset = preset_by_id("riichi-wrc-2025").unwrap();
+    for rule in &mut preset.rules {
+        rule.clauses.retain(|c| {
+            !matches!(
+                c.effect,
+                Effect::AcceptShape(HandPattern::SevenPairs { .. })
+            )
+        });
+        for clause in &mut rule.clauses {
+            if let Effect::AcceptShape(HandPattern::ThirteenOrphans) = &clause.effect {
+                clause.effect = Effect::AcceptShape(HandPattern::Custom("gen".into()));
+            }
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let mut hand = tiles("113579", "2468", "13");
+    hand.push(TileKind::Wind(Wind::East));
+    assert!(winning_tiles(&r, &hand, &[], &[], None, None).is_empty());
+
+    // Replacing East with a third 1-wan leaves a live wait on the fourth.
+    let one = TileKind::suited(Suit::Wan, 1);
+    let mut ready = hand.clone();
+    *ready.last_mut().unwrap() = one;
+    check_wait(&r, ready, &[], one);
+
+    // Drawing 2-wan makes a sequence but no discard leaves a wait.
+    let mut drawn = hand.clone();
+    drawn.push(TileKind::suited(Suit::Wan, 2));
+    for i in 0..drawn.len() {
+        let mut after = drawn.clone();
+        after.remove(i);
+        assert!(winning_tiles(&r, &after, &[], &[], None, None).is_empty());
+    }
+    assert_eq!(
+        (
+            shanten(&r, &hand, &[], None),
+            shanten(&r, &drawn, &[], None)
+        ),
+        (1, 1)
+    );
+}
