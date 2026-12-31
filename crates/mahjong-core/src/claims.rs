@@ -25,6 +25,26 @@ pub(crate) struct Window {
     pub durable_replies: Vec<SeatId>,
     concealed: Option<[SeatTileId; 3]>,
 }
+impl Window {
+    /// Keep the host's prefix intact and order only unpublished replies by seat.
+    pub(crate) fn pending_replies(&self) -> impl Iterator<Item = (&Entry, &Action, bool)> {
+        let mut replies: Vec<_> = self
+            .entries
+            .iter()
+            .filter_map(|e| {
+                let (action, expired) = e.reply.as_ref()?;
+                Some((e, action, *expired))
+            })
+            .collect();
+        replies.sort_by_key(|(e, _, _)| {
+            self.durable_replies
+                .iter()
+                .position(|&p| p == e.key.seat)
+                .unwrap_or(usize::MAX)
+        });
+        replies.into_iter()
+    }
+}
 impl Game {
     pub(crate) fn lookup(&self, key: &DecisionKey) -> ResultOf<&Entry> {
         if key.game != self.id || key.branch != self.s.branch || key.hand != HAND {
@@ -580,4 +600,31 @@ impl Game {
         self.pay_kong(p, event, kind, from)?;
         Ok(event)
     }
+}
+
+#[cfg(test)]
+pub(crate) fn test_game(preset: Ruleset) -> Game {
+    use mahjong_rules_core::RulesetExt;
+    let ruleset = preset.resolve(&[]).unwrap();
+    let seats = ruleset.seat_count();
+    Game::start(GameConfig {
+        id: "window".into(),
+        ruleset,
+        dealer: SeatId::EAST,
+        seed: ShuffleSeed(23),
+        dealer_streak: 0,
+        honba: 0,
+        seats: seats
+            .seats()
+            .map(|seat| StartingSeat {
+                seat,
+                id: seat.to_string(),
+                starting_score: NativeScore(25000),
+                is_bot_placeholder: true,
+            })
+            .collect(),
+        sorting: seats.seats().map(|p| (p, SortPlan::Manual)).collect(),
+    })
+    .unwrap()
+    .0
 }

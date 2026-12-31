@@ -86,6 +86,9 @@ pub struct PendingWindowSnapshot {
     pub offer: Option<PendingOffer>,
     pub pending_keys: Vec<(DecisionKey, ObligationId)>,
     pub submitted_replies: Vec<(SeatId, Action)>,
+    /// Number of submitted replies already recorded in the durable event stream.
+    #[serde(default)]
+    pub durable_replies: usize,
 }
 
 /// Exact serializable engine snapshot at one committed point (excludes live `SessionBinding`).
@@ -216,4 +219,24 @@ pub enum HistoryError {
     BrokenSequence,
     #[error("invalid or inconsistent saved position")]
     InvalidPosition,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pending_window_defaults_legacy_durable_count_and_preserves_new_counts() {
+        let mut window: PendingWindowSnapshot = serde_json::from_str(
+            r#"{"offer":null,"pending_keys":[],"submitted_replies":[[0,"Pass"]]}"#,
+        )
+        .unwrap();
+        assert_eq!(window.durable_replies, 0);
+        window.durable_replies = 1;
+        let saved = serde_json::to_string(&window).unwrap();
+        assert_eq!(
+            serde_json::from_str::<PendingWindowSnapshot>(&saved).unwrap(),
+            window
+        );
+    }
 }

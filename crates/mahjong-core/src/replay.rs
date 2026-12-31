@@ -57,28 +57,13 @@ impl Game {
     // be serialized without making the order of network replies authoritative.
     fn checkpoint_events(&self) -> Vec<Event> {
         let mut events = self.events.clone();
-        // Keep the durable prefix intact even when a newly submitted seat
-        // comes earlier in table order. Only new replies need ordering.
-        let window = &self.s.window;
-        let mut entries: Vec<_> = window
-            .entries
-            .iter()
-            .filter_map(|e| Some((e, e.reply.as_ref()?)))
-            .collect();
-        entries.sort_by_key(|(e, _)| {
-            window
-                .durable_replies
-                .iter()
-                .position(|&p| p == e.key.seat)
-                .unwrap_or(usize::MAX)
-        });
-        for (e, (action, expired)) in entries {
+        for (e, action, expired) in self.s.window.pending_replies() {
             events.push(Event {
                 sequence: EventId(events.len() as u64 + 1),
                 branch: self.s.branch,
                 hand: HAND,
                 cause: Some(e.key.clone()),
-                kind: if *expired {
+                kind: if expired {
                     EventKind::Expired(e.obligation)
                 } else {
                     EventKind::Attempted(action.clone())
@@ -117,6 +102,7 @@ impl Game {
         let cursor = point(events.last().unwrap());
         let window = &self.s.window;
         let pending_window = self.s.result.is_none().then(|| PendingWindowSnapshot {
+            durable_replies: window.durable_replies.len(),
             offer: window.offer,
             pending_keys: window
                 .entries
@@ -125,9 +111,8 @@ impl Game {
                 .map(|e| (e.key.clone(), e.obligation))
                 .collect(),
             submitted_replies: window
-                .entries
-                .iter()
-                .filter_map(|e| e.reply.as_ref().map(|(a, _)| (e.key.seat, a.clone())))
+                .pending_replies()
+                .map(|(e, action, _)| (e.key.seat, action.clone()))
                 .collect(),
         });
         Snapshot {
@@ -183,7 +168,12 @@ impl Game {
             },
             events: snapshot.events.clone(),
         };
-        let g = Self::replay(&record, snapshot.cursor)?;
+        let mut g = Self::replay(&record, snapshot.cursor)?;
+        // FullRecord replay treats every reply as published. A private
+        // snapshot can also include a suffix that the host has never seen.
+        if let Some(window) = &snapshot.pending_window {
+            g.s.window.durable_replies.truncate(window.durable_replies);
+        }
         if g.snapshot() != snapshot {
             return Err(EngineError::InvalidRecord);
         }
@@ -463,4 +453,41 @@ impl Game {
         let t = child.transition(start);
         Ok((child, t))
     }
+}
+
+#[test]
+fn restored_fork_appends_only_the_private_suffix_of_a_mixed_exchange() {
+    let mut game = crate::claims::test_game(mahjong_rules_presets::sichuan_xuezhan());
+    let exchange = |game: &mut Game, seat: SeatId| {
+        let entry = &game.s.window.entries[seat.index()];
+        let command = Command::Attempt {
+            key: entry.key.clone(),
+            action: entry.legal[0].clone(),
+        };
+        assert!(game.execute(seat, command).unwrap().events.is_empty());
+    };
+    exchange(&mut game, SeatId::NORTH);
+    let durable = game.full_record();
+    let mut restarted = Game::replay(&durable, durable.meta.resume_point).unwrap();
+    exchange(&mut restarted, SeatId::EAST);
+    let mut snapshot = restarted.snapshot();
+    let pending = snapshot.pending_window.as_ref().unwrap();
+    assert_eq!(pending.durable_replies, 1);
+    assert_eq!(pending.submitted_replies[0].0, SeatId::NORTH);
+
+    let restored = Game::restore(snapshot.clone()).unwrap();
+    let (child, fork) = restored.fork(BranchId(1)).unwrap();
+    assert_eq!(fork.events.len(), 2);
+    assert_eq!(fork.events[0].cause.as_ref().unwrap().seat, SeatId::EAST);
+    assert!(matches!(fork.events[1].kind, EventKind::BranchStarted(_)));
+    assert_eq!(
+        [durable.events, fork.events].concat(),
+        child.full_record().events
+    );
+
+    snapshot.pending_window.as_mut().unwrap().durable_replies = 3;
+    assert!(matches!(
+        Game::restore(snapshot),
+        Err(EngineError::InvalidRecord)
+    ));
 }
