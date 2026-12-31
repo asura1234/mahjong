@@ -52,6 +52,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "mahjong-runner"
+version = "0.1.0"
+dependencies = [
+ "mahjong-bots",
+ "mahjong-core",
+ "mahjong-rules-core",
+ "mahjong-rules-presets",
+ "mahjong-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "mahjong-types"
 version = "0.1.0"
 dependencies = [

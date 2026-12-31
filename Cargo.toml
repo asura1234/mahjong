@@ -6,6 +6,7 @@ members = [
     "crates/mahjong-rules-presets",
     "crates/mahjong-core",
     "crates/mahjong-bots",
+    "crates/mahjong-runner",
 ]
 
 [workspace.package]
@@ -24,3 +25,4 @@ mahjong-rules-core = { path = "crates/mahjong-rules-core" }
 mahjong-rules-presets = { path = "crates/mahjong-rules-presets" }
 mahjong-core = { path = "crates/mahjong-core" }
 mahjong-bots = { path = "crates/mahjong-bots" }
+mahjong-runner = { path = "crates/mahjong-runner" }

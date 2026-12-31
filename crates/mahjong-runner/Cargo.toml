@@ -1,0 +1,20 @@
+[package]
+name = "mahjong-runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "mahjong-bench"
+path = "src/bin/mahjong-bench.rs"
+
+[dependencies]
+mahjong-types.workspace = true
+mahjong-rules-core.workspace = true
+mahjong-rules-presets.workspace = true
+mahjong-core.workspace = true
+mahjong-bots.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
