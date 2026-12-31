@@ -753,8 +753,11 @@ impl Game {
         let mut context = self.context(p);
         if !self.s.interrupted {
             match source {
-                WinSource::SelfDraw { .. } if p == self.dealer => {
-                    context.dealer_opening_hand = self.s.last_discard.is_none();
+                WinSource::SelfDraw { draw, .. } if p == self.dealer => {
+                    context.dealer_opening_hand = self.s.last_discard.is_none()
+                        && !matches!(&self.events[draw.0 as usize - 1].kind,
+                            EventKind::Drawn(d) if d.seat == p && d.cause == DrawCause::Ordinary)
+                        && !self.drew_before(p, draw);
                 }
                 WinSource::SelfDraw {
                     draw,
