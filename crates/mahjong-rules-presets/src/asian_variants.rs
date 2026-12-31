@@ -67,6 +67,13 @@ pub fn singapore() -> Ruleset {
 pub fn malaysia_3p() -> Ruleset {
     let mut p = Practice::new("malaysia-3p", "Malaysian 3-player Mahjong", TileInventorySpec::Malaysian3p84, "5 fan ron 200+100", 300,
         "Four distinct face bonuses and four Fly. Fly limits including calls are chow ≤1, pong/pair ≤2, kong 0. Four dealt Fly win immediately at 10 fan. Count each eligible wind once. Share = 20 × fan. Ron pays 2+1 shares and self-draw collects two shares each.");
+    p.effect(
+        "robbery_liability",
+        Hook::Settlement,
+        Effect::ConfigureSettlement(SettlementRule::RobbedAddedKong(
+            RobbedKongPayment::AsDiscard,
+        )),
+    );
     p.seven_pairs = true;
     p.minimum = 5;
     animal_table(&mut p, 10);
@@ -130,6 +137,21 @@ pub fn vietnam_160() -> Ruleset {
     let mut p = Practice::new("vietnam-160", "Vietnamese Mahjong", TileInventorySpec::Vietnamese160, "Ron 2+1+1", 4,
         "Slots 0–6 may substitute in sets or pairs, even on a winning discard. Slot 5 is dragons only, 6 winds only. Slot 7 大花 must be exposed and replaced for 2 phán and never substitutes. On a drawn turn voluntarily expose a wild for 1 phán and replace it. Share = 1 + phán. Supplier covers four shares at ≤4 drawable tiles, otherwise two and others one. Self-draw pays two shares each.");
     p.wall.opening_flower_policy = OpeningFlowerPolicy::DealerAllThenNext;
+    p.effect(
+        "robbery_liability",
+        Hook::Settlement,
+        Effect::ConfigureSettlement(SettlementRule::RobbedAddedKong(
+            RobbedKongPayment::AsDiscard,
+        )),
+    );
+    p.effect(
+        "late_discard",
+        Hook::Settlement,
+        Effect::ConfigureSettlement(SettlementRule::LateDiscardLiability {
+            max_drawable_tiles: 4,
+            supplier_shares: 4,
+        }),
+    );
     let mut all_flowers = flowers();
     all_flowers.extend((0..8).map(|i| TileKind::Flower(Flower::Extra(i))));
     p.bonus("flowers", BonusRole::Flower, all_flowers, 0, false);
@@ -183,7 +205,6 @@ pub fn vietnam_160() -> Ruleset {
         ("hop_suited", SuitedOnly),
         ("nguyen_dragons", HonorOnly),
         ("hi_winds", HonorOnly),
-        ("dai_hoa_excluded", ExcludeBonus),
     ]
     .into_iter()
     .enumerate()
@@ -195,7 +216,7 @@ pub fn vietnam_160() -> Ruleset {
                 wildcards: vec![joker(slot as u8)],
                 constraint,
                 dynamic_indicator: None,
-                max_per_hand: Some(u8::from(slot != 7)),
+                max_per_hand: Some(1),
                 no_wildcard_bonus_fan: None,
             }),
         );
@@ -300,13 +321,13 @@ mod tests {
         };
         assert_eq!(expose(false), Ruling::Legal);
         assert!(matches!(expose(true), Ruling::Impossible(_)));
-        assert_eq!(r.setup.wildcards.len(), 8);
+        assert_eq!(r.setup.wildcards.len(), 7);
         for (slot, wc) in r.setup.wildcards.iter().enumerate() {
             assert_eq!(
                 wc.wildcards,
                 [TileKind::Joker(JokerSlot::Specific(slot as u8))]
             );
-            assert_eq!(wc.max_per_hand, Some(u8::from(slot < 7)));
+            assert_eq!(wc.max_per_hand, Some(1));
         }
         assert_eq!(
             r.setup

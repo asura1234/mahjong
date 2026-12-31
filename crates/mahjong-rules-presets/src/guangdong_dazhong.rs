@@ -3,7 +3,7 @@
 use mahjong_types::*;
 use practice::*;
 
-pub fn guangdong_presets() -> Vec<Ruleset> {
+pub(crate) fn guangdong_presets() -> Vec<Ruleset> {
     vec![
         guangdong_jipinghu(),
         guangdong_tuidaohu(),
@@ -13,7 +13,7 @@ pub fn guangdong_presets() -> Vec<Ruleset> {
     ]
 }
 
-pub fn guangdong_jipinghu() -> Ruleset {
+fn guangdong_jipinghu() -> Ruleset {
     let mut preset = table(
         "guangdong-jipinghu",
         "广东鸡平胡",
@@ -26,6 +26,7 @@ pub fn guangdong_jipinghu() -> Ruleset {
         },
         reference("鸡胡 ron", 1),
     );
+    missed_win(&mut preset, own("passed_win_face"));
     shapes(&mut preset, [standard(), HandPattern::ThirteenOrphans]);
     setup(
         &mut preset,
@@ -92,15 +93,17 @@ fn self_draw_table(
         reference(description, 3),
     );
     shapes(&mut preset, [standard(), seven_pairs()]);
-    push(
+    setup(
         &mut preset,
         "robbery_liability",
-        vec![award("qiang_gang_hu", multiplier(3))],
+        Effect::ConfigureSettlement(SettlementRule::RobbedAddedKong(
+            RobbedKongPayment::PromoterAllShares,
+        )),
     );
     preset
 }
 
-pub fn guangdong_tuidaohu() -> Ruleset {
+fn guangdong_tuidaohu() -> Ruleset {
     let mut preset = self_draw_table(
         "guangdong-tuidaohu",
         "广东推倒胡",
@@ -135,10 +138,32 @@ pub fn guangdong_tuidaohu() -> Ruleset {
     push(&mut preset, "da_hu", awards);
     setup(
         &mut preset,
+        "direct_kong_win",
+        Effect::ConfigureSettlement(SettlementRule::DirectKongWin(
+            DirectKongLiability::SupplierAllShares,
+        )),
+    );
+    setup(
+        &mut preset,
         "kong_payment",
         Effect::AdjustKong(KongPaymentRule::PayImmediate),
     );
+    setup(
+        &mut preset,
+        "kong_tariffs",
+        Effect::ConfigureSettlement(SettlementRule::KongTariffs {
+            open_supplier: NativeAmount(3),
+            added_each: NativeAmount(1),
+            concealed_each: NativeAmount(2),
+        }),
+    );
     preset
+}
+
+struct Horses {
+    count: u8,
+    from_tail: bool,
+    multiply_kongs: bool,
 }
 
 fn horse_table(
@@ -146,10 +171,14 @@ fn horse_table(
     name: &str,
     inventory: TileInventorySpec,
     mut wall: WallProcedure,
-    count: u8,
-    from_tail: bool,
+    horses: Horses,
     priority: ClaimPriorityConfig,
 ) -> Ruleset {
+    let Horses {
+        count,
+        from_tail,
+        multiply_kongs,
+    } = horses;
     wall.post_win_flips.push(PostWinFlipSpec {
         label: "买马".into(),
         count,
@@ -160,12 +189,16 @@ fn horse_table(
     setup(
         &mut preset,
         "mai_ma",
-        Effect::ConfigureSettlement(SettlementRule::MaMultiplier { count, from_tail }),
+        Effect::ConfigureSettlement(SettlementRule::MaMultiplier {
+            count,
+            from_tail,
+            multiply_kongs,
+        }),
     );
     preset
 }
 
-pub fn guangdong_100() -> Ruleset {
+fn guangdong_100() -> Ruleset {
     let mut preset = horse_table(
         "guangdong-100",
         "广东100张",
@@ -174,8 +207,11 @@ pub fn guangdong_100() -> Ruleset {
             seat_stacks: vec![13, 12, 13, 12],
             ..WallProcedure::standard_136()
         },
-        4,
-        false,
+        Horses {
+            count: 4,
+            from_tail: false,
+            multiply_kongs: false,
+        },
         self_or_rob(),
     );
     wildcard(&mut preset, Dragon::White, WildcardConstraint::AnyPlayable);
@@ -191,7 +227,7 @@ pub fn guangdong_100() -> Ruleset {
     preset
 }
 
-pub fn guangdong_huizhou() -> Ruleset {
+fn guangdong_huizhou() -> Ruleset {
     let mut preset = horse_table(
         "guangdong-huizhou",
         "广东惠州麻将",
@@ -201,8 +237,11 @@ pub fn guangdong_huizhou() -> Ruleset {
             opening_flower_policy: OpeningFlowerPolicy::DealerAllThenNext,
             ..WallProcedure::standard_136()
         },
-        6,
-        true,
+        Horses {
+            count: 6,
+            from_tail: true,
+            multiply_kongs: true,
+        },
         ClaimPriorityConfig {
             multi_win: MultiWinPolicy::SingleClosest,
             ..self_or_rob()
@@ -229,7 +268,7 @@ pub fn guangdong_huizhou() -> Ruleset {
         "flower_bonus",
         Effect::ConfigureSettlement(SettlementRule::FlowerBonus {
             native_per_flower: NativeAmount(1),
-            exclude_chicken_hand: true,
+            exclude_chicken_hand: false,
         }),
     );
     setup(
@@ -237,10 +276,19 @@ pub fn guangdong_huizhou() -> Ruleset {
         "kong_payment",
         Effect::AdjustKong(KongPaymentRule::PayImmediate),
     );
+    setup(
+        &mut preset,
+        "kong_tariffs",
+        Effect::ConfigureSettlement(SettlementRule::KongTariffs {
+            open_supplier: NativeAmount(3),
+            added_each: NativeAmount(1),
+            concealed_each: NativeAmount(2),
+        }),
+    );
     preset
 }
 
-pub fn guangdong_hongzhong_wang() -> Ruleset {
+fn guangdong_hongzhong_wang() -> Ruleset {
     let mut preset = self_draw_table(
         "guangdong-hongzhong-wang",
         "广东红中王",
@@ -297,6 +345,7 @@ pub(crate) mod practice {
             _ => SeatCount::Four,
         };
         let mut preset = Ruleset {
+            edition_status: mahjong_types::EditionStatus::Provisional,
             id: id.into(),
             version: "1.0.0".into(),
             name: name.into(),
@@ -304,7 +353,6 @@ pub(crate) mod practice {
             rules: vec![],
         };
         let allow_ron = !priority.forbid_ordinary_discard_win;
-        let pass_lock = priority.missed_win_pass_blocks_until_next_turn;
         push(
             &mut preset,
             "table",
@@ -324,18 +372,19 @@ pub(crate) mod practice {
             .collect(),
         );
         actions(&mut preset, seats, chi, allow_ron);
-        if pass_lock {
-            push(
-                &mut preset,
-                "missed_win",
-                vec![clause(
-                    Hook::Restrict(ActionKind::Win),
-                    All(vec![Is(Fact::DiscardResponse), Is(Fact::InMissedWinPass)]),
-                    Effect::Impossible(BlockReason::RestrictedBy("missed_win".into())),
-                )],
-            );
-        }
         preset
+    }
+
+    pub fn missed_win(preset: &mut Ruleset, restriction: Fact) {
+        push(
+            preset,
+            "missed_win",
+            vec![clause(
+                Hook::Restrict(ActionKind::Win),
+                All(vec![Is(Fact::DiscardResponse), Is(restriction)]),
+                Effect::Impossible(BlockReason::RestrictedBy("missed_win".into())),
+            )],
+        );
     }
 
     pub fn push(preset: &mut Ruleset, id: &str, clauses: Vec<Clause>) {
@@ -399,7 +448,7 @@ pub(crate) mod practice {
         );
         // Fixed dragon wildcards are playable in the concealed hand only.
         let selected = match dragon {
-            Dragon::White => "selected_bai_ban",
+            Dragon::White => "selected_wildcard",
             Dragon::Red => "selected_hong_zhong",
             Dragon::Green => "selected_fa_cai",
         };
@@ -653,7 +702,8 @@ mod tests {
             classify_attempt(table, ActionKind::Win, |fact| {
                 *fact == phase
                     || matches!(fact, Fact::CanWinOnOffered | Fact::MayClaim)
-                    || (passed && *fact == Fact::InMissedWinPass)
+                    || *fact == Fact::InMissedWinPass
+                    || (passed && *fact == own("passed_win_face"))
             })
         };
         assert_eq!(win(&ji, Fact::DiscardResponse, false), Ruling::Legal);
@@ -683,7 +733,11 @@ mod tests {
             assert!(resolved
                 .payments
                 .settlement_rules
-                .contains(&SettlementRule::MaMultiplier { count, from_tail }));
+                .contains(&SettlementRule::MaMultiplier {
+                    count,
+                    from_tail,
+                    multiply_kongs: preset.id.as_str() == "guangdong-huizhou"
+                }));
         }
         let hz = guangdong_huizhou().resolve(&[]).unwrap();
         assert_eq!(
@@ -696,7 +750,7 @@ mod tests {
             .settlement_rules
             .contains(&SettlementRule::FlowerBonus {
                 native_per_flower: NativeAmount(1),
-                exclude_chicken_hand: true,
+                exclude_chicken_hand: false,
             }));
     }
 }

@@ -46,9 +46,6 @@ version = "0.1.0"
 dependencies = [
  "mahjong-rules-core",
  "mahjong-types",
- "serde",
- "serde_json",
- "thiserror",
 ]
 
 [[package]]

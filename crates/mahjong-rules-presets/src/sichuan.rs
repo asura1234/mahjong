@@ -7,9 +7,72 @@ use mahjong_types::{
     Fact, HandPattern, Hook, KongPaymentRule, MultiWinPolicy, NativeAmount, PatternAwardSpec,
     PatternId, Payer, PaymentTiming, Penalty, Predicate, Recipients, Recovery, ReferenceWinSpec,
     Rule, RuleChange, RuleId, Ruleset, RulesetId, RulesetVersion, SeatCount, SelfDrawPaymentRule,
-    SettlementRule, TileInventorySpec, TileKind, ViolationCode, ViolationPlan, WallProcedure,
-    WildcardConfig, WildcardConstraint,
+    SettlementRule, TileInventorySpec, TileKind, ViolationPlan, WallProcedure, WildcardConfig,
+    WildcardConstraint,
 };
+
+pub(crate) fn practice_violation(
+    rule: &str,
+    code: &str,
+    amount: AmountFormula,
+    recovery: Recovery,
+) -> ViolationPlan {
+    ViolationPlan {
+        rule: rule.into(),
+        code: code.into(),
+        penalty: Penalty {
+            payer: Payer::Actor,
+            recipients: Recipients::OtherStartingSeats,
+            amount,
+            timing: if recovery == Recovery::ForfeitClaim {
+                PaymentTiming::AtResolution
+            } else {
+                PaymentTiming::Now
+            },
+        },
+        recovery,
+    }
+}
+
+/// A valid declaration and its two disjoint failure cases. Only a win can
+/// answer a robbery offer, and only a pending discard can be retried.
+pub(crate) fn practice_declaration(
+    action: ActionKind,
+    own: Option<Predicate>,
+    offered: Predicate,
+    fine: impl Fn(Recovery) -> ViolationPlan,
+) -> [Clause; 3] {
+    use Predicate::{All, Any, Fact as F, Not};
+    let hook = Hook::Attempt(action);
+    let response = if action == ActionKind::Win {
+        Any(vec![F(Fact::DiscardResponse), F(Fact::RobKongResponse)])
+    } else {
+        F(Fact::DiscardResponse)
+    };
+    let mut legal = vec![All(vec![response.clone(), offered.clone()])];
+    let mut false_on_turn = F(Fact::OwnDiscardTurn);
+    if let Some(own) = own {
+        legal.push(All(vec![F(Fact::OwnDiscardTurn), own.clone()]));
+        false_on_turn = All(vec![false_on_turn, Not(Box::new(own))]);
+    }
+    [
+        Clause {
+            hook,
+            when: Any(legal),
+            effect: Effect::Legal,
+        },
+        Clause {
+            hook,
+            when: false_on_turn,
+            effect: Effect::Punish(fine(Recovery::RetrySameObligation)),
+        },
+        Clause {
+            hook,
+            when: All(vec![response, Not(Box::new(offered))]),
+            effect: Effect::Punish(fine(Recovery::ForfeitClaim)),
+        },
+    ]
+}
 
 /// Return all built-in Sichuan Mahjong practice presets.
 pub fn presets() -> Vec<Ruleset> {
@@ -31,6 +94,7 @@ pub fn sichuan_xuezhan() -> Ruleset {
     rules.push(rule_hu_jiao_zhuan_yi());
 
     Ruleset {
+        edition_status: mahjong_types::EditionStatus::Provisional,
         id: RulesetId::new("sichuan-xuezhan"),
         version: RulesetVersion::new("1.0.0"),
         name: "四川血战到底".into(),
@@ -54,6 +118,7 @@ pub fn sichuan_xueliu() -> Ruleset {
     rules.push(rule_hu_jiao_zhuan_yi());
 
     Ruleset {
+        edition_status: mahjong_types::EditionStatus::Provisional,
         id: RulesetId::new("sichuan-xueliu"),
         version: RulesetVersion::new("1.0.0"),
         name: "四川血流成河".into(),
@@ -81,6 +146,7 @@ pub fn sichuan_hongzhong() -> Ruleset {
     rules.push(rule_hu_jiao_zhuan_yi());
 
     Ruleset {
+        edition_status: mahjong_types::EditionStatus::Provisional,
         id: RulesetId::new("sichuan-hongzhong"),
         version: RulesetVersion::new("1.0.0"),
         name: "四川红中麻将".into(),
@@ -89,16 +155,21 @@ pub fn sichuan_hongzhong() -> Ruleset {
     }
 }
 
-/// Convenience variant of `sichuan_xuezhan` replacing 呼叫转移 (`HuJiaoZhuanYi`)
-/// with SBR-style gang cancellation (`CancelGangOnGangShangPao`) for transfer-vs-cancel tests.
+/// Convenience variant of `sichuan_xuezhan` replacing 呼叫转移 (`TransferToWinners`)
+/// with SBR-style gang cancellation (`CancelOnGangShangPao`) for transfer-vs-cancel tests.
 pub fn sichuan_with_cancel_gang() -> Ruleset {
     let mut ruleset = sichuan_xuezhan();
     ruleset.id = RulesetId::new("sichuan-xuezhan-cancel-gang");
     ruleset.name = "四川血战到底（杠上炮取消杠钱）".into();
+    ruleset.rules.retain(|r| {
+        !matches!(
+            r.id.as_str(),
+            "hu_jiao_zhuan_yi" | "sichuan_priority_timing"
+        )
+    });
     ruleset
         .rules
-        .retain(|r| r.id.as_str() != "hu_jiao_zhuan_yi");
-    ruleset.rules.push(rule_cancel_gang());
+        .extend([rule_cancel_gang(), rule_priority_and_timing(true)]);
     ruleset
 }
 
@@ -107,6 +178,7 @@ pub fn cancel_gang_changes() -> Vec<RuleChange> {
     vec![
         RuleChange::Remove(RuleId::new("hu_jiao_zhuan_yi")),
         RuleChange::Set(rule_cancel_gang()),
+        RuleChange::Set(rule_priority_and_timing(true)),
     ]
 }
 
@@ -115,6 +187,7 @@ pub fn xueliu_continuation_changes() -> Vec<RuleChange> {
     vec![
         RuleChange::Remove(RuleId::new("xue_zhan_dao_di")),
         RuleChange::Set(rule_xue_liu_cheng_he()),
+        RuleChange::Set(rule_cha_hua_zhu(false)),
     ]
 }
 
@@ -164,21 +237,14 @@ pub fn rule_xue_liu_cheng_he() -> Rule {
 pub fn rule_hu_jiao_zhuan_yi() -> Rule {
     Rule {
         id: RuleId::new("hu_jiao_zhuan_yi"),
-        clauses: vec![
-            Clause {
-                hook: Hook::Settlement,
-                when: Predicate::Always,
-                effect: Effect::ConfigureSettlement(SettlementRule::HuJiaoZhuanYi),
-            },
-            Clause {
-                hook: Hook::WinsResolved,
-                when: Predicate::All(vec![
-                    Predicate::Fact(Fact::DiscardWin),
-                    Predicate::Fact(Fact::FirstDiscardAfterKong),
-                ]),
-                effect: Effect::AdjustKong(KongPaymentRule::TransferToWinners),
-            },
-        ],
+        clauses: vec![Clause {
+            hook: Hook::WinsResolved,
+            when: Predicate::All(vec![
+                Predicate::Fact(Fact::DiscardWin),
+                Predicate::Fact(Fact::FirstDiscardAfterKong),
+            ]),
+            effect: Effect::AdjustKong(KongPaymentRule::TransferToWinners),
+        }],
     }
 }
 
@@ -186,21 +252,14 @@ pub fn rule_hu_jiao_zhuan_yi() -> Rule {
 pub fn rule_cancel_gang() -> Rule {
     Rule {
         id: RuleId::new("cancel_gang"),
-        clauses: vec![
-            Clause {
-                hook: Hook::Settlement,
-                when: Predicate::Always,
-                effect: Effect::ConfigureSettlement(SettlementRule::CancelGangOnGangShangPao),
-            },
-            Clause {
-                hook: Hook::WinsResolved,
-                when: Predicate::All(vec![
-                    Predicate::Fact(Fact::DiscardWin),
-                    Predicate::Fact(Fact::FirstDiscardAfterKong),
-                ]),
-                effect: Effect::AdjustKong(KongPaymentRule::CancelOnGangShangPao),
-            },
-        ],
+        clauses: vec![Clause {
+            hook: Hook::WinsResolved,
+            when: Predicate::All(vec![
+                Predicate::Fact(Fact::DiscardWin),
+                Predicate::Fact(Fact::FirstDiscardAfterKong),
+            ]),
+            effect: Effect::AdjustKong(KongPaymentRule::CancelOnGangShangPao),
+        }],
     }
 }
 
@@ -210,6 +269,7 @@ fn sichuan_change_policy() -> ChangePolicy {
         RuleId::new("xue_liu_cheng_he"),
         RuleId::new("hu_jiao_zhuan_yi"),
         RuleId::new("cancel_gang"),
+        RuleId::new("sichuan_priority_timing"),
         RuleId::new("huan_san_zhang"),
         RuleId::new("cha_hua_zhu"),
     ])
@@ -226,7 +286,7 @@ fn base_sichuan_rules(
         rule_ding_que(),
         rule_core_actions(),
         rule_practice_penalties(),
-        rule_priority_and_timing(),
+        rule_priority_and_timing(false),
         rule_shapes_and_floor(),
         rule_sichuan_patterns(),
         rule_payments(reference_win),
@@ -306,6 +366,16 @@ fn rule_ding_que() -> Rule {
                 effect: Effect::Impossible(BlockReason::RestrictedBy(RuleId::new("ding_que"))),
             },
             Clause {
+                hook: Hook::Restrict(ActionKind::Pong),
+                when: Predicate::Fact(Fact::TileIsMissingSuit),
+                effect: Effect::Impossible(BlockReason::RestrictedBy(RuleId::new("ding_que"))),
+            },
+            Clause {
+                hook: Hook::Restrict(ActionKind::Kong),
+                when: Predicate::Fact(Fact::TileIsMissingSuit),
+                effect: Effect::Impossible(BlockReason::RestrictedBy(RuleId::new("ding_que"))),
+            },
+            Clause {
                 hook: Hook::CheckWin,
                 when: Predicate::Fact(Fact::WinningHandHasMissingSuit),
                 effect: Effect::DenyWin(PatternId::new("missing_suit_uncleared")),
@@ -335,52 +405,6 @@ fn rule_core_actions() -> Rule {
                 effect: Effect::Impossible(BlockReason::UnsupportedAction),
             },
             Clause {
-                hook: Hook::Attempt(ActionKind::Pong),
-                when: Predicate::All(vec![
-                    Predicate::Fact(Fact::DiscardResponse),
-                    Predicate::Fact(Fact::HasPairForOffered),
-                    Predicate::Fact(Fact::MayClaim),
-                ]),
-                effect: Effect::Legal,
-            },
-            Clause {
-                hook: Hook::Attempt(ActionKind::Kong),
-                when: Predicate::Any(vec![
-                    Predicate::All(vec![
-                        Predicate::Fact(Fact::OwnDiscardTurn),
-                        Predicate::Fact(Fact::HasConcealedKong),
-                    ]),
-                    Predicate::All(vec![
-                        Predicate::Fact(Fact::OwnDiscardTurn),
-                        Predicate::Fact(Fact::HasAddedKong),
-                    ]),
-                    Predicate::All(vec![
-                        Predicate::Fact(Fact::DiscardResponse),
-                        Predicate::Fact(Fact::HasTripletForOffered),
-                        Predicate::Fact(Fact::MayClaim),
-                    ]),
-                ]),
-                effect: Effect::Legal,
-            },
-            Clause {
-                hook: Hook::Attempt(ActionKind::Win),
-                when: Predicate::Any(vec![
-                    Predicate::All(vec![
-                        Predicate::Fact(Fact::OwnDiscardTurn),
-                        Predicate::Fact(Fact::CanSelfDrawWin),
-                    ]),
-                    Predicate::All(vec![
-                        Predicate::Fact(Fact::DiscardResponse),
-                        Predicate::Fact(Fact::CanWinOnOffered),
-                    ]),
-                    Predicate::All(vec![
-                        Predicate::Fact(Fact::RobKongResponse),
-                        Predicate::Fact(Fact::CanWinOnOffered),
-                    ]),
-                ]),
-                effect: Effect::Legal,
-            },
-            Clause {
                 hook: Hook::Attempt(ActionKind::Pass),
                 when: Predicate::Any(vec![
                     Predicate::Fact(Fact::DiscardResponse),
@@ -392,74 +416,56 @@ fn rule_core_actions() -> Rule {
     }
 }
 
-fn practice_penalty(
-    rule: &str,
-    code: &str,
-    timing: PaymentTiming,
-    recovery: Recovery,
-) -> ViolationPlan {
-    ViolationPlan {
-        rule: RuleId::new(rule),
-        code: ViolationCode::new(code),
-        penalty: Penalty {
-            payer: Payer::Actor,
-            recipients: Recipients::OtherStartingSeats,
-            amount: AmountFormula::TotalBeans(ExactRatio::from_int(600)),
-            timing,
-        },
-        recovery,
-    }
-}
-
 fn rule_practice_penalties() -> Rule {
+    use Predicate::{All, Any, Fact as F};
+    let id = "sichuan_practice_penalties";
+    let fine = |code: &str, recovery| {
+        practice_violation(
+            id,
+            code,
+            AmountFormula::TotalBeans(ExactRatio::from_int(600)),
+            recovery,
+        )
+    };
+    let mut clauses = Vec::new();
+    for (action, code, own, offered) in [
+        (
+            ActionKind::Pong,
+            "wrong_pong",
+            None,
+            All(vec![F(Fact::HasPairForOffered), F(Fact::MayClaim)]),
+        ),
+        (
+            ActionKind::Kong,
+            "wrong_kong",
+            Some(Any(vec![F(Fact::HasConcealedKong), F(Fact::HasAddedKong)])),
+            All(vec![F(Fact::HasTripletForOffered), F(Fact::MayClaim)]),
+        ),
+        (
+            ActionKind::Win,
+            "false_win",
+            Some(F(Fact::CanSelfDrawWin)),
+            F(Fact::CanWinOnOffered),
+        ),
+    ] {
+        clauses.extend(practice_declaration(action, own, offered, |recovery| {
+            fine(code, recovery)
+        }));
+    }
+    for hook in [Hook::Attempt(ActionKind::EndTurn), Hook::ObligationExpired] {
+        clauses.push(Clause {
+            hook,
+            when: F(Fact::OwnDiscardTurn),
+            effect: Effect::Punish(fine("missed_discard", Recovery::RetrySameObligation)),
+        });
+    }
     Rule {
-        id: RuleId::new("sichuan_practice_penalties"),
-        clauses: vec![
-            Clause {
-                hook: Hook::Attempt(ActionKind::Pong),
-                when: Predicate::Fact(Fact::OwnDiscardTurn),
-                effect: Effect::Punish(practice_penalty(
-                    "sichuan_practice_penalties",
-                    "wrong_pong",
-                    PaymentTiming::Now,
-                    Recovery::RetrySameObligation,
-                )),
-            },
-            Clause {
-                hook: Hook::Attempt(ActionKind::Win),
-                when: Predicate::Otherwise,
-                effect: Effect::Punish(practice_penalty(
-                    "sichuan_practice_penalties",
-                    "false_win",
-                    PaymentTiming::AtResolution,
-                    Recovery::ForfeitClaim,
-                )),
-            },
-            Clause {
-                hook: Hook::Attempt(ActionKind::EndTurn),
-                when: Predicate::Fact(Fact::OwnDiscardTurn),
-                effect: Effect::Punish(practice_penalty(
-                    "sichuan_practice_penalties",
-                    "missed_discard",
-                    PaymentTiming::Now,
-                    Recovery::RetrySameObligation,
-                )),
-            },
-            Clause {
-                hook: Hook::ObligationExpired,
-                when: Predicate::Fact(Fact::OwnDiscardTurn),
-                effect: Effect::Punish(practice_penalty(
-                    "sichuan_practice_penalties",
-                    "missed_discard",
-                    PaymentTiming::Now,
-                    Recovery::RetrySameObligation,
-                )),
-            },
-        ],
+        id: RuleId::new(id),
+        clauses,
     }
 }
 
-fn rule_priority_and_timing() -> Rule {
+fn rule_priority_and_timing(sbr_cancellation: bool) -> Rule {
     Rule {
         id: RuleId::new("sichuan_priority_timing"),
         clauses: vec![
@@ -467,6 +473,8 @@ fn rule_priority_and_timing() -> Rule {
                 hook: Hook::Setup,
                 when: Predicate::Always,
                 effect: Effect::ConfigurePriority(ClaimPriorityConfig {
+                    concealed_kong_visible: false,
+                    allow_two_tile_kong_replacement: false,
                     win_over_kong_pong: true,
                     kong_pong_over_chi: true,
                     multi_win: MultiWinPolicy::MultiRonAllowed,
@@ -474,9 +482,9 @@ fn rule_priority_and_timing() -> Rule {
                     allow_rob_added_kong: true,
                     allow_rob_concealed_kong: false,
                     allow_rob_second_kong: false,
-                    chained_kong_counts_as_gang_shang_pao: true,
+                    chained_kong_counts_as_gang_shang_pao: sbr_cancellation,
                     post_chi_same_tile_forbidden: false,
-                    missed_win_pass_blocks_until_next_turn: false,
+                    missed_win_pass_blocks_until_next_turn: true,
                     furiten_blocks_discard_win: false,
                 }),
             },
@@ -567,10 +575,11 @@ fn rule_sichuan_patterns() -> Rule {
                 }),
                 effect: fan_award("qi_dui", 2, true, &[]),
             },
+            // Quads are doubled separately by gen, including in seven pairs.
             Clause {
                 hook: Hook::ScoreWin,
                 when: Predicate::Matches(HandPattern::Custom(PatternId::new("long_qi_dui"))),
-                effect: fan_award("long_qi_dui", 3, true, &["qi_dui"]),
+                effect: fan_award("long_qi_dui", 2, true, &["qi_dui"]),
             },
             Clause {
                 hook: Hook::ScoreWin,
@@ -585,27 +594,29 @@ fn rule_sichuan_patterns() -> Rule {
             Clause {
                 hook: Hook::ScoreWin,
                 when: Predicate::Matches(HandPattern::Custom(PatternId::new("qing_qi_dui"))),
-                effect: fan_award("qing_qi_dui", 4, true, &["qing_yi_se", "qi_dui"]),
+                effect: fan_award("qing_qi_dui", 3, true, &["qing_yi_se", "qi_dui"]),
             },
             Clause {
                 hook: Hook::ScoreWin,
                 when: Predicate::Matches(HandPattern::Custom(PatternId::new("qing_long_qi_dui"))),
                 effect: fan_award(
                     "qing_long_qi_dui",
-                    5,
+                    3,
                     true,
                     &["qing_yi_se", "long_qi_dui", "qi_dui"],
                 ),
             },
+            // These are complete ordinary hands after exchange and missing-suit
+            // selection. A special OpeningWin would run before those obligations.
             Clause {
                 hook: Hook::ScoreWin,
-                when: Predicate::Matches(HandPattern::Custom(PatternId::new("dai_yao_jiu"))),
-                effect: fan_award("dai_yao_jiu", 2, true, &[]),
+                when: Predicate::Fact(Fact::SelfDraw),
+                effect: fan_award("tian_hu", 3, true, &[]),
             },
             Clause {
                 hook: Hook::ScoreWin,
-                when: Predicate::Matches(HandPattern::Custom(PatternId::new("jiang_dui"))),
-                effect: fan_award("jiang_dui", 3, true, &["dui_dui_hu"]),
+                when: Predicate::Fact(Fact::SelfDraw),
+                effect: fan_award("di_hu", 3, true, &[]),
             },
             Clause {
                 hook: Hook::ScoreWin,
@@ -614,16 +625,11 @@ fn rule_sichuan_patterns() -> Rule {
             },
             Clause {
                 hook: Hook::ScoreWin,
-                when: Predicate::Fact(Fact::SelfDraw),
-                effect: fan_award("zi_mo", 1, false, &[]),
-            },
-            Clause {
-                hook: Hook::ScoreWin,
                 when: Predicate::All(vec![
                     Predicate::Fact(Fact::SelfDraw),
                     Predicate::Fact(Fact::DrawCauseKongReplacement),
                 ]),
-                effect: fan_award("gang_shang_hua", 1, false, &[]),
+                effect: fan_award("gang_shang_hua", 2, false, &[]),
             },
             Clause {
                 hook: Hook::ScoreWin,
@@ -657,7 +663,24 @@ fn rule_payments(reference_win: ReferenceWinSpec) -> Rule {
             Clause {
                 hook: Hook::Setup,
                 when: Predicate::Always,
-                effect: Effect::ConfigureSelfDrawPayment(SelfDrawPaymentRule::AllActiveAddFan(1)),
+                effect: Effect::ConfigureSelfDrawPayment(SelfDrawPaymentRule::AllActiveAddBase(
+                    NativeAmount(1),
+                )),
+            },
+            Clause {
+                hook: Hook::ScoreWin,
+                when: Predicate::Always,
+                effect: Effect::SetCap {
+                    max_fan: Some(3),
+                    max_native: None,
+                },
+            },
+            Clause {
+                hook: Hook::Settlement,
+                when: Predicate::Always,
+                effect: Effect::ConfigureSettlement(SettlementRule::DirectKongWin(
+                    mahjong_types::DirectKongLiability::SupplierOneShare,
+                )),
             },
             Clause {
                 hook: Hook::Setup,
@@ -707,20 +730,11 @@ fn rule_cha_jiao() -> Rule {
 fn rule_tui_gang() -> Rule {
     Rule {
         id: RuleId::new("tui_gang"),
-        clauses: vec![
-            Clause {
-                hook: Hook::Settlement,
-                when: Predicate::Always,
-                effect: Effect::ConfigureSettlement(SettlementRule::TuiGang {
-                    refund_unready_kongs: true,
-                }),
-            },
-            Clause {
-                hook: Hook::Settlement,
-                when: Predicate::Always,
-                effect: Effect::AdjustKong(KongPaymentRule::RefundIfUnready),
-            },
-        ],
+        clauses: vec![Clause {
+            hook: Hook::Settlement,
+            when: Predicate::Always,
+            effect: Effect::AdjustKong(KongPaymentRule::RefundIfUnready),
+        }],
     }
 }
 
@@ -812,18 +826,31 @@ mod tests {
             .expect("swapping hu_jiao_zhuan_yi -> cancel_gang should resolve");
         assert!(as_cancel
             .payments
-            .settlement_rules
-            .contains(&SettlementRule::CancelGangOnGangShangPao));
+            .kong_rules
+            .contains(&KongPaymentRule::CancelOnGangShangPao));
         assert!(!as_cancel
             .payments
-            .settlement_rules
-            .contains(&SettlementRule::HuJiaoZhuanYi));
+            .kong_rules
+            .contains(&KongPaymentRule::TransferToWinners));
 
         let direct_cancel = resolve_ruleset(&sichuan_with_cancel_gang(), &[])
             .expect("sichuan_with_cancel_gang should resolve");
+        assert!(
+            !as_xueliu
+                .actions
+                .priority
+                .chained_kong_counts_as_gang_shang_pao
+        );
+        assert!(
+            direct_cancel
+                .actions
+                .priority
+                .chained_kong_counts_as_gang_shang_pao
+        );
+        assert_eq!(as_cancel.features(), direct_cancel.features());
         assert!(direct_cancel
             .payments
-            .settlement_rules
-            .contains(&SettlementRule::CancelGangOnGangShangPao));
+            .kong_rules
+            .contains(&KongPaymentRule::CancelOnGangShangPao));
     }
 }

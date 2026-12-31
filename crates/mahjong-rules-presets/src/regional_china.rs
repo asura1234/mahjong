@@ -101,6 +101,7 @@ impl Practice {
         };
         let mut p = Self {
             ruleset: Ruleset {
+                edition_status: mahjong_types::EditionStatus::Provisional,
                 id: id.into(),
                 name: name.into(),
                 version: "1".into(),
@@ -194,6 +195,7 @@ impl Practice {
                     exposes_hand: false,
                     locks_hand: true,
                     refund_deposit_on_ron: false,
+                    first_declarer_draw_fee: Default::default(),
                 }),
             ));
         }
@@ -370,7 +372,7 @@ impl Practice {
             let invalid = match action {
                 Kong | Win => {
                     let valid = if action == Kong {
-                        own("can_declare_kong")
+                        Any(vec![fact(Fact::HasConcealedKong), fact(Fact::HasAddedKong)])
                     } else {
                         fact(Fact::CanSelfDrawWin)
                     };
@@ -449,12 +451,26 @@ pub fn dazhong_jj() -> Ruleset {
     p.seven_pairs = true;
     p.minimum = 6;
     p.declarations(&[DeclarationKind::BaoTing]);
-    p.wall.post_win_flips.push(PostWinFlipSpec {
-        label: "中牌".into(),
-        count: 5,
-        from_tail: true,
-        rule: PostWinFlipRule::ZhuaNiao,
-    });
+    let charge = |native, flip_credits| CallPayment {
+        native: NativeAmount(native),
+        flip_credits,
+    };
+    p.effect(
+        "zhong_pai",
+        Hook::Settlement,
+        Effect::ConfigureSettlement(SettlementRule::DazhongJj(DazhongJjSpec {
+            chi: charge(1, 2),
+            pong: charge(2, 4),
+            open_kong: charge(3, 6),
+            added_kong: charge(1, 2),
+            concealed_kong: charge(2, 6),
+            bao_ting: charge(1, 2),
+            reverse_same_face_chi: true,
+            base_flips: 5,
+            max_flips: 20,
+            native_per_match: NativeAmount(1),
+        })),
+    );
     p.award("basic", Predicate::Always, AwardValue::Fan(6), &[]);
     p.award(
         "peng_peng_hu",
@@ -749,9 +765,18 @@ pub fn nanchang() -> Ruleset {
     p.award("shi_san_lan", shape("shi_san_lan"), DOUBLE, &[]);
     p.self_draw = SelfDrawPaymentRule::AllActiveAddBase(NativeAmount(1));
     p.effect(
+        "robbery_liability",
+        Hook::Settlement,
+        Effect::ConfigureSettlement(SettlementRule::RobbedAddedKong(RobbedKongPayment::Split {
+            promoter: 4,
+            each_other: 1,
+        })),
+    );
+    p.effect(
         "chong_guan",
         Hook::Settlement,
         Effect::ConfigureSettlement(SettlementRule::ChongGuan {
+            basis: mahjong_types::ChongGuanBasis::RetainedJing,
             threshold: 5,
             multiplier: ExactRatio::from_int(2),
         }),
@@ -773,19 +798,24 @@ pub fn fuzhou() -> Ruleset {
             Effect::Impossible(BlockReason::RestrictedBy("keep_jin".into())),
         )],
     );
+    let three = fact(Fact::WildcardCountEq(3));
     p.rule(
-        "opening_qiang_jin",
+        "opening_jin",
         vec![clause(
             Hook::Attempt(ActionKind::OpeningWin),
             Predicate::All(vec![
                 fact(Fact::OpeningPhase),
-                Predicate::Not(Box::new(fact(Fact::IsDealer))),
-                own("can_qiang_jin"),
+                Predicate::Any(vec![
+                    three.clone(),
+                    Predicate::All(vec![
+                        Predicate::Not(Box::new(fact(Fact::IsDealer))),
+                        own("can_qiang_jin"),
+                    ]),
+                ]),
             ]),
             Effect::Legal,
         )],
     );
-    let three = fact(Fact::WildcardCountEq(3));
     p.rule(
         "three_jin_win",
         vec![clause(
@@ -816,7 +846,7 @@ pub fn fuzhou() -> Ruleset {
     );
     p.award(
         "qiang_jin",
-        fact(Fact::OpeningHandWin),
+        Predicate::All(vec![fact(Fact::OpeningHandWin), shape("can_qiang_jin")]),
         AwardValue::Multiplier(ExactRatio::from_int(5)),
         &["zi_mo", "san_jin_dao", "jin_que"],
     );
@@ -875,6 +905,15 @@ pub fn harbin() -> Ruleset {
         DeclarationKind::BaoTing,
     ];
     p.declarations(&kinds);
+    // A simultaneous 吃听 or 碰听 supplies the opening meld itself.
+    p.rule(
+        "open_before_ting",
+        vec![clause(
+            Hook::Restrict(ActionKind::Declare),
+            Predicate::All(vec![fact(Fact::OwnDiscardTurn), fact(Fact::ClosedHand)]),
+            Effect::Impossible(BlockReason::RestrictedBy("open_before_ting".into())),
+        )],
+    );
     let declarations = kinds
         .into_iter()
         .map(|kind| fact(Fact::Declared(kind)))
@@ -883,23 +922,32 @@ pub fn harbin() -> Ruleset {
         "declared_open",
         Predicate::All(vec![fact(Fact::OpenHand), Predicate::Any(declarations)]),
     );
-    let treasure = Predicate::All(vec![fact(Fact::SelfDraw), own("drawn_bao")]);
+    // 宝 is a private winning circumstance, never a public wildcard. The
+    // natural interpretation earns an extra double only if it also qualifies.
+    p.rule(
+        "treasure_draw",
+        vec![clause(
+            Hook::CheckShape,
+            fact(Fact::SelfDraw),
+            Effect::AcceptShape(HandPattern::Custom("mo_bao".into())),
+        )],
+    );
+    let treasure = Predicate::All(vec![fact(Fact::SelfDraw), shape("mo_bao")]);
+    let natural = Predicate::All(vec![
+        Predicate::Matches(sets_and_pair(4, false)),
+        shape("has_sequence"),
+        shape("triplet_kong_or_dragon_pair"),
+        shape("yao_jiu"),
+        shape("at_least_two_suits"),
+    ]);
     p.require(
         "harbin_eligibility",
-        Predicate::Any(vec![
-            treasure.clone(),
-            Predicate::All(vec![
-                shape("has_sequence"),
-                shape("triplet_kong_or_dragon_pair"),
-                shape("yao_jiu"),
-                shape("at_least_two_suits"),
-            ]),
-        ]),
+        Predicate::Any(vec![treasure.clone(), natural.clone()]),
     );
     p.award("mo_bao", treasure.clone(), DOUBLE, &[]);
     p.award(
         "natural_mo_bao",
-        Predicate::All(vec![treasure, own("natural_win")]),
+        Predicate::All(vec![treasure, natural]),
         DOUBLE,
         &[],
     );

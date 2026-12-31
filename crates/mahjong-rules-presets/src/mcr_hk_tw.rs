@@ -4,11 +4,12 @@
 
 use mahjong_types::{
     ActionKind, AmountFormula, AwardValue, BonusConfig, BonusRole, ChangePolicy,
-    ClaimPriorityConfig, Clause, ContinuationMode, Effect, ExactRatio, Fact, FactVisibility,
-    Flower, HandPattern, Hook, MultiWinPolicy, NativeAmount, OpeningFlowerPolicy, PatternAwardSpec,
-    PatternId, Payer, PaymentTiming, Penalty, Predicate, Recipients, Recovery, ReferenceWinSpec,
-    ReplacementOrigin, Rule, Ruleset, SeatCount, SelfDrawPaymentRule, TileInventorySpec, TileKind,
-    ViolationPlan, WallBreakPolicy, WallProcedure,
+    ClaimPriorityConfig, Clause, ContinuationMode, DealOrder, Effect, ExactRatio, Fact,
+    FactVisibility, Flower, HandPattern, Hook, MultiWinPolicy, NativeAmount, OpeningFlowerPolicy,
+    PatternAwardSpec, PatternId, Payer, PaymentTiming, Penalty, Predicate, Recipients, Recovery,
+    ReferenceWinSpec, ReplacementOrigin, RobbedKongPayment, Rule, Ruleset, SeatCount,
+    SelfDrawPaymentRule, SettlementRule, TileInventorySpec, TileKind, ViolationPlan,
+    WallBreakPolicy, WallProcedure,
 };
 
 pub fn presets() -> Vec<Ruleset> {
@@ -189,11 +190,33 @@ fn flowers(allow_discard: bool, flower_win_min: Option<u8>) -> Rule {
     ];
     if let Some(min_flowers) = flower_win_min {
         clauses.push(shape(HandPattern::FlowerHand { min_flowers }));
-        let mut when = Predicate::Fact(Fact::FlowerCountGte(min_flowers));
-        if min_flowers == 8 {
-            // 七搶一 needs another player's eighth flower. Seven alone never win.
-            when = Predicate::Any(vec![when, seven_steals_one()]);
-        }
+        // Count the pending exposure before replacing it. Taking a replacement
+        // closes this window. Only a dealt seven can be deferred to the first draw.
+        let pending = Predicate::All(vec![
+            Predicate::Fact(Fact::FlowerCountGte(min_flowers)),
+            public_fact("flower_win_pending"),
+        ]);
+        let when = if min_flowers == 8 {
+            Predicate::Any(vec![pending, seven_steals_one()])
+        } else {
+            Predicate::Any(vec![
+                Predicate::All(vec![
+                    pending,
+                    Predicate::Any(vec![
+                        not(Predicate::Fact(Fact::OpeningPhase)),
+                        Predicate::Fact(Fact::IsDealer),
+                        Predicate::Fact(Fact::FlowerCountGte(8)),
+                    ]),
+                ]),
+                Predicate::All(vec![
+                    Predicate::Fact(Fact::OwnDrawTurn),
+                    not(Predicate::Fact(Fact::IsDealer)),
+                    Predicate::Fact(Fact::FlowerCountGte(7)),
+                    not(Predicate::Fact(Fact::FlowerCountGte(8))),
+                    public_fact("deferred_seven_flower_win"),
+                ]),
+            ])
+        };
         clauses.push(clause(
             Hook::Attempt(ActionKind::FlowerWin),
             when,
@@ -203,13 +226,17 @@ fn flowers(allow_discard: bool, flower_win_min: Option<u8>) -> Rule {
     rule("flowers", clauses)
 }
 
+fn public_fact(name: &str) -> Predicate {
+    Predicate::Fact(Fact::Custom {
+        name: name.into(),
+        visibility: FactVisibility::Public,
+    })
+}
+
 fn seven_steals_one() -> Predicate {
     Predicate::All(vec![
         Predicate::Fact(Fact::FlowerCountGte(7)),
-        Predicate::Fact(Fact::Custom {
-            name: "other_seat_exposes_eighth_flower".into(),
-            visibility: FactVisibility::Public,
-        }),
+        public_fact("other_seat_exposes_eighth_flower"),
     ])
 }
 
@@ -225,6 +252,7 @@ fn practice(id: &str, name: &str, mut rules: Vec<Rule>) -> Ruleset {
     ));
     rules.extend(play_rules());
     Ruleset {
+        edition_status: mahjong_types::EditionStatus::Provisional,
         id: id.into(),
         version: "1".into(),
         name: name.into(),
@@ -277,6 +305,7 @@ pub fn mcr_botzone_136() -> Ruleset {
     wall.dice.num_dice = 0;
     wall.dice.rolls_per_hand = 0;
     wall.dice.break_policy = WallBreakPolicy::SequentialFromIndex;
+    wall.deal_order = DealOrder::PrivateReverseSegments;
     wall.replacement_origin = ReplacementOrigin::SameEndAsHead;
     practice("mcr-botzone-136", "Botzone 国标", vec![
         rule("deal", vec![
@@ -433,23 +462,29 @@ fn condition(id: &str) -> Predicate {
         "zi_mo" => F(Fact::SelfDraw),
         "qiang_gang_hu" => F(Fact::RobAddedKongWin),
         "gang_shang_hua" => All(vec![F(Fact::SelfDraw), F(Fact::DrawCauseKongReplacement)]),
-        "miao_shou_hui_chun" | "hai_di_lao_yue" => {
-            All(vec![F(Fact::SelfDraw), F(Fact::LastWallTile)])
-        }
+        "miao_shou_hui_chun" => All(vec![F(Fact::SelfDraw), F(Fact::LastWallTile)]),
         "hai_di_lao_yu" => All(vec![F(Fact::DiscardWin), F(Fact::LastDiscard)]),
         "men_qing" => F(Fact::ClosedHand),
         "bu_qiu_ren" | "men_qing_zi_mo" => All(vec![F(Fact::ClosedHand), F(Fact::SelfDraw)]),
         "wu_hua" => not(F(Fact::FlowerCountGte(1))),
         "hua_pai" => F(Fact::FlowerCountGte(1)),
-        // If the player replaces the seventh flower instead, a subsequent
-        // ordinary hand win must not score as a flower declaration.
+        // Flower counts persist after replacement. Only a flower-hand
+        // decomposition receives the fixed declaration price.
         "xiao_hua_hu" => All(vec![
             F(Fact::FlowerCountGte(7)),
             not(F(Fact::FlowerCountGte(8))),
             not(Matches(sets_and_pair(4))),
             not(Matches(HandPattern::ThirteenOrphans)),
         ]),
-        "da_hua_hu" | "ba_xian_guo_hai" => F(Fact::FlowerCountGte(8)),
+        "da_hua_hu" => All(vec![
+            F(Fact::FlowerCountGte(8)),
+            not(Matches(sets_and_pair(4))),
+            not(Matches(HandPattern::ThirteenOrphans)),
+        ]),
+        "ba_xian_guo_hai" => All(vec![
+            F(Fact::FlowerCountGte(8)),
+            not(Matches(sets_and_pair(5))),
+        ]),
         "qi_qiang_yi" => seven_steals_one(),
         _ => Matches(other_shape(id)),
     }
@@ -517,6 +552,10 @@ fn regional_scores(
     for &(id, units, excludes) in COMMON.iter().chain(table) {
         ordinary.push(PatternId::from(id));
         let when = match id {
+            "men_qing" | "si_an_ke" if sets == 4 => Predicate::All(vec![
+                condition(id),
+                not(Predicate::Fact(Fact::HasConcealedKong)),
+            ]),
             "dui_dui_hu" | "peng_peng_hu" => Predicate::Matches(HandPattern::SetsAndPair {
                 sets,
                 require_sequences: false,
@@ -599,6 +638,9 @@ pub fn hong_kong_qingzhang() -> Ruleset {
             setup(Effect::SetMinScore { points: 3, excludes_bonus: false }),
             setup(Effect::SetCap { max_fan: Some(10), max_native: Some(128) }),
             setup(Effect::ConfigureSelfDrawPayment(SelfDrawPaymentRule::AllActiveEqual)),
+            clause(Hook::Settlement, Predicate::Always, Effect::ConfigureSettlement(
+                SettlementRule::RobbedAddedKong(RobbedKongPayment::PromoterAllShares),
+            )),
             reference("3番 ron 2×8. Shares from 3 to 10番 are 8/16/24/32/48/64/96/128. Ron costs two shares, robbing an added kong costs three. Declare 花糊 before replacement.", 16),
         ]),
         flowers(false, Some(7)),
@@ -834,8 +876,45 @@ mod tests {
             assert!(!r.setup.wall_procedure.allow_discard_unreplaced_flower);
         }
         let seven = |f: &Fact| matches!(f, Fact::FlowerCountGte(7));
-        assert_eq!(
+        assert!(matches!(
             classify_attempt(&hk, ActionKind::FlowerWin, seven),
+            Ruling::Impossible(_)
+        ));
+        let pending =
+            |f: &Fact| matches!(f, Fact::Custom { name, .. } if name == "flower_win_pending");
+        assert_eq!(
+            classify_attempt(&hk, ActionKind::FlowerWin, |f| seven(f) || pending(f)),
+            Ruling::Legal
+        );
+        let dealt_seven = |f: &Fact| seven(f) || pending(f) || matches!(f, Fact::OpeningPhase);
+        assert!(matches!(
+            classify_attempt(&hk, ActionKind::FlowerWin, dealt_seven),
+            Ruling::Impossible(_)
+        ));
+        for extra in [Fact::IsDealer, Fact::FlowerCountGte(8)] {
+            assert_eq!(
+                classify_attempt(&hk, ActionKind::FlowerWin, |f| dealt_seven(f)
+                    || *f == extra),
+                Ruling::Legal
+            );
+        }
+        let deferred = |f: &Fact| {
+            seven(f)
+                || matches!(f, Fact::OwnDrawTurn)
+                || matches!(f, Fact::Custom { name, .. } if name == "deferred_seven_flower_win")
+        };
+        assert_eq!(
+            classify_attempt(&hk, ActionKind::FlowerWin, deferred),
+            Ruling::Legal
+        );
+        assert!(matches!(
+            classify_attempt(&hk, ActionKind::FlowerWin, |f| deferred(f)
+                || matches!(f, Fact::IsDealer)),
+            Ruling::Impossible(_)
+        ));
+        assert_eq!(
+            classify_attempt(&tw, ActionKind::FlowerWin, |f| pending(f)
+                || matches!(f, Fact::FlowerCountGte(8))),
             Ruling::Legal
         );
         assert!(matches!(

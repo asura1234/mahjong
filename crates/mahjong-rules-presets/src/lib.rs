@@ -1,6 +1,4 @@
 //! Built-in regional and competition ruleset presets.
-//!
-//! Implemented in Wave 2 on top of [`mahjong_types`] and [`mahjong_rules_core`].
 
 pub use mahjong_rules_core;
 pub use mahjong_types;
@@ -87,12 +85,13 @@ mod tests {
                 features.schema_version,
                 RuleFeatures::CURRENT_SCHEMA_VERSION
             );
-            assert!(
-                features.seat_count == SeatCount::Three || features.seat_count == SeatCount::Four,
-                "preset {} has unexpected seat_count: {:?}",
-                res.id.0,
-                features.seat_count
-            );
+            let expected_seats = match res.id.as_str() {
+                "sanma-nuki" | "sanma-kita" | "malaysia-3p" | "hubei-kawuxing"
+                | "kawuxing-xiaogan" | "kawuxing-suizhou" | "kawuxing-shiyan"
+                | "kawuxing-yicheng" => SeatCount::Three,
+                _ => SeatCount::Four,
+            };
+            assert_eq!(features.seat_count, expected_seats, "{}", res.id);
             assert!(
                 features.starting_hand_size >= 13,
                 "preset {} has unexpected starting_hand_size: {}",

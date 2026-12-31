@@ -173,9 +173,13 @@ fn wuhan(
     // A single-tile 杠 neither occupies a set nor satisfies the open-hand test.
     let mut choices = vec![];
     let mut special = vec![];
+    let mut forced = vec![];
     for tile in ["hong_zhong"].into_iter().chain(extra_special) {
         let pattern = format!("{tile}_gang");
         choices.push(Is(own(&format!("selected_{tile}"))));
+        if tile != "lai_zi" {
+            forced.push(Is(own(&format!("holds_{tile}"))));
+        }
         let fan = if tile == "lai_zi" { 2 } else { 1 };
         special.push(award(&pattern, AwardValue::Fan(fan)));
     }
@@ -184,24 +188,42 @@ fn wuhan(
         All(vec![
             Any(vec![Is(Fact::OwnDiscardTurn), Is(Fact::OpeningPhase)]),
             Any(choices),
-            negate(Is(Fact::WallRemainingLte(4))),
+            negate(Is(Fact::WallRemainingLte(3))),
         ]),
         Effect::Legal,
     ));
     push(&mut preset, "special_kong", special);
+    // Check physical copies still in hand, never already extracted single-tile kongs.
+    let pending = Any(forced);
+    let mut restrictions = vec![clause(
+        Hook::CheckWin,
+        pending.clone(),
+        Effect::DenyWin("forced_special_in_hand".into()),
+    )];
+    for action in [
+        ActionKind::Chi,
+        ActionKind::Pong,
+        ActionKind::Kong,
+        ActionKind::Win,
+    ] {
+        restrictions.push(block(action, pending.clone(), "forced_special"));
+    }
+    push(&mut preset, "forced_special", restrictions);
     push(
         &mut preset,
         "last_four",
         vec![
-            block(ActionKind::Kong, Is(Fact::WallRemainingLte(4)), "last_four"),
+            block(ActionKind::Kong, Is(Fact::WallRemainingLte(3)), "last_four"),
             block(
                 ActionKind::Discard,
-                Is(Fact::WallRemainingLte(4)),
+                Is(Fact::WallRemainingLte(3)),
                 "last_four",
             ),
             clause(
                 Hook::CheckWin,
                 All(vec![
+                    // The preceding draw still owes a discard. With four tiles
+                    // left, only self-draw may win from here on.
                     Is(Fact::WallRemainingLte(4)),
                     negate(Is(Fact::SelfDraw)),
                 ]),
@@ -217,6 +239,7 @@ pub fn hubei_kawuxing() -> Ruleset {
         "hubei-kawuxing",
         "湖北卡五星 襄阳",
         16,
+        NativeAmount(1),
         "流局时首家亮倒者向另两家各付 1",
     )
 }
@@ -226,6 +249,7 @@ pub fn kawuxing_xiaogan() -> Ruleset {
         "kawuxing-xiaogan",
         "孝感卡五星",
         16,
+        NativeAmount::ZERO,
         "余牌至少 13 张才可亮倒，封顶后数坎，流局按最高听牌倍数查叫",
     );
     push(
@@ -251,6 +275,7 @@ pub fn kawuxing_suizhou() -> Ruleset {
         "kawuxing-suizhou",
         "随州卡五星",
         8,
+        NativeAmount::ZERO,
         "未听未亮者有安全牌时须避开亮倒听口，流局查叫每家 1",
     );
     push(
@@ -272,7 +297,13 @@ pub fn kawuxing_suizhou() -> Ruleset {
 }
 
 pub fn kawuxing_shiyan() -> Ruleset {
-    let mut preset = kawuxing("kawuxing-shiyan", "十堰卡五星", 8, "流局按最高听牌倍数查叫");
+    let mut preset = kawuxing(
+        "kawuxing-shiyan",
+        "十堰卡五星",
+        8,
+        NativeAmount::ZERO,
+        "流局按最高听牌倍数查叫",
+    );
     draw_check(&mut preset, true);
     preset
 }
@@ -282,6 +313,7 @@ pub fn kawuxing_yicheng() -> Ruleset {
         "kawuxing-yicheng",
         "宜城卡五星",
         16,
+        NativeAmount::ZERO,
         "流局免付亮倒费用，不查叫",
     )
 }
@@ -298,7 +330,13 @@ fn draw_check(preset: &mut Ruleset, use_max_eligible_hand: bool) {
     );
 }
 
-fn kawuxing(id: &str, name: &str, cap: i128, edition_note: &str) -> Ruleset {
+fn kawuxing(
+    id: &str,
+    name: &str,
+    cap: i128,
+    first_declarer_draw_fee: NativeAmount,
+    edition_note: &str,
+) -> Ruleset {
     let wall = WallProcedure {
         seat_stacks: vec![14; 3],
         ..WallProcedure::standard_136()
@@ -343,6 +381,7 @@ fn kawuxing(id: &str, name: &str, cap: i128, edition_note: &str) -> Ruleset {
                     exposes_hand: true,
                     locks_hand: true,
                     refund_deposit_on_ron: false,
+                    first_declarer_draw_fee,
                 }),
             ),
             clause(
@@ -435,7 +474,10 @@ pub fn changsha() -> Ruleset {
         TileInventorySpec::Standard108,
         false,
         true,
-        ClaimPriorityConfig::default(),
+        ClaimPriorityConfig {
+            allow_two_tile_kong_replacement: true,
+            ..Default::default()
+        },
         reference("小胡 ron", 1),
     );
     shapes(
@@ -445,20 +487,23 @@ pub fn changsha() -> Ruleset {
             seven_pairs(),
             all_triplets(),
             pure_suit(),
-            HandPattern::AllOf(vec![
-                standard(),
-                HandPattern::Custom("jiang_jiang_hu".into()),
-            ]),
+            HandPattern::Custom("jiang_jiang_hu".into()),
         ],
     );
-    push(
-        &mut preset,
-        "da_hu",
-        ["peng_peng_hu", "jiang_jiang_hu", "qing_yi_se", "qi_dui"]
-            .into_iter()
-            .map(|id| award(id, AwardValue::Points(6)))
-            .collect(),
-    );
+    let mut big: Vec<_> = ["peng_peng_hu", "jiang_jiang_hu", "qing_yi_se", "qi_dui"]
+        .into_iter()
+        .map(|id| award(id, AwardValue::Points(6)))
+        .collect();
+    big.push(guarded_award(
+        "gang_shang_hua",
+        AwardValue::Points(6),
+        Fact::DrawCauseKongReplacement,
+    ));
+    big.push(Clause {
+        when: All(vec![Is(Fact::DiscardWin), Is(Fact::FirstDiscardAfterKong)]),
+        ..award("gang_shang_pao", AwardValue::Points(6))
+    });
+    push(&mut preset, "da_hu", big);
     push(
         &mut preset,
         "qi_shou_hu",
@@ -478,6 +523,8 @@ pub fn changsha() -> Ruleset {
                 Hook::OpeningWin,
                 Is(Fact::OpeningHandWin),
                 Effect::ConfigureSettlement(SettlementRule::OpeningHandBonus {
+                    ends_hand: false,
+                    apply_birds: false,
                     native_per_opponent: NativeAmount(1),
                 }),
             ),
@@ -490,6 +537,7 @@ fn tail_birds(
     id: &str,
     name: &str,
     inventory: TileInventorySpec,
+    open_supplier: NativeAmount,
     priority: ClaimPriorityConfig,
     reference: ReferenceWinSpec,
 ) -> Ruleset {
@@ -499,6 +547,15 @@ fn tail_birds(
         &mut preset,
         "kong_payment",
         Effect::AdjustKong(KongPaymentRule::PayImmediate),
+    );
+    setup(
+        &mut preset,
+        "kong_tariffs",
+        Effect::ConfigureSettlement(SettlementRule::KongTariffs {
+            open_supplier,
+            added_each: NativeAmount(1),
+            concealed_each: NativeAmount(2),
+        }),
     );
     push(
         &mut preset,
@@ -527,6 +584,7 @@ pub fn hunan_hongzhong() -> Ruleset {
         "hunan-hongzhong",
         "湖南红中麻将",
         TileInventorySpec::SichuanHongzhong112,
+        NativeAmount(3),
         self_or_rob(),
         reference("self 3×2", 6),
     );
@@ -546,12 +604,14 @@ pub fn hunan_hongzhong() -> Ruleset {
                 Hook::OpeningWin,
                 Is(Fact::WildcardCountEq(4)),
                 Effect::ConfigureSettlement(SettlementRule::OpeningHandBonus {
+                    ends_hand: true,
+                    apply_birds: true,
                     native_per_opponent: NativeAmount(2),
                 }),
             ),
             clause(
                 Hook::CheckShape,
-                Is(Fact::WildcardCountEq(4)),
+                All(vec![Is(Fact::SelfDraw), Is(Fact::WildcardCountEq(4))]),
                 Effect::AcceptShape(HandPattern::Custom("si_hong_zhong".into())),
             ),
         ],
@@ -564,12 +624,14 @@ pub fn hunan_zhuanzhuan() -> Ruleset {
         "hunan-zhuanzhuan",
         "湖南转转麻将",
         TileInventorySpec::Standard108,
+        NativeAmount(1),
         ClaimPriorityConfig {
             missed_win_pass_blocks_until_next_turn: true,
             ..Default::default()
         },
         reference("ron", 1),
     );
+    missed_win(&mut preset, Fact::InMissedWinPass);
     push(
         &mut preset,
         "self_draw",
