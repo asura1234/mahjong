@@ -26,6 +26,23 @@ impl RulesetExt for Ruleset {
     }
 }
 
+// An editable rule cannot take ownership of another rule's tariff.
+fn preserves_payment_ownership(rules: &[Rule], change: &RuleChange) -> bool {
+    let RuleChange::Set(new) = change else {
+        return true;
+    };
+    let original = rules.iter().find(|rule| rule.id == new.id);
+    new.clauses.iter().all(|clause| match clause.effect {
+        Effect::ConfigureReferenceWin(_) | Effect::ConfigureSelfDrawPayment(_) => original
+            .is_some_and(|rule| {
+                rule.clauses.iter().any(|base| {
+                    std::mem::discriminant(&base.effect) == std::mem::discriminant(&clause.effect)
+                })
+            }),
+        _ => true,
+    })
+}
+
 /// Resolve a [`Ruleset`] with bounded [`RuleChange`] overrides into a validated [`ResolvedRuleset`].
 pub fn resolve_ruleset(
     ruleset: &Ruleset,
@@ -51,17 +68,7 @@ pub fn resolve_ruleset(
         let allowed = match &ruleset.allowed_changes {
             ChangePolicy::Locked => false,
             ChangePolicy::AllowRules(ids) => {
-                let owns_rate = |rule: &Rule| {
-                    rule.clauses
-                        .iter()
-                        .any(|c| matches!(c.effect, Effect::ConfigureReferenceWin(_)))
-                };
-                ids.contains(target_id)
-                    && (!matches!(change, RuleChange::Set(rule) if owns_rate(rule))
-                        || ruleset
-                            .rules
-                            .iter()
-                            .any(|r| r.id == *target_id && owns_rate(r)))
+                ids.contains(target_id) && preserves_payment_ownership(&ruleset.rules, change)
             }
             ChangePolicy::AllowAny => true,
         };
@@ -110,7 +117,7 @@ pub fn resolve_ruleset(
     let mut max_native: Option<i128> = None;
     let base_points: i128 = 1;
 
-    let mut self_draw = SelfDrawPaymentRule::AllActiveEqual;
+    let mut self_draw = None;
     let mut kong_rules = Vec::new();
     let mut settlement_rules = Vec::new();
     let mut reference_win: Option<ReferenceWinSpec> = None;
@@ -233,7 +240,11 @@ pub fn resolve_ruleset(
                     priority = cp.clone();
                 }
                 Effect::ConfigureSelfDrawPayment(sdp) => {
-                    self_draw = *sdp;
+                    if self_draw.replace(*sdp).is_some() {
+                        return Err(RuleError::ConflictingEffect(
+                            "multiple self-draw payments".into(),
+                        ));
+                    }
                 }
                 Effect::ConfigureReferenceWin(rw) => {
                     if reference_win.replace(rw.clone()).is_some() {
@@ -342,7 +353,7 @@ pub fn resolve_ruleset(
             base_points,
         },
         payments: PaymentRules {
-            self_draw,
+            self_draw: self_draw.unwrap_or(SelfDrawPaymentRule::AllActiveEqual),
             kong_rules,
             settlement_rules,
             reference_win,

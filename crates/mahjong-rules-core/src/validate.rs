@@ -40,14 +40,17 @@ pub fn validate_wall_geometry(
     wall: &WallProcedure,
 ) -> Result<(), RuleError> {
     let expected_tiles = inventory_len(inventory);
+    // Match the wall layout in mahjong-core: four replacements, then
+    // one stack per indicator with its ura partner underneath.
+    let dead = &wall.dead_wall;
+    let pairs = usize::from(dead.dora_indicators) + usize::from(dead.kan_dora_indicators);
+    let reserve = usize::from(dead.reserved_tiles);
     if expected_tiles > u16::MAX as usize
         || wall.seat_stacks.contains(&0)
-        || wall.dead_wall.reserved_tiles as usize > expected_tiles
-        || wall
-            .dead_wall
-            .dora_indicators
-            .checked_add(wall.dead_wall.kan_dora_indicators)
-            .is_none()
+        || reserve > expected_tiles
+        || pairs > u8::MAX as usize
+        || (pairs > 0 && reserve < 4 + 2 * pairs)
+        || dead.ura_dora_indicators > dead.dora_indicators
         || (wall.dice.rolls_per_hand > 0 && (wall.dice.sides == 0 || wall.dice.num_dice == 0))
     {
         return Err(RuleError::InvalidParameter(
@@ -321,11 +324,26 @@ fn check_violation_plans(rules: &[Rule], seat_count: SeatCount) -> Result<(), Ru
     for rule in rules {
         for clause in &rule.clauses {
             if let Effect::Punish(plan) = &clause.effect {
-                if matches!(
-                    clause.hook,
-                    Hook::ObligationExpired | Hook::Attempt(ActionKind::EndTurn)
-                ) && plan.penalty.recipients == Recipients::Winners
-                {
+                // Only a simultaneous claim resolution supplies winners. Attempt and
+                // restriction rulings on the same action use the same payment context.
+                let can_pay_winners = match clause.hook {
+                    Hook::ObligationExpired => false,
+                    Hook::Attempt(action) | Hook::Restrict(action) => {
+                        matches!(
+                            action,
+                            ActionKind::Chi
+                                | ActionKind::Pong
+                                | ActionKind::Kong
+                                | ActionKind::Win
+                                | ActionKind::Declare
+                                | ActionKind::Pass
+                        ) && [Fact::DiscardResponse, Fact::RobKongResponse]
+                            .into_iter()
+                            .any(|phase| !disjoint(&clause.when, &Predicate::Fact(phase)))
+                    }
+                    _ => true,
+                };
+                if plan.penalty.recipients == Recipients::Winners && !can_pay_winners {
                     return Err(RuleError::IncompleteViolationPlan(rule.id.clone()));
                 }
                 validate_violation_plan(&rule.id, plan, seat_count)?;
