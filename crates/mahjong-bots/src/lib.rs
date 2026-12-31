@@ -1,15 +1,14 @@
 //! Algorithmic Mahjong bots (`DrawDiscardBot`, `TreeSearchBot`, `ScriptedBot`, `FaultInjectingBot`).
 //!
-//! Compile-time isolated from `mahjong-core`: bots depend only on [`mahjong_types`] and
-//! [`mahjong_rules_core`], guaranteeing they cannot inspect `Game`, `Wall`, `SeatAccess`,
-//! or opponents' concealed hands.
+//! Concealed-hand isolation relies on both compile-time isolation from `mahjong-core`
+//! (bots depend only on [`mahjong_types`] and [`mahjong_rules_core`], so they cannot
+//! inspect `Game`, `Wall`, or `SeatAccess`) and the runner's seat-specific input
+//! projection (`DrawDiscardInput` / `TreeSearchInput`), which never passes replay
+//! snapshots or opponents' concealed hands across the bot boundary.
 
-pub use mahjong_rules_core;
-pub use mahjong_types;
-
-pub mod draw_discard;
-pub mod scripted;
-pub mod tree_search;
+mod draw_discard;
+mod scripted;
+mod tree_search;
 
 use mahjong_types::Action;
 use thiserror::Error;

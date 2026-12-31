@@ -7,7 +7,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use mahjong_rules_core::{expand_inventory, score_win, shanten};
+use mahjong_rules_core::{expand_inventory, score_win, shanten_with_wildcards};
 use mahjong_types::{
     Action, CompletedHand, DeclarationKind, DrawCause, EventId, ExactRatio, Kong, Meld, MeldId,
     MeldKind, ResolvedRuleset, ScoringContext, SeatTileId, Suit, TileCounts, TileKind, TileRef,
@@ -76,7 +76,8 @@ impl TreeSearchBot {
         }
     }
 
-    pub fn ruleset(&self) -> &ResolvedRuleset {
+    #[cfg(test)]
+    pub(crate) fn ruleset(&self) -> &ResolvedRuleset {
         &self.ruleset
     }
 
@@ -84,7 +85,10 @@ impl TreeSearchBot {
         &self.config
     }
 
-    /// Evaluate and rank all legal actions in `input` using exact rational arithmetic.
+    /// Evaluate and rank legal actions in `input` using exact rational arithmetic.
+    ///
+    /// When an immediate legal win action (`Win`, `FlowerWin`, or `OpeningWin`) is available,
+    /// or when only a single legal action exists, short-circuits and returns a single evaluation.
     pub fn evaluate_actions(&self, input: &TreeSearchInput) -> Result<Vec<SearchEval>, BotError> {
         if input.legal.is_empty() {
             return Err(BotError::NoLegalAction);
@@ -131,7 +135,12 @@ impl TreeSearchBot {
                     let Action::ChooseMissingSuit(suit) = *action else {
                         unreachable!();
                     };
-                    self.eval_choose_missing_suit(&hand_kinds, &input.melds, suit)
+                    self.eval_choose_missing_suit(
+                        &hand_kinds,
+                        &input.melds,
+                        suit,
+                        &input.scoring_context.wildcards,
+                    )
                 })
                 .collect();
             evals.sort_by(|a, b| compare_evals(a, b, &handle_map));
@@ -226,6 +235,9 @@ impl TreeSearchBot {
                 pool.remove(t, 1);
             }
         }
+        for &f in &input.scoring_context.flowers {
+            pool.remove(f, 1);
+        }
         if let Some(offered) = input.offered {
             if let Some(kind) = offered.kind {
                 pool.remove(kind, 1);
@@ -234,13 +246,24 @@ impl TreeSearchBot {
         pool
     }
 
+    fn declarations_lock_hand(&self, declared: &[DeclarationKind]) -> bool {
+        declared.iter().any(|kind| {
+            self.ruleset
+                .actions
+                .declarations
+                .iter()
+                .any(|cfg| cfg.kind == *kind && cfg.locks_hand)
+        })
+    }
+
     fn eval_choose_missing_suit(
         &self,
         hand_kinds: &[TileKind],
         melds: &[Meld],
         suit: Suit,
+        wildcards: &[TileKind],
     ) -> SearchEval {
-        let s = shanten(&self.ruleset, hand_kinds, melds, Some(suit));
+        let s = shanten_with_wildcards(&self.ruleset, hand_kinds, melds, Some(suit), wildcards);
         let suit_count = hand_kinds.iter().filter(|t| t.suit() == Some(suit)).count() as u32;
         let retained_non_missing = (hand_kinds.len() as u32).saturating_sub(suit_count);
         SearchEval {
@@ -260,11 +283,12 @@ impl TreeSearchBot {
             .filter(|t| !remove_set.contains(&t.handle))
             .map(|t| t.kind)
             .collect();
-        let s = shanten(
+        let s = shanten_with_wildcards(
             &self.ruleset,
             &remaining,
             &input.melds,
             input.own.missing_suit,
+            &input.scoring_context.wildcards,
         );
         let connectivity = count_hand_connectivity(&remaining);
         SearchEval {
@@ -285,9 +309,11 @@ impl TreeSearchBot {
     ) -> Option<PostActionState> {
         let mut hand: Vec<TileRef> = input.hand.clone();
         let mut melds: Vec<Meld> = input.melds.clone();
+        let mut flowers: Vec<TileKind> = input.scoring_context.flowers.clone();
         let mut declared: Vec<DeclarationKind> = input.own.declared.clone();
         let missing_suit = input.own.missing_suit;
         let mut draw_cause = DrawCause::Ordinary;
+        let mut hand_locked = input.own.riichi_locked || self.declarations_lock_hand(&declared);
 
         match action {
             Action::Discard(h) => {
@@ -298,16 +324,62 @@ impl TreeSearchBot {
                 if !declared.contains(&DeclarationKind::Riichi) {
                     declared.push(DeclarationKind::Riichi);
                 }
+                hand_locked = true;
             }
             Action::Pass | Action::Draw | Action::EndTurn => {}
             Action::Declare(decl) => {
+                if !decl.exposed_tiles.is_empty() {
+                    let offered_kind = input.offered.and_then(|o| o.kind)?;
+                    let mut tiles = vec![offered_kind];
+                    for h in &decl.exposed_tiles {
+                        tiles.push(remove_handle(&mut hand, *h)?);
+                    }
+                    let meld_kind = match decl.kind {
+                        DeclarationKind::ChiTing => {
+                            tiles.sort();
+                            MeldKind::Chi
+                        }
+                        DeclarationKind::PongTing => MeldKind::Pong,
+                        _ => {
+                            if tiles
+                                .iter()
+                                .all(|t| t.base_kind() == offered_kind.base_kind())
+                            {
+                                MeldKind::Pong
+                            } else {
+                                tiles.sort();
+                                MeldKind::Chi
+                            }
+                        }
+                    };
+                    melds.push(Meld {
+                        id: MeldId(melds.len() as u16),
+                        kind: meld_kind,
+                        tiles,
+                        claimed_tile: Some(offered_kind),
+                        from: input.offered.map(|o| o.from),
+                        concealed: false,
+                    });
+                }
+                if let Some(discard_h) = decl.discard {
+                    remove_handle(&mut hand, discard_h)?;
+                }
                 if !declared.contains(&decl.kind) {
                     declared.push(decl.kind);
                 }
+                if self.declarations_lock_hand(&[decl.kind]) {
+                    hand_locked = true;
+                }
             }
-            Action::ExposeFlower(h) | Action::ExtractBonus(h) => {
-                remove_handle(&mut hand, *h)?;
+            Action::ExposeFlower(h) => {
+                let exposed = remove_handle(&mut hand, *h)?;
+                flowers.push(exposed);
                 draw_cause = DrawCause::FlowerReplacement(EventId(0));
+            }
+            Action::ExtractBonus(h) => {
+                let exposed = remove_handle(&mut hand, *h)?;
+                flowers.push(exposed);
+                draw_cause = DrawCause::OtherReplacement(EventId(0));
             }
             Action::Chi(Some(pair)) => {
                 let offered_kind = input.offered.and_then(|o| o.kind)?;
@@ -325,14 +397,22 @@ impl TreeSearchBot {
                     concealed: false,
                 });
                 // After Chi, player must discard 1 tile without drawing.
-                let concealed = self.best_post_claim_discard(&hand, &melds, missing_suit);
-                return Some(PostActionState {
-                    concealed,
+                let hand_kinds: Vec<TileKind> = hand.iter().map(|t| t.kind).collect();
+                let template = PostActionState {
+                    concealed: Vec::new(),
                     melds,
+                    flowers,
                     pool: base_pool.clone(),
                     missing_suit,
                     declared,
                     draw_cause,
+                    hand_locked,
+                };
+                let (concealed, _) =
+                    self.select_best_continuation(input, action, &hand_kinds, &template, true);
+                return Some(PostActionState {
+                    concealed,
+                    ..template
                 });
             }
             Action::Pong(Some(pair)) => {
@@ -350,14 +430,22 @@ impl TreeSearchBot {
                     concealed: false,
                 });
                 // After Pong, player must discard 1 tile without drawing.
-                let concealed = self.best_post_claim_discard(&hand, &melds, missing_suit);
-                return Some(PostActionState {
-                    concealed,
+                let hand_kinds: Vec<TileKind> = hand.iter().map(|t| t.kind).collect();
+                let template = PostActionState {
+                    concealed: Vec::new(),
                     melds,
+                    flowers,
                     pool: base_pool.clone(),
                     missing_suit,
                     declared,
                     draw_cause,
+                    hand_locked,
+                };
+                let (concealed, _) =
+                    self.select_best_continuation(input, action, &hand_kinds, &template, true);
+                return Some(PostActionState {
+                    concealed,
+                    ..template
                 });
             }
             Action::Kong(kong) => {
@@ -419,6 +507,8 @@ impl TreeSearchBot {
             | Action::Win
             | Action::FlowerWin
             | Action::OpeningWin
+            | Action::ChooseKongReplacement(_)
+            | Action::WinKongCandidate(_)
             | Action::Arrange(_) => {
                 let _ = handle_map;
                 return None;
@@ -429,42 +519,116 @@ impl TreeSearchBot {
         Some(PostActionState {
             concealed,
             melds,
+            flowers,
             pool: base_pool.clone(),
             missing_suit,
             declared,
             draw_cause,
+            hand_locked,
         })
     }
 
-    fn best_post_claim_discard(
+    fn select_best_continuation(
         &self,
-        hand: &[TileRef],
-        melds: &[Meld],
-        missing_suit: Option<Suit>,
-    ) -> Vec<TileKind> {
-        let kinds: Vec<TileKind> = hand.iter().map(|t| t.kind).collect();
-        if kinds.is_empty() {
-            return kinds;
+        input: &TreeSearchInput,
+        action: &Action,
+        hand: &[TileKind],
+        base_state: &PostActionState,
+        evaluate_ties_at_any_shanten: bool,
+    ) -> (Vec<TileKind>, Option<SearchEval>) {
+        if hand.is_empty() {
+            return (Vec::new(), None);
         }
+        let wildcards = &input.scoring_context.wildcards;
+        let distinct_kinds: BTreeSet<TileKind> = hand.iter().copied().collect();
         let mut best_shanten = i8::MAX;
-        let mut best_hand = kinds[1..].to_vec();
-        let mut seen = BTreeSet::new();
-        let mut candidate = Vec::with_capacity(kinds.len() - 1);
-        for (idx, &k) in kinds.iter().enumerate() {
-            if !seen.insert(k) {
-                continue;
-            }
+        let mut tied: Vec<(TileKind, Vec<TileKind>)> = Vec::new();
+        let mut candidate = Vec::with_capacity(hand.len().saturating_sub(1));
+
+        for discard_kind in distinct_kinds {
             candidate.clear();
-            candidate.extend_from_slice(&kinds[..idx]);
-            candidate.extend_from_slice(&kinds[idx + 1..]);
-            let s = shanten(&self.ruleset, &candidate, melds, missing_suit);
+            let mut removed = false;
+            for &k in hand {
+                if !removed && k == discard_kind {
+                    removed = true;
+                    continue;
+                }
+                candidate.push(k);
+            }
+            let s = shanten_with_wildcards(
+                &self.ruleset,
+                &candidate,
+                &base_state.melds,
+                base_state.missing_suit,
+                wildcards,
+            );
             if s < best_shanten {
                 best_shanten = s;
-                best_hand.clear();
-                best_hand.extend_from_slice(&candidate);
+                tied.clear();
+                tied.push((discard_kind, candidate.clone()));
+            } else if s == best_shanten {
+                tied.push((discard_kind, candidate.clone()));
             }
         }
-        best_hand
+
+        if tied.len() <= 1 {
+            let best_hand = tied
+                .into_iter()
+                .next()
+                .map(|(_, h)| h)
+                .unwrap_or_else(|| hand[1..].to_vec());
+            return (best_hand, None);
+        }
+
+        if best_shanten <= 0 || evaluate_ties_at_any_shanten {
+            let mut best: Option<(TileKind, Vec<TileKind>, SearchEval)> = None;
+            for (discard_kind, cand_hand) in tied {
+                let cand_state = PostActionState {
+                    concealed: cand_hand.clone(),
+                    melds: base_state.melds.clone(),
+                    flowers: base_state.flowers.clone(),
+                    pool: base_state.pool.clone(),
+                    missing_suit: base_state.missing_suit,
+                    declared: base_state.declared.clone(),
+                    draw_cause: base_state.draw_cause,
+                    hand_locked: base_state.hand_locked,
+                };
+                let eval = self.eval_depth_one(input, action, &cand_state);
+                let is_better = match &best {
+                    None => true,
+                    Some((best_kind, _, best_eval)) => {
+                        let cand_missing = base_state
+                            .missing_suit
+                            .is_some_and(|ms| discard_kind.suit() == Some(ms));
+                        let best_missing = base_state
+                            .missing_suit
+                            .is_some_and(|ms| best_kind.suit() == Some(ms));
+                        eval.win_prob
+                            .cmp(&best_eval.win_prob)
+                            .then_with(|| {
+                                best_eval
+                                    .expected_shanten_x100
+                                    .cmp(&eval.expected_shanten_x100)
+                            })
+                            .then_with(|| eval.improving_copies.cmp(&best_eval.improving_copies))
+                            .then_with(|| cand_missing.cmp(&best_missing))
+                            == Ordering::Greater
+                    }
+                };
+                if is_better {
+                    best = Some((discard_kind, cand_hand, eval));
+                }
+            }
+            let (_, best_hand, best_eval) = best.unwrap();
+            return (best_hand, Some(best_eval));
+        }
+
+        if let Some(ms) = base_state.missing_suit {
+            if let Some(pos) = tied.iter().position(|(k, _)| k.suit() == Some(ms)) {
+                return (tied.swap_remove(pos).1, None);
+            }
+        }
+        (tied.into_iter().next().unwrap().1, None)
     }
 
     fn eval_depth_one(
@@ -473,11 +637,13 @@ impl TreeSearchBot {
         action: &Action,
         state: &PostActionState,
     ) -> SearchEval {
-        let base_shanten = shanten(
+        let wildcards = &input.scoring_context.wildcards;
+        let base_shanten = shanten_with_wildcards(
             &self.ruleset,
             &state.concealed,
             &state.melds,
             state.missing_suit,
+            wildcards,
         );
         let total_remaining = state.pool.total();
         if total_remaining == 0 {
@@ -508,7 +674,13 @@ impl TreeSearchBot {
             }
 
             next_hand.push(draw_kind);
-            let next_s = shanten(&self.ruleset, &next_hand, &state.melds, state.missing_suit);
+            let next_s = shanten_with_wildcards(
+                &self.ruleset,
+                &next_hand,
+                &state.melds,
+                state.missing_suit,
+                wildcards,
+            );
             next_hand.pop();
 
             let is_legal_win = base_shanten <= 0
@@ -520,10 +692,11 @@ impl TreeSearchBot {
                 waits.push(draw_kind);
                 weighted_shanten_sum += -i64::from(copies);
             } else {
-                if next_s < base_shanten {
+                let effective_s = next_s.max(0);
+                if effective_s < base_shanten {
                     improving_copies += copies;
                 }
-                weighted_shanten_sum += i64::from(next_s) * i64::from(copies);
+                weighted_shanten_sum += i64::from(effective_s) * i64::from(copies);
             }
         }
 
@@ -547,6 +720,7 @@ impl TreeSearchBot {
     ) -> Option<BTreeMap<ActionKey, SearchEval>> {
         let mut budget_left = self.config.node_budget;
         let mut out = BTreeMap::new();
+        let wildcards = &input.scoring_context.wildcards;
 
         for (action, key, maybe_state) in root_states {
             let Some(state) = maybe_state else {
@@ -557,11 +731,12 @@ impl TreeSearchBot {
                 return None;
             }
 
-            let base_shanten = shanten(
+            let base_shanten = shanten_with_wildcards(
                 &self.ruleset,
                 &state.concealed,
                 &state.melds,
                 state.missing_suit,
+                wildcards,
             );
             let mut total_win_prob = ExactRatio::ZERO;
             let mut weighted_shanten_x100_sum: i128 = 0;
@@ -583,13 +758,41 @@ impl TreeSearchBot {
                     ExactRatio::new(i128::from(copies), i128::from(total_remaining)).ok()?;
 
                 if draw_kind.is_bonus() {
+                    let mut next_pool = state.pool.clone();
+                    next_pool.remove(draw_kind, 1);
+                    let mut next_flowers = state.flowers.clone();
+                    next_flowers.push(draw_kind);
+                    let repl_cause = if matches!(draw_kind, TileKind::Flower(_)) {
+                        DrawCause::FlowerReplacement(EventId(0))
+                    } else {
+                        DrawCause::OtherReplacement(EventId(0))
+                    };
+                    let repl_state = PostActionState {
+                        concealed: state.concealed.clone(),
+                        melds: state.melds.clone(),
+                        flowers: next_flowers,
+                        pool: next_pool,
+                        missing_suit: state.missing_suit,
+                        declared: state.declared.clone(),
+                        draw_cause: repl_cause,
+                        hand_locked: state.hand_locked,
+                    };
+                    let repl_eval = self.eval_depth_one(input, action, &repl_state);
+                    let weighted_repl_win = draw_weight.checked_mul(repl_eval.win_prob).ok()?;
+                    total_win_prob = total_win_prob.checked_add(weighted_repl_win).ok()?;
                     weighted_shanten_x100_sum +=
-                        i128::from(base_shanten) * 100 * i128::from(copies);
+                        i128::from(repl_eval.expected_shanten_x100) * i128::from(copies);
                     continue;
                 }
 
                 after_draw.push(draw_kind);
-                let next_s = shanten(&self.ruleset, &after_draw, &state.melds, state.missing_suit);
+                let next_s = shanten_with_wildcards(
+                    &self.ruleset,
+                    &after_draw,
+                    &state.melds,
+                    state.missing_suit,
+                    wildcards,
+                );
 
                 if base_shanten <= 0
                     && next_s <= -1
@@ -605,18 +808,43 @@ impl TreeSearchBot {
                 let mut next_pool = state.pool.clone();
                 next_pool.remove(draw_kind, 1);
 
-                let best_cont_concealed =
-                    self.best_continuation_hand(&after_draw, &state.melds, state.missing_suit);
-                after_draw.pop();
-                let cont_state = PostActionState {
-                    concealed: best_cont_concealed,
+                let cont_template = PostActionState {
+                    concealed: Vec::new(),
                     melds: state.melds.clone(),
+                    flowers: state.flowers.clone(),
                     pool: next_pool,
                     missing_suit: state.missing_suit,
                     declared: state.declared.clone(),
                     draw_cause: DrawCause::Ordinary,
+                    hand_locked: state.hand_locked,
                 };
-                let cont_eval = self.eval_depth_one(input, action, &cont_state);
+                let cont_eval = if state.hand_locked {
+                    after_draw.pop();
+                    let cont_state = PostActionState {
+                        concealed: state.concealed.clone(),
+                        ..cont_template
+                    };
+                    self.eval_depth_one(input, action, &cont_state)
+                } else {
+                    let (best_cont_concealed, maybe_eval) = self.select_best_continuation(
+                        input,
+                        action,
+                        &after_draw,
+                        &cont_template,
+                        false,
+                    );
+                    after_draw.pop();
+                    match maybe_eval {
+                        Some(ev) => ev,
+                        None => {
+                            let cont_state = PostActionState {
+                                concealed: best_cont_concealed,
+                                ..cont_template
+                            };
+                            self.eval_depth_one(input, action, &cont_state)
+                        }
+                    }
+                };
                 let weighted_cont_win = draw_weight.checked_mul(cont_eval.win_prob).ok()?;
                 total_win_prob = total_win_prob.checked_add(weighted_cont_win).ok()?;
                 weighted_shanten_x100_sum +=
@@ -640,33 +868,6 @@ impl TreeSearchBot {
         Some(out)
     }
 
-    fn best_continuation_hand(
-        &self,
-        hand: &[TileKind],
-        melds: &[Meld],
-        missing_suit: Option<Suit>,
-    ) -> Vec<TileKind> {
-        let mut best_shanten = i8::MAX;
-        let mut best_hand = hand[1..].to_vec();
-        let mut seen = BTreeSet::new();
-        let mut candidate = Vec::with_capacity(hand.len() - 1);
-        for (idx, &k) in hand.iter().enumerate() {
-            if !seen.insert(k) {
-                continue;
-            }
-            candidate.clear();
-            candidate.extend_from_slice(&hand[..idx]);
-            candidate.extend_from_slice(&hand[idx + 1..]);
-            let s = shanten(&self.ruleset, &candidate, melds, missing_suit);
-            if s < best_shanten {
-                best_shanten = s;
-                best_hand.clear();
-                best_hand.extend_from_slice(&candidate);
-            }
-        }
-        best_hand
-    }
-
     fn is_legal_draw_win(
         &self,
         input: &TreeSearchInput,
@@ -679,7 +880,7 @@ impl TreeSearchBot {
                 concealed: state.concealed.clone(),
                 winning_tile: draw_kind,
                 melds: state.melds.clone(),
-                flowers: sc.flowers.clone(),
+                flowers: state.flowers.clone(),
                 animals: Vec::new(),
             },
             source: WinSource::SelfDraw {
@@ -687,6 +888,16 @@ impl TreeSearchBot {
                 cause: state.draw_cause,
             },
             context: ScoringContext {
+                ippatsu_eligible: false,
+                dealer_opening_hand: false,
+                first_uninterrupted_draw: false,
+                direct_kong_supplier: None,
+                visible_copies_of_winning_tile: 0,
+                wait_count: 0,
+                nine_gates_true_wait: false,
+                drawable_tiles_remaining: None,
+                dealer_streak: 0,
+                honba: 0,
                 winner: sc.seat,
                 dealer: sc.dealer,
                 active_seats: sc.active_seats.clone(),
@@ -725,10 +936,12 @@ impl Bot<TreeSearchInput> for TreeSearchBot {
 struct PostActionState {
     concealed: Vec<TileKind>,
     melds: Vec<Meld>,
+    flowers: Vec<TileKind>,
     pool: TileCounts,
     missing_suit: Option<Suit>,
     declared: Vec<DeclarationKind>,
     draw_cause: DrawCause,
+    hand_locked: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -747,7 +960,11 @@ enum ActionKey {
     Pass,
     Draw,
     EndTurn,
-    Declare(DeclarationKind),
+    Declare {
+        kind: DeclarationKind,
+        discard: Option<TileKind>,
+        exposed: Vec<Option<TileKind>>,
+    },
     Other(String),
 }
 
@@ -789,7 +1006,16 @@ fn action_equivalence_key(
         Action::Pass => ActionKey::Pass,
         Action::Draw => ActionKey::Draw,
         Action::EndTurn => ActionKey::EndTurn,
-        Action::Declare(d) => ActionKey::Declare(d.kind),
+        Action::Declare(d) => {
+            let mut exposed: Vec<Option<TileKind>> =
+                d.exposed_tiles.iter().map(|h| lookup(*h)).collect();
+            exposed.sort();
+            ActionKey::Declare {
+                kind: d.kind,
+                discard: d.discard.and_then(lookup),
+                exposed,
+            }
+        }
         other => ActionKey::Other(format!("{other:?}")),
     }
 }
@@ -822,14 +1048,14 @@ fn count_hand_connectivity(tiles: &[TileKind]) -> u32 {
 
 fn action_tie_priority(action: &Action) -> u8 {
     match action {
-        Action::Win | Action::FlowerWin | Action::OpeningWin => 0,
+        Action::Win | Action::FlowerWin | Action::OpeningWin | Action::WinKongCandidate(_) => 0,
         Action::Pass => 1, // Prefer Pass over equally good optional calls.
         Action::Discard(_) => 2,
         Action::Draw => 3,
         Action::ExposeFlower(_) | Action::ExtractBonus(_) => 4,
         Action::ChooseMissingSuit(_) | Action::Exchange(_) => 5,
         Action::Riichi(_) | Action::Declare(_) => 6,
-        Action::Kong(_) => 7,
+        Action::Kong(_) | Action::ChooseKongReplacement(_) => 7,
         Action::Pong(_) => 8,
         Action::Chi(_) => 9,
         Action::EndTurn => 10,

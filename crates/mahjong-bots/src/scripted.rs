@@ -32,7 +32,10 @@ impl ScriptedBot {
     }
 
     pub fn remaining(&self) -> usize {
-        self.queue.lock().map(|q| q.len()).unwrap_or(0)
+        self.queue
+            .lock()
+            .expect("scripted bot mutex poisoned")
+            .len()
     }
 }
 
@@ -148,6 +151,17 @@ mod tests {
         let input = sample_input();
         assert_eq!(bot.choose(&input), Ok(Action::Pass));
         assert_eq!(bot.choose(&input), Err(BotError::NoLegalAction));
+    }
+
+    #[test]
+    #[should_panic(expected = "scripted bot mutex poisoned")]
+    fn scripted_bot_remaining_panics_on_poisoned_mutex() {
+        let bot = ScriptedBot::new([Action::Pass]);
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = bot.queue.lock().unwrap();
+            panic!("poison queue mutex");
+        }));
+        let _ = bot.remaining();
     }
 
     #[test]
