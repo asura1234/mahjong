@@ -10,7 +10,16 @@ use crate::ids::ShuffleSeed;
 /// x86_64, aarch64, and wasm32).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct DeterministicRng {
+    #[serde(deserialize_with = "deserialize_state")]
     state: [u64; 4],
+}
+
+fn deserialize_state<'de, D: serde::Deserializer<'de>>(d: D) -> Result<[u64; 4], D::Error> {
+    let state = <[u64; 4]>::deserialize(d)?;
+    if state == [0; 4] {
+        return Err(serde::de::Error::custom("all-zero xoshiro state"));
+    }
+    Ok(state)
 }
 
 impl DeterministicRng {
@@ -31,8 +40,8 @@ impl DeterministicRng {
     }
 
     /// Derive an independent child stream without disturbing the parent's remaining sequence.
-    pub fn fork(&mut self, stream_tag: u64) -> Self {
-        let derived = self.next_u64();
+    pub fn fork(&self, stream_tag: u64) -> Self {
+        let derived = self.clone().next_u64();
         Self::from_seed(ShuffleSeed(derived), stream_tag)
     }
 

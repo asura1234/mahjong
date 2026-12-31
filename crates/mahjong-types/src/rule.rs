@@ -21,6 +21,8 @@ pub enum ActionKind {
     Pong,
     Kong,
     SpecialKong,
+    ChooseKongReplacement,
+    WinKongCandidate,
     Win,
     FlowerWin,
     OpeningWin,
@@ -383,6 +385,9 @@ pub struct DeclarationConfig {
     pub exposes_hand: bool,
     pub locks_hand: bool,
     pub refund_deposit_on_ron: bool,
+    /// Amount the first declarer pays each opponent on an exhaustive draw.
+    #[serde(default)]
+    pub first_declarer_draw_fee: NativeAmount,
 }
 
 /// How simultaneous discard wins (一炮多响) are resolved.
@@ -399,6 +404,11 @@ pub enum MultiWinPolicy {
 /// Claim priority, robbing, and restriction configuration.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ClaimPriorityConfig {
+    #[serde(default)]
+    pub concealed_kong_visible: bool,
+    /// After a ready kong the actor may opt to expose two tail candidates.
+    #[serde(default)]
+    pub allow_two_tile_kong_replacement: bool,
     pub win_over_kong_pong: bool,
     pub kong_pong_over_chi: bool,
     pub multi_win: MultiWinPolicy,
@@ -418,6 +428,8 @@ pub struct ClaimPriorityConfig {
 impl Default for ClaimPriorityConfig {
     fn default() -> Self {
         Self {
+            concealed_kong_visible: false,
+            allow_two_tile_kong_replacement: false,
             win_over_kong_pong: true,
             kong_pong_over_chi: true,
             multi_win: MultiWinPolicy::MultiRonAllowed,
@@ -478,6 +490,15 @@ pub struct ReferenceWinSpec {
 }
 
 impl ReferenceWinSpec {
+    pub fn bean_rate(&self) -> Result<ExactRatio, crate::RuleError> {
+        if self.reference_native_gain.0 <= 0 || !self.target_beans.is_positive() {
+            return Err(crate::RuleError::InvalidReferenceWin);
+        }
+        self.target_beans
+            .checked_div(self.reference_native_gain.into())
+            .map_err(|_| crate::RuleError::InvalidReferenceWin)
+    }
+
     pub fn standard(description: impl Into<String>, reference_native_gain: NativeAmount) -> Self {
         Self {
             description: description.into(),
@@ -501,6 +522,55 @@ pub enum ContinuationMode {
     },
 }
 
+/// Distinguishes a multiplier on a win from separately settled retained 精.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+pub enum ChongGuanBasis {
+    #[default]
+    WinShare,
+    RetainedJing,
+}
+
+/// Liability for an immediate replacement win following a direct open kong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum DirectKongLiability {
+    SupplierOneShare,
+    SupplierAllShares,
+}
+
+/// Number of hand shares charged when an added kong is robbed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum RobbedKongPayment {
+    AsDiscard,
+    PromoterAllShares,
+    Split { promoter: u8, each_other: u8 },
+}
+
+/// Per-action fee and flip credit. The supplier pays for chi, pong and open
+/// kong. Each opponent pays for added or concealed kong and 报听.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct CallPayment {
+    pub native: NativeAmount,
+    pub flip_credits: u8,
+}
+
+/// JJ 中牌. A sole winner adds accumulated credits to the base flip count,
+/// bounded by the cap and drawable tail, then scores each physical match.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct DazhongJjSpec {
+    pub chi: CallPayment,
+    pub pong: CallPayment,
+    pub open_kong: CallPayment,
+    pub added_kong: CallPayment,
+    pub concealed_kong: CallPayment,
+    pub bao_ting: CallPayment,
+    pub reverse_same_face_chi: bool,
+    pub base_flips: u8,
+    pub max_flips: u8,
+    pub native_per_match: NativeAmount,
+}
+
 /// Declarative settlement rules covering all regional end-of-hand mechanics.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum SettlementRule {
@@ -515,11 +585,6 @@ pub enum SettlementRule {
         exclude_circumstance_bonuses: bool,
         pay_retired_winners: bool,
     },
-    TuiGang {
-        refund_unready_kongs: bool,
-    },
-    HuJiaoZhuanYi,
-    CancelGangOnGangShangPao,
     AnimalPairBonus {
         native_per_pair: NativeAmount,
     },
@@ -529,15 +594,39 @@ pub enum SettlementRule {
     },
     OpeningHandBonus {
         native_per_opponent: NativeAmount,
+        #[serde(default)]
+        ends_hand: bool,
+        #[serde(default)]
+        apply_birds: bool,
     },
+    /// Immediate kong fees. Tables without an override use 2/1/2.
+    KongTariffs {
+        #[serde(default = "two_native")]
+        open_supplier: NativeAmount,
+        #[serde(default = "one_native")]
+        added_each: NativeAmount,
+        #[serde(default = "two_native")]
+        concealed_each: NativeAmount,
+    },
+    DirectKongWin(DirectKongLiability),
+    RobbedAddedKong(RobbedKongPayment),
+    LateDiscardLiability {
+        max_drawable_tiles: u16,
+        supplier_shares: u8,
+    },
+    DazhongJj(DazhongJjSpec),
     BaoPaiMultiplier {
         multiplier: ExactRatio,
     },
     ChongGuan {
+        #[serde(default)]
+        basis: ChongGuanBasis,
         threshold: i128,
         multiplier: ExactRatio,
     },
     MaMultiplier {
+        #[serde(default)]
+        multiply_kongs: bool,
         count: u8,
         from_tail: bool,
     },
@@ -609,4 +698,11 @@ pub struct Clause {
 pub struct Rule {
     pub id: RuleId,
     pub clauses: Vec<Clause>,
+}
+
+fn one_native() -> NativeAmount {
+    NativeAmount(1)
+}
+fn two_native() -> NativeAmount {
+    NativeAmount(2)
 }

@@ -206,7 +206,7 @@ impl TileKind {
     }
 
     /// Returns true for inherently non-playable bonus tiles (flowers and animals).
-    /// Note: rulesets may additionally assign [`TileRole::BonusReplace`] to honors (e.g. 福州麻将).
+    /// Rulesets can also set [`crate::BonusConfig::auto_replace`] for [`BonusRole::HonorAsBonus`] (福州麻将).
     pub const fn is_bonus(self) -> bool {
         self.is_flower() || self.is_animal()
     }
@@ -391,7 +391,12 @@ impl<'de> Deserialize<'de> for TileCounts {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let entries = Vec::<(TileKind, u32)>::deserialize(deserializer)?;
         let mut counts = Self::new();
+        // Bounding the aggregate also bounds every per-face sum, including duplicates.
+        let mut total = 0u32;
         for (k, v) in entries {
+            total = total
+                .checked_add(v)
+                .ok_or_else(|| serde::de::Error::custom("tile count overflow"))?;
             counts.add(k, v);
         }
         Ok(counts)

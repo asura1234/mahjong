@@ -48,10 +48,7 @@ pub enum StackReadOrder {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum WallBreakPolicy {
     SequentialFromIndex,
-    SichuanDice {
-        seat_count_rule: SeatCountRule,
-        skip_rule: StackSkipRule,
-    },
+    #[serde(alias = "SichuanDice")]
     StandardDiceSum {
         seat_count_rule: SeatCountRule,
         skip_rule: StackSkipRule,
@@ -71,17 +68,48 @@ pub struct DiceSpec {
     pub break_policy: WallBreakPolicy,
 }
 
-/// Recorded dice roll outcome.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+/// Recorded dice roll outcome. Faces and total cannot change independently.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
 pub struct DiceRoll {
-    pub dice: Vec<u8>,
-    pub sum: u16,
+    dice: Vec<u8>,
+    sum: u16,
 }
 
 impl DiceRoll {
+    /// For rolls generated from DiceSpec (at most 255 dice with 255 sides).
     pub fn new(dice: Vec<u8>) -> Self {
-        let sum = dice.iter().map(|&d| d as u16).sum();
-        Self { dice, sum }
+        Self::try_new(dice).expect("dice sum exceeds u16")
+    }
+
+    pub fn try_new(dice: Vec<u8>) -> Result<Self, &'static str> {
+        let sum = dice
+            .iter()
+            .try_fold(0u16, |sum, &die| sum.checked_add(u16::from(die)))
+            .ok_or("dice sum exceeds u16")?;
+        Ok(Self { dice, sum })
+    }
+
+    pub fn dice(&self) -> &[u8] {
+        &self.dice
+    }
+    pub fn sum(&self) -> u16 {
+        self.sum
+    }
+}
+
+impl<'de> Deserialize<'de> for DiceRoll {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Roll {
+            dice: Vec<u8>,
+            sum: u16,
+        }
+        let raw = Roll::deserialize(d)?;
+        let roll = Self::try_new(raw.dice).map_err(serde::de::Error::custom)?;
+        if raw.sum != roll.sum {
+            return Err(serde::de::Error::custom("dice sum disagrees with faces"));
+        }
+        Ok(roll)
     }
 }
 
@@ -159,9 +187,19 @@ pub enum LastTileFlowerPolicy {
     ForbidReplace,
 }
 
+/// Whether each seat deals and draws from its own reversed wall segment.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DealOrder {
+    #[default]
+    SharedHead,
+    PrivateReverseSegments,
+}
+
 /// Complete declarative wall and draw procedure for a ruleset.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WallProcedure {
+    #[serde(default)]
+    pub deal_order: DealOrder,
     pub seat_stacks: Vec<u8>,
     pub dice: DiceSpec,
     pub draw_direction: DrawWalkDirection,
@@ -181,12 +219,13 @@ impl WallProcedure {
     /// replacements from the same end as head).
     pub fn sichuan_practice() -> Self {
         Self {
+            deal_order: DealOrder::SharedHead,
             seat_stacks: vec![14, 13, 14, 13],
             dice: DiceSpec {
                 num_dice: 2,
                 sides: 6,
                 rolls_per_hand: 1,
-                break_policy: WallBreakPolicy::SichuanDice {
+                break_policy: WallBreakPolicy::StandardDiceSum {
                     seat_count_rule: SeatCountRule::FromDealerCounterClockwise,
                     skip_rule: StackSkipRule::MinDie,
                 },
@@ -207,6 +246,7 @@ impl WallProcedure {
     /// Standard 136-tile wall (17 stacks per side, tail replacements, no dead wall).
     pub fn standard_136() -> Self {
         Self {
+            deal_order: DealOrder::SharedHead,
             seat_stacks: vec![17, 17, 17, 17],
             dice: DiceSpec {
                 num_dice: 2,
@@ -233,6 +273,7 @@ impl WallProcedure {
     /// Standard 144-tile wall with 8 flowers (18 stacks per side, round-robin opening flowers).
     pub fn standard_144() -> Self {
         Self {
+            deal_order: DealOrder::SharedHead,
             seat_stacks: vec![18, 18, 18, 18],
             dice: DiceSpec {
                 num_dice: 2,
@@ -259,6 +300,7 @@ impl WallProcedure {
     /// WRC 136-tile Riichi wall (14-tile dead wall, dora + kan-dora + ura-dora, live boundary shifts on kan).
     pub fn riichi_wrc_136() -> Self {
         Self {
+            deal_order: DealOrder::SharedHead,
             seat_stacks: vec![17, 17, 17, 17],
             dice: DiceSpec {
                 num_dice: 2,
@@ -307,6 +349,9 @@ pub struct WallStateSnapshot {
     pub wall_order: Vec<(PhysicalTileId, TileKind)>,
     pub dice_rolls: Vec<DiceRoll>,
     pub break_index: usize,
+    /// Original draw index of a buried marker rotated into the final slot.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protected_slot: Option<usize>,
     pub cursor: WallCursor,
     pub revealed_indicators: Vec<(PhysicalTileId, TileKind)>,
     #[serde(default)]

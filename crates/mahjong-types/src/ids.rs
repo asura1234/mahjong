@@ -184,7 +184,13 @@ impl<T: Serialize> Serialize for SeatMap<T> {
 impl<'de, T: Deserialize<'de>> Deserialize<'de> for SeatMap<T> {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let entries = Vec::<(SeatId, T)>::deserialize(deserializer)?;
-        Ok(Self::from_entries(entries))
+        let mut map = Self::new();
+        for (seat, value) in entries {
+            if map.insert(seat, value).is_some() {
+                return Err(serde::de::Error::custom(format!("duplicate {seat}")));
+            }
+        }
+        Ok(map)
     }
 }
 

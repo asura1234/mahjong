@@ -36,6 +36,9 @@ pub struct Transfer {
     pub from: Account,
     pub to: Account,
     pub reason: PaymentReason,
+    /// Link to the original kong, retained on private receipts and adjustments.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kong_event_id: Option<crate::EventId>,
     pub native: ExactRatio,
     pub beans: ExactRatio,
 }

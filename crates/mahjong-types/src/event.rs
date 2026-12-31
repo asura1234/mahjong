@@ -19,11 +19,25 @@ pub struct Violation {
     pub obligation: ObligationId,
 }
 
+/// Privileged shuffle provenance. Fixed-wall imports may have no seed.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct DealSeedRecord {
+    pub seed: crate::ShuffleSeed,
+    pub generator_version: String,
+    pub stream_tag: u64,
+}
+
 /// Private opening deal record stored once per hand in full history.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Deal {
     pub hand: HandId,
     pub dealer: SeatId,
+    #[serde(default)]
+    pub dealer_streak: u8,
+    #[serde(default)]
+    pub honba: u16,
+    #[serde(default)]
+    pub deal_seed: Option<DealSeedRecord>,
     pub wall: WallStateSnapshot,
     pub hands: SeatMap<Vec<(PhysicalTileId, TileKind)>>,
     pub starting_scores: SeatMap<NativeScore>,
@@ -112,6 +126,11 @@ pub enum EventKind {
         origin: EditOrigin,
     },
     KongCompleted(KongRecord),
+    KongCandidates {
+        seat: SeatId,
+        kong_event_id: EventId,
+        candidates: [(PhysicalTileId, TileKind); 2],
+    },
     FlowerExposed(FlowerRecord),
     PostWinFlipped(PostWinFlipRecord),
     Drawn(Draw),

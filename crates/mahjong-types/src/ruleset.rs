@@ -11,6 +11,7 @@ use crate::rule::{
     ReferenceWinSpec, Rule, SelfDrawPaymentRule, SettlementRule, TileInventorySpec, WildcardConfig,
 };
 use crate::wall::WallProcedure;
+use crate::{BlockReason, BonusRole, Clause, Effect, NativeAmount, Predicate};
 
 /// Bounded override applied to a base [`Ruleset`] before dealing.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -27,9 +28,19 @@ pub enum ChangePolicy {
     AllowAny,
 }
 
+/// Publication status of the edition, independent of its display name.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EditionStatus {
+    #[default]
+    Provisional,
+    Finalized,
+}
+
 /// Named, versioned collection of reusable [`Rule`]s.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Ruleset {
+    #[serde(default)]
+    pub edition_status: EditionStatus,
     pub id: RulesetId,
     pub version: RulesetVersion,
     pub name: String,
@@ -104,6 +115,7 @@ pub struct EndRules {
 
 /// Immutable, validated runtime representation of a resolved ruleset.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(try_from = "SavedRuleset")]
 pub struct ResolvedRuleset {
     pub id: RulesetId,
     pub version: RulesetVersion,
@@ -121,7 +133,62 @@ pub struct ResolvedRuleset {
     pub edition_note: String,
 }
 
+// Validate the cached rate before a saved definition reaches any consumer.
+#[derive(Deserialize)]
+struct SavedRuleset {
+    id: RulesetId,
+    version: RulesetVersion,
+    rules: Vec<Rule>,
+    setup: SetupRules,
+    actions: ActionRules,
+    winning: WinRules,
+    scoring: ScoringRules,
+    payments: PaymentRules,
+    continuation: EndRules,
+    reference_rate: ExactRatio,
+    provisional: bool,
+    edition_note: String,
+}
+
+impl TryFrom<SavedRuleset> for ResolvedRuleset {
+    type Error = RuleError;
+
+    fn try_from(saved: SavedRuleset) -> Result<Self, Self::Error> {
+        let rules = Self {
+            id: saved.id,
+            version: saved.version,
+            rules: saved.rules,
+            setup: saved.setup,
+            actions: saved.actions,
+            winning: saved.winning,
+            scoring: saved.scoring,
+            payments: saved.payments,
+            continuation: saved.continuation,
+            reference_rate: saved.reference_rate,
+            provisional: saved.provisional,
+            edition_note: saved.edition_note,
+        };
+        rules.validate_reference_rate()?;
+        Ok(rules)
+    }
+}
+
 impl ResolvedRuleset {
+    pub fn edition_status(&self) -> EditionStatus {
+        if self.provisional {
+            EditionStatus::Provisional
+        } else {
+            EditionStatus::Finalized
+        }
+    }
+
+    pub fn validate_reference_rate(&self) -> Result<(), RuleError> {
+        if self.payments.reference_win.bean_rate()? != self.reference_rate {
+            return Err(RuleError::InvalidReferenceWin);
+        }
+        Ok(())
+    }
+
     pub fn rules(&self) -> &[Rule] {
         &self.rules
     }
@@ -137,14 +204,6 @@ impl ResolvedRuleset {
 
     /// Derive the versioned, name-independent canonical [`RuleFeatures`] for models and parity tests.
     pub fn features(&self) -> RuleFeatures {
-        let mut accepted_shapes = self.winning.accepted_shapes.clone();
-        accepted_shapes.sort();
-        accepted_shapes.dedup();
-
-        let mut settlement_rules = self.payments.settlement_rules.clone();
-        settlement_rules.sort();
-        settlement_rules.dedup();
-
         let mut features = RuleFeatures {
             schema_version: RuleFeatures::CURRENT_SCHEMA_VERSION,
             seat_count: self.setup.seat_count,
@@ -156,7 +215,16 @@ impl ResolvedRuleset {
             allows_pong: self.actions.supported_actions.contains(&ActionKind::Pong),
             allows_kong: self.actions.supported_actions.contains(&ActionKind::Kong),
             allows_riichi: self.actions.supported_actions.contains(&ActionKind::Riichi),
-            allows_flowers: !self.setup.bonuses.is_empty(),
+            allows_flowers: self
+                .setup
+                .bonuses
+                .iter()
+                .any(|b| b.role == BonusRole::Flower),
+            north_extraction: self
+                .setup
+                .bonuses
+                .iter()
+                .any(|b| b.role == BonusRole::NukiDora),
             has_wildcards: !self.setup.wildcards.is_empty(),
             continuation: self.continuation.continuation,
             min_score_points: self.winning.min_score_points,
@@ -165,11 +233,51 @@ impl ResolvedRuleset {
             max_native: self.scoring.max_native,
             claim_priority: self.actions.priority.clone(),
             self_draw_payment: self.payments.self_draw,
-            settlement_rules,
-            accepted_shapes,
+            settlement_rules: self.payments.settlement_rules.clone(),
+            accepted_shapes: self.winning.accepted_shapes.clone(),
+            gameplay: Some(Box::new(GameplayFeatures {
+                wall_procedure: self.setup.wall_procedure.clone(),
+                exchange: self.setup.exchange,
+                bonuses: self.setup.bonuses.clone(),
+                wildcards: self.setup.wildcards.clone(),
+                supported_actions: self.actions.supported_actions.clone(),
+                declarations: self.actions.declarations.clone(),
+                timing: self.actions.timing.clone(),
+                require_qualifying_pattern: self.winning.require_qualifying_pattern,
+                allow_opening_win: self.winning.allow_opening_win,
+                allow_flower_win: self.winning.allow_flower_win,
+                base_points: self.scoring.base_points,
+                patterns: self.scoring.patterns.clone(),
+                kong_rules: self.payments.kong_rules.clone(),
+                reference_native_gain: self.payments.reference_win.reference_native_gain,
+                target_beans: self.payments.reference_win.target_beans,
+                // Compiled fields above own the setup. Preserve live guards together
+                // with their effects, without rule names or descriptive metadata.
+                clauses: self
+                    .rules
+                    .iter()
+                    .flat_map(|r| &r.clauses)
+                    .filter(|c| {
+                        matches!(
+                            c.effect,
+                            Effect::Legal
+                                | Effect::Impossible(_)
+                                | Effect::Punish(_)
+                                | Effect::DenyWin(_)
+                                | Effect::Award(_)
+                                | Effect::AcceptShape(_)
+                                | Effect::EndHand
+                                | Effect::AdjustKong(_)
+                                | Effect::ConfigureSettlement(_)
+                        )
+                    })
+                    .cloned()
+                    .collect(),
+            })),
             canonical_hash: String::new(),
         };
-        features.canonical_hash = features.compute_canonical_hash();
+        features.canonicalize();
+        features.canonical_hash = canonical_digest(&features);
         features
     }
 }
@@ -190,6 +298,11 @@ pub struct RuleFeatures {
     pub allows_kong: bool,
     pub allows_riichi: bool,
     pub allows_flowers: bool,
+    #[serde(default)]
+    pub north_extraction: bool,
+    /// Absent only in legacy schema v1 inputs.
+    #[serde(default)]
+    pub gameplay: Option<Box<GameplayFeatures>>,
     pub has_wildcards: bool,
     pub continuation: ContinuationMode,
     pub min_score_points: i128,
@@ -204,20 +317,126 @@ pub struct RuleFeatures {
     pub canonical_hash: String,
 }
 
-impl RuleFeatures {
-    pub const CURRENT_SCHEMA_VERSION: u32 = 1;
+/// Gameplay parameters beyond the schema v1 summaries. The wall procedure is
+/// public configuration and never contains actual rolls, seeds or wall tiles.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct GameplayFeatures {
+    pub wall_procedure: WallProcedure,
+    pub exchange: Option<ExchangeSpec>,
+    pub bonuses: Vec<BonusConfig>,
+    pub wildcards: Vec<WildcardConfig>,
+    pub supported_actions: Vec<ActionKind>,
+    pub declarations: Vec<DeclarationConfig>,
+    pub timing: ClaimTimingConfig,
+    pub require_qualifying_pattern: bool,
+    pub allow_opening_win: bool,
+    pub allow_flower_win: bool,
+    pub base_points: i128,
+    pub patterns: Vec<PatternAwardSpec>,
+    pub kong_rules: Vec<KongPaymentRule>,
+    pub reference_native_gain: NativeAmount,
+    pub target_beans: ExactRatio,
+    pub clauses: Vec<Clause>,
+}
 
-    /// Compute a deterministic 64-bit FNV-1a hex digest over all canonical fields (excluding `canonical_hash`).
+fn normalize_set<T: Ord>(values: &mut Vec<T>) {
+    values.sort_unstable();
+    values.dedup();
+}
+
+fn normalize_shape(shape: &mut HandPattern) {
+    match shape {
+        HandPattern::SetsAndPair {
+            pair_ranks: Some(ranks),
+            ..
+        } => normalize_set(ranks),
+        HandPattern::AllOf(items) | HandPattern::AnyOf(items) => {
+            items.iter_mut().for_each(normalize_shape);
+            normalize_set(items);
+        }
+        HandPattern::Not(inner) => normalize_shape(inner),
+        _ => {}
+    }
+}
+
+fn normalize_guard(predicate: &mut Predicate) {
+    match predicate {
+        Predicate::Matches(shape) => normalize_shape(shape),
+        Predicate::All(items) | Predicate::Any(items) => {
+            items.iter_mut().for_each(normalize_guard);
+            normalize_set(items);
+        }
+        Predicate::Not(inner) => normalize_guard(inner),
+        _ => {}
+    }
+}
+
+fn canonical_bytes(value: &impl Serialize) -> Vec<u8> {
+    serde_json::to_vec(value).expect("public rule data must serialize to JSON")
+}
+
+pub(crate) fn canonical_digest(value: &impl Serialize) -> String {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for b in canonical_bytes(value) {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+impl RuleFeatures {
+    pub const CURRENT_SCHEMA_VERSION: u32 = 2;
+
+    fn canonicalize(&mut self) {
+        if let TileInventorySpec::Custom(entries) = &mut self.tile_inventory {
+            entries.sort_unstable();
+        }
+        self.accepted_shapes.iter_mut().for_each(normalize_shape);
+        normalize_set(&mut self.accepted_shapes);
+        // Includes the complete KongTariffs tuple. Different supplier rates
+        // must survive canonicalization even when the kong timing is identical.
+        normalize_set(&mut self.settlement_rules);
+        let Some(data) = self.gameplay.as_mut() else {
+            return;
+        };
+        for flip in &mut data.wall_procedure.post_win_flips {
+            // The label identifies the display event, the rule controls play.
+            flip.label.clear();
+        }
+        normalize_set(&mut data.supported_actions);
+        normalize_set(&mut data.kong_rules);
+        for config in &mut data.bonuses {
+            normalize_set(&mut config.bonus_tiles);
+        }
+        data.bonuses.sort_unstable();
+        for config in &mut data.wildcards {
+            normalize_set(&mut config.wildcards);
+        }
+        data.wildcards.sort_by_cached_key(canonical_bytes);
+        data.declarations.sort_by_cached_key(canonical_bytes);
+        for pattern in &mut data.patterns {
+            normalize_set(&mut pattern.excludes);
+        }
+        data.patterns.sort_by_cached_key(canonical_bytes);
+        for clause in &mut data.clauses {
+            normalize_guard(&mut clause.when);
+            match &mut clause.effect {
+                Effect::Punish(plan) => plan.rule = RuleId::default(),
+                Effect::Impossible(BlockReason::RestrictedBy(rule)) => *rule = RuleId::default(),
+                Effect::Award(pattern) => normalize_set(&mut pattern.excludes),
+                Effect::AcceptShape(shape) => normalize_shape(shape),
+                _ => {}
+            }
+        }
+        data.clauses.sort_by_cached_key(canonical_bytes);
+    }
+
+    /// Compute the schema digest even if a caller reordered public feature lists.
     pub fn compute_canonical_hash(&self) -> String {
         let mut copy = self.clone();
         copy.canonical_hash.clear();
-        let bytes = serde_json::to_vec(&copy).unwrap_or_default();
-        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-        for b in bytes {
-            hash ^= b as u64;
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-        format!("{hash:016x}")
+        copy.canonicalize();
+        canonical_digest(&copy)
     }
 }
 

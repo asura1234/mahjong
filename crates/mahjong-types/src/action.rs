@@ -25,6 +25,20 @@ pub struct DecisionKey {
     pub decision: DecisionId,
 }
 
+/// Choice made before any kong replacement tile is consumed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KongReplacementChoice {
+    Single,
+    ExposeTwo,
+}
+
+/// Position in the public pair, distinguishing even two identical faces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum KongCandidate {
+    First,
+    Second,
+}
+
 /// Player or bot action submitted to the engine.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Action {
@@ -37,6 +51,8 @@ pub enum Action {
     Chi(Option<[SeatTileId; 2]>),
     Pong(Option<[SeatTileId; 2]>),
     Kong(Kong),
+    ChooseKongReplacement(KongReplacementChoice),
+    WinKongCandidate(KongCandidate),
     Win,
     FlowerWin,
     OpeningWin,
@@ -128,12 +144,18 @@ pub struct GameConfig {
     pub seats: Vec<StartingSeat>,
     pub sorting: SeatMap<SortPlan>,
     pub dealer: SeatId,
+    #[serde(default)]
+    pub dealer_streak: u8,
+    #[serde(default)]
+    pub honba: u16,
     pub seed: ShuffleSeed,
 }
 
 /// Errors returned by `Game` transitions, lookups, and replay operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum EngineError {
+    #[error("incompatible engine version {recorded}, expected {expected}")]
+    IncompatibleEngine { recorded: String, expected: String },
     #[error("invalid game configuration")]
     InvalidConfig,
     #[error("unknown seat")]

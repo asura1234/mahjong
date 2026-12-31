@@ -29,11 +29,12 @@ pub enum RecordView {
 }
 
 /// Origin of a recorded game.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GameSource {
     Player,
     SelfPlay,
     Evaluation,
+    #[default]
     EngineTest,
 }
 
@@ -90,6 +91,8 @@ pub struct PendingWindowSnapshot {
 /// Exact serializable engine snapshot at one committed point (excludes live `SessionBinding`).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Snapshot {
+    #[serde(default)]
+    pub source: GameSource,
     pub format_version: u32,
     pub engine_version: String,
     pub game_id: GameId,
@@ -122,6 +125,16 @@ pub struct FullRecord {
     pub events: Vec<Event>,
 }
 
+impl FullRecord {
+    /// The private opening event is the single source of deal provenance.
+    pub fn deal_seed(&self) -> Option<&crate::DealSeedRecord> {
+        match &self.events.first()?.kind {
+            crate::EventKind::HandStarted(deal) => deal.deal_seed.as_ref(),
+            _ => None,
+        }
+    }
+}
+
 /// Single-seat projected game export (cannot reconstruct hidden state or restore a full game).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SeatRecord {
@@ -138,6 +151,8 @@ pub struct SeatRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SavedPosition {
     pub source: RecordRef,
+    /// Original source coordinates. A compact training snapshot has its own
+    /// contiguous event numbering after omitted branch continuations.
     pub at: ReplayPoint,
     pub snapshot: Snapshot,
 }
@@ -154,12 +169,26 @@ impl ArchiveCatalog {
     }
 
     pub fn key_for(ruleset: &ResolvedRuleset) -> String {
-        format!("{}@{}", ruleset.id, ruleset.version)
+        // Archive identity includes rule IDs, notes and the complete frozen payload.
+        // A model feature digest intentionally excludes some of this information.
+        format!(
+            "{}@{}#{}",
+            ruleset.id,
+            ruleset.version,
+            crate::ruleset::canonical_digest(ruleset)
+        )
     }
 
     pub fn register(&mut self, ruleset: ResolvedRuleset) -> String {
         let key = Self::key_for(&ruleset);
-        self.rulesets.insert(key.clone(), ruleset);
+        match self.rulesets.entry(key.clone()) {
+            std::collections::btree_map::Entry::Vacant(entry) => {
+                entry.insert(ruleset);
+            }
+            std::collections::btree_map::Entry::Occupied(entry) => {
+                assert!(entry.get() == &ruleset, "archive ruleset digest collision");
+            }
+        }
         key
     }
 
@@ -171,6 +200,8 @@ impl ArchiveCatalog {
 /// Errors returned by `ReplayJsonl` encoding and decoding.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum HistoryError {
+    #[error("incompatible engine version {recorded}, expected {expected}")]
+    IncompatibleEngine { recorded: String, expected: String },
     #[error("I/O error: {0}")]
     Io(String),
     #[error("invalid JSONL record on line {0}")]

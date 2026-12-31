@@ -121,7 +121,25 @@ pub enum PublicFact {
         seat: SeatId,
         kind: DeclarationKind,
     },
+    /// The exposed part of the declaring player's hand, without private handles.
+    HandRevealed {
+        seat: SeatId,
+        tiles: Vec<TileKind>,
+    },
+    /// Only the sets shown to establish the opening awards.
+    OpeningEvidence {
+        seat: SeatId,
+        tiles: Vec<TileKind>,
+    },
+    PostWinFlipped {
+        label: String,
+        tiles: Vec<TileKind>,
+    },
     MissingSuitsRevealed(SeatMap<Suit>),
+    KongCandidates {
+        seat: SeatId,
+        candidates: [TileKind; 2],
+    },
     ClaimsResolved(Resolution),
     Won {
         seat: SeatId,
@@ -175,5 +193,7 @@ pub struct SeatView {
     pub others: SeatMap<ArrangementView>,
     pub table: Vec<PublicSeat>,
     pub remaining: u16,
+    #[serde(default)]
+    pub public_indicator_faces: Vec<TileKind>,
     pub history: Vec<VisibleEvent>,
 }

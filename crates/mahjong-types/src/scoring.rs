@@ -62,6 +62,32 @@ pub struct ScoringContext {
     pub first_discard_after_kong: bool,
     pub chained_kong: bool,
     pub linked_kong_event: Option<EventId>,
+    #[serde(default)]
+    pub ippatsu_eligible: bool,
+    #[serde(default)]
+    pub dealer_opening_hand: bool,
+    #[serde(default)]
+    pub first_uninterrupted_draw: bool,
+    /// Supplier of the linked direct kong on its immediate replacement draw.
+    #[serde(default)]
+    pub direct_kong_supplier: Option<SeatId>,
+    /// Public copies already visible before the winning tile itself.
+    #[serde(default)]
+    pub visible_copies_of_winning_tile: u8,
+    /// Distinct winning faces before the win. Zero means no wait calculation was supplied.
+    #[serde(default)]
+    pub wait_count: u8,
+    #[serde(default)]
+    pub nine_gates_true_wait: bool,
+    /// Remaining live tiles at the win, excluding any protected reserve.
+    #[serde(default)]
+    pub drawable_tiles_remaining: Option<u16>,
+    /// Number of consecutive dealer repeats before this hand.
+    #[serde(default)]
+    pub dealer_streak: u8,
+    /// Starting Japanese repeat counter, independent of the dealer streak.
+    #[serde(default)]
+    pub honba: u16,
     pub dora_indicators: Vec<TileKind>,
     pub ura_dora_indicators: Vec<TileKind>,
     pub wildcards: Vec<TileKind>,

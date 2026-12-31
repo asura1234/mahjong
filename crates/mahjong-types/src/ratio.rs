@@ -45,19 +45,25 @@ impl ExactRatio {
         if num == 0 {
             return Ok(Self::ZERO);
         }
-        let (n, d) = if den < 0 {
-            (
-                num.checked_neg().ok_or(RatioError::Overflow)?,
-                den.checked_neg().ok_or(RatioError::Overflow)?,
-            )
+        let (n, d) = (num.unsigned_abs(), den.unsigned_abs());
+        let g = gcd_u128(n, d);
+        Self::from_reduced(n / g, d / g, (num < 0) != (den < 0))
+    }
+
+    fn from_reduced(n: u128, d: u128, negative: bool) -> Result<Self, RatioError> {
+        // The negative range has one extra representable magnitude (2^127).
+        let num = if negative && n == i128::MIN.unsigned_abs() {
+            i128::MIN
         } else {
-            (num, den)
+            let n = i128::try_from(n).map_err(|_| RatioError::Overflow)?;
+            if negative {
+                -n
+            } else {
+                n
+            }
         };
-        let g = gcd_u128(n.unsigned_abs(), d.unsigned_abs()) as i128;
-        Ok(Self {
-            num: n / g,
-            den: d / g,
-        })
+        let den = i128::try_from(d).map_err(|_| RatioError::Overflow)?;
+        Ok(Self { num, den })
     }
 
     pub const fn from_int(value: i128) -> Self {
@@ -92,22 +98,46 @@ impl ExactRatio {
     }
 
     pub fn checked_add(self, rhs: Self) -> Result<Self, RatioError> {
-        let g = gcd_u128(self.den.unsigned_abs(), rhs.den.unsigned_abs()) as i128;
-        let a_den = self.den / g;
-        let b_den = rhs.den / g;
-        let lhs_term = self.num.checked_mul(b_den).ok_or(RatioError::Overflow)?;
-        let rhs_term = rhs.num.checked_mul(a_den).ok_or(RatioError::Overflow)?;
-        let num = lhs_term.checked_add(rhs_term).ok_or(RatioError::Overflow)?;
-        let den = a_den.checked_mul(rhs.den).ok_or(RatioError::Overflow)?;
-        Self::new(num, den)
+        self.combine(rhs, false)
     }
 
     pub fn checked_sub(self, rhs: Self) -> Result<Self, RatioError> {
-        let neg_rhs = Self {
-            num: rhs.num.checked_neg().ok_or(RatioError::Overflow)?,
-            den: rhs.den,
+        self.combine(rhs, true)
+    }
+
+    fn combine(self, rhs: Self, subtract: bool) -> Result<Self, RatioError> {
+        let g = gcd_u128(self.den as u128, rhs.den as u128);
+        let a = self.den as u128 / g;
+        let b = rhs.den as u128 / g;
+        let mut left = mul_u128_wide(self.num.unsigned_abs(), b);
+        let mut right = mul_u128_wide(rhs.num.unsigned_abs(), a);
+        let mut negative = self.is_negative();
+        let same_sign = negative == (rhs.is_negative() ^ subtract);
+        // Each cross product is below 2^254. The sum fits in two words.
+        let (hi, lo) = if same_sign {
+            let (lo, carry) = left.1.overflowing_add(right.1);
+            (left.0 + right.0 + u128::from(carry), lo)
+        } else {
+            if left < right {
+                std::mem::swap(&mut left, &mut right);
+                negative = !negative;
+            }
+            let (lo, borrow) = left.1.overflowing_sub(right.1);
+            (left.0 - right.0 - u128::from(borrow), lo)
         };
-        self.checked_add(neg_rhs)
+        // The inputs are reduced, so only factors of g can still cancel.
+        if hi >= g {
+            return Err(RatioError::Overflow);
+        }
+        let common = gcd_u128(div_rem_wide(hi, lo, g).1, g);
+        if hi >= common {
+            return Err(RatioError::Overflow);
+        }
+        let n = div_rem_wide(hi, lo, common).0;
+        let d = a
+            .checked_mul(rhs.den as u128 / common)
+            .ok_or(RatioError::Overflow)?;
+        Self::from_reduced(n, d, negative)
     }
 
     pub fn checked_mul(self, rhs: Self) -> Result<Self, RatioError> {
@@ -129,14 +159,35 @@ impl ExactRatio {
         if rhs.num == 0 {
             return Err(RatioError::ZeroDenominator);
         }
-        let inv = Self::new(rhs.den, rhs.num)?;
-        self.checked_mul(inv)
+        // Cancel before forming a reciprocal whose denominator could be 2^127.
+        let (a, b) = (self.num.unsigned_abs(), self.den as u128);
+        let (c, d) = (rhs.num.unsigned_abs(), rhs.den as u128);
+        let (g, h) = (gcd_u128(a, c), gcd_u128(b, d));
+        let num = (a / g).checked_mul(d / h).ok_or(RatioError::Overflow)?;
+        let den = (b / h).checked_mul(c / g).ok_or(RatioError::Overflow)?;
+        Self::from_reduced(num, den, self.is_negative() != rhs.is_negative())
     }
 
     /// Lossy floating-point conversion for UI display only. Never use in ledger math.
     pub fn to_f64_lossy(self) -> f64 {
         (self.num as f64) / (self.den as f64)
     }
+}
+
+/// Divide a two-word magnitude by a positive denominator, with hi < d < 2^127.
+fn div_rem_wide(mut hi: u128, lo: u128, d: u128) -> (u128, u128) {
+    if hi == 0 {
+        return (lo / d, lo % d);
+    }
+    let mut q = 0;
+    for bit in (0..128).rev() {
+        hi = (hi << 1) | ((lo >> bit) & 1);
+        if hi >= d {
+            hi -= d;
+            q |= 1 << bit;
+        }
+    }
+    (q, hi)
 }
 
 fn gcd_u128(mut a: u128, mut b: u128) -> u128 {

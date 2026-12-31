@@ -22,9 +22,33 @@ fn exact_ratio_arithmetic_ordering_and_serde() {
     );
 
     // Ordering including large i128 values that would overflow naive cross-multiplication
-    let big_a = ExactRatio::new(i128::MAX / 2, i128::MAX / 3).unwrap();
-    let big_b = ExactRatio::new(i128::MAX / 2 - 1, i128::MAX / 3).unwrap();
+    let max = i128::MAX;
+    let big_a = ExactRatio::new(max - 1, max).unwrap();
+    let big_b = ExactRatio::new(max - 2, max - 1).unwrap();
+    assert!(big_a.num().checked_mul(big_b.den()).is_none());
+    assert!(big_b.num().checked_mul(big_a.den()).is_none());
+    // The two cross products differ by exactly one.
     assert!(big_a > big_b);
+
+    // Both scaled numerators overflow i128, yet their difference is one.
+    let a = ExactRatio::new(max, 3).unwrap();
+    let b = ExactRatio::new((max / 3) * 2 + 1, 2).unwrap();
+    assert_eq!(b.checked_sub(a), ExactRatio::new(1, 6));
+    assert_eq!(a.checked_sub(b), ExactRatio::new(-1, 6));
+    // The sum needs a high word before the common denominator cancels.
+    let tenth = ExactRatio::new(max, 10).unwrap();
+    let fifteenth = ExactRatio::new(max, 15).unwrap();
+    assert_eq!(tenth.checked_add(fifteenth), ExactRatio::new(max, 6));
+    let x = ExactRatio::new(max - 2, 6).unwrap();
+    let y = ExactRatio::new(max - 2, 4).unwrap();
+    assert_eq!(x.checked_sub(y), ExactRatio::new(-(max - 2), 12));
+    assert_eq!(x.checked_add(y), Err(RatioError::Overflow));
+    assert_eq!(ExactRatio::new(i128::MIN, i128::MIN), Ok(ExactRatio::ONE));
+    assert_eq!(ExactRatio::new(i128::MIN, -1), Err(RatioError::Overflow));
+    assert_eq!(
+        ExactRatio::from_int(max).checked_add(ExactRatio::ONE),
+        Err(RatioError::Overflow)
+    );
 
     // JSON round-trip preserves exact integer num/den without floats
     let json = serde_json::to_string(&third).unwrap();
@@ -250,17 +274,15 @@ fn fact_visibility_and_ruleset_feature_invariance() {
         },
         payments: PaymentRules {
             self_draw: SelfDrawPaymentRule::AllActiveAddBase(NativeAmount(1)),
-            kong_rules: vec![KongPaymentRule::PayImmediate],
-            settlement_rules: vec![
-                SettlementRule::ChaJiao {
-                    use_max_eligible_hand: true,
-                    exclude_circumstance_bonuses: true,
-                    pay_retired_winners: false,
-                },
-                SettlementRule::TuiGang {
-                    refund_unready_kongs: true,
-                },
+            kong_rules: vec![
+                KongPaymentRule::PayImmediate,
+                KongPaymentRule::RefundIfUnready,
             ],
+            settlement_rules: vec![SettlementRule::ChaJiao {
+                use_max_eligible_hand: true,
+                exclude_circumstance_bonuses: true,
+                pay_retired_winners: false,
+            }],
             reference_win: ReferenceWinSpec::standard("Sichuan PingHu", NativeAmount(1)),
         },
         continuation: EndRules {
@@ -371,6 +393,7 @@ fn decision_projections_and_full_record_serde_roundtrip() {
     );
 
     let view = SeatView {
+        public_indicator_faces: vec![TileKind::Wind(Wind::East)],
         seat: SeatId::EAST,
         phase: Phase::Discard,
         dealer: SeatId::EAST,
@@ -394,8 +417,8 @@ fn decision_projections_and_full_record_serde_roundtrip() {
                 riichi_declaration: false,
             }],
             revealed: Vec::new(),
-            declared: Vec::new(),
-            missing_suit: None,
+            declared: vec![DeclarationKind::BaoTing],
+            missing_suit: Some(Suit::Tiao),
         }],
         remaining: 50,
         history: vec![
@@ -455,6 +478,45 @@ fn decision_projections_and_full_record_serde_roundtrip() {
         }
     ));
 
+    assert_eq!(
+        pooled.table.declared.get(SeatId::EAST),
+        Some(&vec![DeclarationKind::BaoTing])
+    );
+    assert_eq!(
+        pooled.table.missing_suits.get(SeatId::EAST),
+        Some(&Some(Suit::Tiao))
+    );
+    assert_eq!(
+        pooled.table.public_indicator_faces,
+        [TileKind::Wind(Wind::East)]
+    );
+
+    let layout = decision.policy_input(DiscardMode::OrderedBySeat, ArrangementMode::LayoutOnly);
+    assert_eq!(
+        layout.others.get(SeatId::SOUTH),
+        Some(&ArrangementView::LayoutOnly(VisibleLayout {
+            rows: vec![vec![VisibleSlot { revealed: None }]],
+        }))
+    );
+    let DiscardView::OrderedBySeat {
+        history: Some(history),
+        ..
+    } = layout.discards
+    else {
+        panic!("expected ordered history")
+    };
+    assert_eq!(history, vec![VisibleEvent::OwnDraw(tile_a)]);
+    let moves = decision.policy_input(DiscardMode::OrderedBySeat, ArrangementMode::WithMoves);
+    let DiscardView::OrderedBySeat {
+        history: Some(history),
+        ..
+    } = moves.discards
+    else {
+        panic!("expected ordered history")
+    };
+    assert_eq!(history, decision.view().history);
+    assert!(matches!(history.last(), Some(VisibleEvent::Arranged(_))));
+
     // Hidden arrangement mode must strip VisibleEvent::Arranged from ordered history
     let hidden = decision.policy_input(DiscardMode::OrderedBySeat, ArrangementMode::Hidden);
     assert_eq!(
@@ -466,7 +528,7 @@ fn decision_projections_and_full_record_serde_roundtrip() {
         ..
     } = hidden.discards
     {
-        assert_eq!(hist.len(), 1);
+        assert_eq!(hist, vec![VisibleEvent::OwnDraw(tile_a)]);
     } else {
         panic!("expected OrderedBySeat with history");
     }
@@ -512,4 +574,33 @@ fn decision_projections_and_full_record_serde_roundtrip() {
     let json = serde_json::to_string(&record).unwrap();
     let roundtrip: FullRecord = serde_json::from_str(&json).unwrap();
     assert_eq!(roundtrip, record);
+}
+
+#[test]
+fn dice_and_wall_contract_preserves_legacy_faces_and_policy() {
+    let valid = DiceRoll::try_new(vec![4, 3]).unwrap();
+    assert_eq!((valid.dice(), valid.sum()), (&[4, 3][..], 7));
+    assert!(DiceRoll::try_new(vec![255; 258]).is_err());
+    let too_large = serde_json::json!({"dice":vec![255; 258], "sum":254});
+    assert!(serde_json::from_value::<DiceRoll>(too_large).is_err());
+    let mut old = serde_json::to_value(WallProcedure::sichuan_practice()).unwrap();
+    old.as_object_mut().unwrap().remove("deal_order");
+    let policy = &mut old["dice"]["break_policy"];
+    let fields = policy
+        .as_object_mut()
+        .unwrap()
+        .remove("StandardDiceSum")
+        .unwrap();
+    policy["SichuanDice"] = fields;
+    assert_eq!(
+        serde_json::from_value::<WallProcedure>(old).unwrap(),
+        WallProcedure::sichuan_practice()
+    );
+    let counts: TileCounts =
+        serde_json::from_str(r#"[[{"Wind":"East"},2],[{"Wind":"East"},3],[{"Wind":"West"},0]]"#)
+            .unwrap();
+    assert_eq!(
+        counts.iter().collect::<Vec<_>>(),
+        vec![(TileKind::Wind(Wind::East), 5)]
+    );
 }
