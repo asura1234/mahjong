@@ -8,6 +8,7 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -143,6 +144,60 @@ def verify_node(repo: Path, profile: dict, env: dict, cwd=".", tool_bins=()) -> 
             return
     raise ValueError(
         f"{tool['path']} requires Node {tool['pin']}; found {actual}. Supply --tool-bin for this pin"
+    )
+
+
+def governing_rust_pin(tools, cwd):
+    directory = Path(cwd)
+    candidates = [
+        t
+        for t in tools
+        if t["kind"] == "rust" and directory.is_relative_to(Path(t["path"]).parent)
+    ]
+    return max(
+        candidates,
+        key=lambda t: (
+            len(Path(t["path"]).parts),
+            Path(t["path"]).name == "rust-toolchain.toml",
+        ),
+        default=None,
+    )
+
+
+def verify_rust(repo: Path, profile: dict, env: dict, cwd=".", tool_bins=()) -> None:
+    tool = governing_rust_pin(profile["toolchains"], cwd)
+    pin = tool["pin"] if tool else None
+    required = []
+    if isinstance(pin, str) and re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", pin):
+        required = pin.split(".")
+    actual = None
+    for directory in [None, *tool_bins]:
+        candidate = env.copy()
+        if directory is not None:
+            candidate["PATH"] = (
+                str(Path(directory).expanduser().resolve()) + os.pathsep + env["PATH"]
+            )
+        options = dict(
+            cwd=repo / cwd, env=candidate, text=True, capture_output=True, check=True
+        )
+        try:
+            subprocess.run(["cargo", "--version"], **options)
+            rustc = subprocess.run(["rustc", "--version"], **options)
+        except (OSError, subprocess.CalledProcessError):
+            continue
+        if required:
+            tokens = rustc.stdout.split()
+            actual = tokens[1] if len(tokens) > 1 else "unavailable"
+            if actual.split(".")[: len(required)] != required:
+                continue
+        env["PATH"] = candidate["PATH"]
+        return
+    if actual is None:
+        raise ValueError(
+            "Rust toolchain (cargo/rustc) not found; install Rust or supply --tool-bin for cargo/rustc"
+        )
+    raise ValueError(
+        f"{tool['path']} requires Rust {tool['pin']}; found {actual}. Supply --tool-bin for this pin"
     )
 
 
@@ -394,6 +449,8 @@ def _provision(
                 free_space(repo)
                 step_env = env.copy()
                 verify_node(repo, profile, step_env, item["cwd"], tool_bins or [])
+                if Path(item["argv"][0]).name in {"cargo", "rustc"}:
+                    verify_rust(repo, profile, step_env, item["cwd"], tool_bins or [])
                 evidence["commands"].append(item)
                 execute(repo, item, step_env)
                 verify_private_paths(repo, profile)
