@@ -234,3 +234,42 @@ fn honor_quad_with_wildcard_still_reports_tenpai_and_win() {
         "14-tile winning hand with honor quads and wildcards must report shanten -1"
     );
 }
+
+#[test]
+fn negated_yao_jiu_with_honor_only_jokers_matches_exact_solver() {
+    let mut r = rules("vietnam-160");
+    r.winning.accepted_shapes = vec![HandPattern::Not(Box::new(HandPattern::Custom(
+        "yao_jiu".into(),
+    )))];
+    let dragon_joker = TileKind::Joker(JokerSlot::Specific(5));
+    let wind_joker = TileKind::Joker(JokerSlot::Specific(6));
+
+    // 13-tile hand: 11 simples + 2 HonorOnly jokers (len == start == 13).
+    let mut tenpai = suited(Wan, "2345678");
+    tenpai.extend(suited(Tong, "2345"));
+    tenpai.extend([dragon_joker, wind_joker]);
+    assert_eq!(tenpai.len(), usize::from(r.setup.starting_hand_size));
+
+    let waits = winning_tiles(&r, &tenpai, &[], &[], None, None);
+    assert!(
+        !waits.is_empty(),
+        "13-tile hand with simples and HonorOnly jokers has live waits under solver"
+    );
+    assert_eq!(
+        shanten(&r, &tenpai, &[], None),
+        0,
+        "hand with live winning_tiles must report shanten 0"
+    );
+
+    let mut win = tenpai;
+    win.push(waits[0]);
+    assert!(
+        !find_decompositions(&r, &win[..win.len() - 1], *win.last().unwrap(), &[], &[]).is_empty(),
+        "14-tile hand must decompose as a legal win under solver"
+    );
+    assert_eq!(
+        shanten(&r, &win, &[], None),
+        -1,
+        "complete winning hand must report shanten -1"
+    );
+}

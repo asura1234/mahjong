@@ -380,3 +380,54 @@ fn an_all_simples_alternative_preserves_the_improving_draw_to_a_standard_wait() 
     hand.push(one);
     assert_eq!((before, shanten(&r, &hand, &[], None)), (2, 1));
 }
+
+#[test]
+fn a_fly_pong_and_a_natural_pair_can_satisfy_negated_gen() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let mut preset = preset_by_id("malaysia-3p").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        if let Effect::AcceptShape(shape) = &mut clause.effect {
+            let root = HandPattern::Custom("gen".into());
+            *shape = HandPattern::AllOf(vec![shape.clone(), HandPattern::Not(Box::new(root))]);
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let east = TileKind::Wind(Wind::East);
+    let pong = Meld {
+        id: MeldId(0),
+        kind: MeldKind::Pong,
+        tiles: vec![east, east, TileKind::Joker(JokerSlot::General)],
+        from: Some(SeatId::SOUTH),
+        claimed_tile: Some(east),
+        concealed: false,
+    };
+    let mut hand = vec![east];
+    for dragon in Dragon::ALL {
+        hand.extend([TileKind::Dragon(dragon); 3]);
+    }
+    // Four physical East plus the Fly represent five East. A root needs exactly four.
+    check_wait(&r, hand, &[pong], east);
+}
+
+#[test]
+fn a_standalone_negated_terminal_check_keeps_the_wait_with_a_wind_joker() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let mut preset = preset_by_id("vietnam-160").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        if let Effect::AcceptShape(shape) = &mut clause.effect {
+            let terminal_or_honor = HandPattern::Custom("yao_jiu".into());
+            *shape = HandPattern::AnyOf(vec![
+                shape.clone(),
+                HandPattern::Not(Box::new(terminal_or_honor)),
+            ]);
+        }
+    }
+    let mut hand = tiles("2468", "2468", "2468");
+    hand.push(TileKind::Joker(JokerSlot::Specific(6)));
+    let draw = TileKind::suited(Suit::Wan, 3);
+    assert!(find_decompositions(&rules("vietnam-160"), &hand, draw, &[], &[]).is_empty());
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    check_wait(&r, hand, &[], draw);
+}
