@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/mahjong-types",
     "crates/mahjong-rules-core",
+    "crates/mahjong-rules-presets",
 ]
 
 [workspace.package]
@@ -18,3 +19,4 @@ thiserror = "2"
 
 mahjong-types = { path = "crates/mahjong-types" }
 mahjong-rules-core = { path = "crates/mahjong-rules-core" }
+mahjong-rules-presets = { path = "crates/mahjong-rules-presets" }
