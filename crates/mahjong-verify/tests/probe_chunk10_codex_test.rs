@@ -213,3 +213,22 @@ fn allowing_all_honors_as_an_alternative_preserves_the_mixed_flush_wait() {
     hand.extend([TileKind::Wind(Wind::East); 3]);
     check_wait(&r, hand, &[], TileKind::suited(Suit::Wan, 5));
 }
+
+#[test]
+fn allowing_seven_pairs_preserves_the_standard_mixed_flush_wait() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let mut preset = preset_by_id("riichi-wrc-2025").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        if let Effect::AcceptShape(shape) = &mut clause.effect {
+            *shape = HandPattern::AllOf(vec![
+                HandPattern::AnyOf(vec![shape.clone(), HandPattern::Custom("qi_dui".into())]),
+                HandPattern::Custom("hun_yi_se".into()),
+            ]);
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let mut hand = tiles("1234567895", "", "");
+    hand.extend([TileKind::Wind(Wind::East); 3]);
+    check_wait(&r, hand, &[], TileKind::suited(Suit::Wan, 5));
+}

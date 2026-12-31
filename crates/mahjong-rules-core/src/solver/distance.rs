@@ -84,8 +84,10 @@ pub fn shanten_with_wildcards(
     let estimate_for =
         |bag: &Bag| best_estimate(&ruleset.winning.accepted_shapes, bag, &locked, &quad_wild);
     let estimate = estimate_for(&b);
-    if estimate > 0 {
-        return estimate;
+    if let Some(bound) = estimate {
+        if bound > 0 {
+            return bound;
+        }
     }
 
     // On an ordinary four-copy table, a natural ready shape needs no
@@ -114,8 +116,10 @@ pub fn shanten_with_wildcards(
         {
             held[i] += 1;
         }
-        if estimate == -1 || !held.contains(&4) {
-            return estimate;
+        if let Some(e) = estimate {
+            if e == -1 || !held.contains(&4) {
+                return e;
+            }
         }
     }
 
@@ -129,7 +133,7 @@ pub fn shanten_with_wildcards(
         return i8::from(!ready(concealed));
     }
     if len != start + 1 {
-        return estimate;
+        return estimate.unwrap_or(1);
     }
     if tiles.len() == concealed.len()
         && solve(ruleset, concealed, melds, &[], dynamic, None)
@@ -155,7 +159,7 @@ pub fn shanten_with_wildcards(
                 let mut after = b.clone();
                 if after.n[face] > 0 {
                     after.n[face] -= 1;
-                    if estimate_for(&after) > 0 {
+                    if estimate_for(&after).is_some_and(|e| e > 0) {
                         continue;
                     }
                 }
@@ -170,16 +174,17 @@ pub fn shanten_with_wildcards(
     1
 }
 
-// Top-level alternatives are equivalent to separate accepted shapes. Keep
-// their individual estimates even when another shape has no estimator.
-fn best_estimate(ps: &[HandPattern], b: &Bag, locked: &[SetGroup], quad_wild: &[Wild]) -> i8 {
-    ps.iter()
-        .filter_map(|p| match p {
-            HandPattern::AnyOf(options) => Some(best_estimate(options, b, locked, quad_wild)),
-            _ => distance(p, b, locked, quad_wild),
-        })
-        .min()
-        .unwrap_or(99)
+// An unestimated alternative could beat every known distance. Only prune
+// when every accepted shape has a bound, including nested alternatives.
+fn best_estimate(
+    ps: &[HandPattern],
+    b: &Bag,
+    locked: &[SetGroup],
+    quad_wild: &[Wild],
+) -> Option<i8> {
+    ps.iter().try_fold(99, |best, p| {
+        Some(best.min(distance(p, b, locked, quad_wild)?))
+    })
 }
 
 // None means there is no estimate for this predicate. A known impossible
@@ -247,11 +252,7 @@ fn distance(p: &HandPattern, b: &Bag, locked: &[SetGroup], quad_wild: &[Wild]) -
             let pair = ORPHANS.iter().any(|&i| b.n[i] > 1);
             (13 - distinct - i8::from(pair) - wild).max(-1)
         }
-        // A missing alternative could beat every known distance. Leave
-        // the enclosing conjunction to use its other required bounds.
-        HandPattern::AnyOf(ps) => ps.iter().try_fold(99, |best, p| {
-            Some(best.min(distance(p, b, locked, quad_wild)?))
-        })?,
+        HandPattern::AnyOf(ps) => return best_estimate(ps, b, locked, quad_wild),
         HandPattern::AllOf(ps) => return conjunction_distance(ps, b, locked, quad_wild),
         HandPattern::Custom(id) if id.as_str() == "jiang_jiang_hu" => {
             return conjunction_distance(std::slice::from_ref(p), b, locked, quad_wild)
@@ -276,8 +277,18 @@ fn distance(p: &HandPattern, b: &Bag, locked: &[SetGroup], quad_wild: &[Wild]) -
         }
         HandPattern::Custom(id) if id.as_str() == "san_jin_dao" => (2 - wild).max(-1),
         HandPattern::Custom(id) if id.as_str() == "si_hong_zhong" => (3 - wild).max(-1),
+        // Harbin's private treasure is awarded only at scoring time.
+        HandPattern::Custom(id) if id.as_str() == "mo_bao" => 99,
         HandPattern::Custom(id)
-            if matches!(id.as_str(), "qi_xing_bu_kao" | "quan_bu_kao" | "zu_he_long") =>
+            if matches!(
+                id.as_str(),
+                "qi_xing_bu_kao"
+                    | "quan_bu_kao"
+                    | "zu_he_long"
+                    | "greater_honors_and_knitted_tiles"
+                    | "lesser_honors_and_knitted_tiles"
+                    | "knitted_straight"
+            ) =>
         {
             let honors = b.n[27..].iter().filter(|&&n| n > 0).count() as i8;
             KNITTED
@@ -292,9 +303,15 @@ fn distance(p: &HandPattern, b: &Bag, locked: &[SetGroup], quad_wild: &[Wild]) -
                         }
                     }
                     match id.as_str() {
-                        "qi_xing_bu_kao" if locked.is_empty() => 13 - honors - used.min(7),
-                        "quan_bu_kao" if locked.is_empty() => (13 - honors.min(6) - used).max(-1),
-                        "zu_he_long" if locked.len() <= 1 => {
+                        "qi_xing_bu_kao" | "greater_honors_and_knitted_tiles"
+                            if locked.is_empty() =>
+                        {
+                            13 - honors - used.min(7)
+                        }
+                        "quan_bu_kao" | "lesser_honors_and_knitted_tiles" if locked.is_empty() => {
+                            (13 - honors.min(6) - used).max(-1)
+                        }
+                        "zu_he_long" | "knitted_straight" if locked.len() <= 1 => {
                             9 - used
                                 + distance(&standard(1), &rest, locked, quad_wild)
                                     .expect("standard distance")
@@ -576,13 +593,66 @@ mod tests {
 
     #[test]
     fn an_unknown_alternative_cannot_force_an_honors_bound_or_hide_a_standard_wait() {
+        use crate::RulesetExt;
         use HandPattern::*;
-        let tiles = [1, 2, 3, 4, 5, 6, 7, 8, 9, 5, 6, 7, 8].map(|n| TileKind::suited(Suit::Wan, n));
+        let mut tiles = [1, 2, 3, 4, 5, 6, 7, 8, 9, 5]
+            .map(|n| TileKind::suited(Suit::Wan, n))
+            .to_vec();
+        tiles.extend([TileKind::Wind(Wind::East); 3]);
         let hand = bag(&tiles, &[], &[]).unwrap();
         let unknown = Custom("gen".into());
         let alternatives = AnyOf(vec![AllHonors, unknown.clone()]);
         assert_eq!(distance(&alternatives, &hand, &[], &[]), None);
         let shapes = [AnyOf(vec![unknown, standard(4)])];
-        assert_eq!(best_estimate(&shapes, &hand, &[], &[]), 0);
+        assert_eq!(best_estimate(&shapes, &hand, &[], &[]), None);
+
+        let mut rules = Ruleset {
+            id: "mixed_flush".into(),
+            version: "1".into(),
+            name: "Mixed flush".into(),
+            edition_status: EditionStatus::Provisional,
+            allowed_changes: ChangePolicy::Locked,
+            rules: vec![Rule {
+                id: "setup".into(),
+                clauses: vec![Clause {
+                    hook: Hook::Setup,
+                    when: Predicate::Always,
+                    effect: Effect::SetSeatCount(SeatCount::Four),
+                }],
+            }],
+        }
+        .resolve(&[])
+        .unwrap();
+        let mixed = |other: &str| {
+            AllOf(vec![
+                AnyOf(vec![standard(4), Custom(other.into())]),
+                Custom("hun_yi_se".into()),
+            ])
+        };
+        let mut complete = tiles.clone();
+        complete.push(TileKind::suited(Suit::Wan, 5));
+        for shapes in [
+            vec![mixed("qi_dui")],
+            vec![mixed("gen")],
+            vec![mixed("gen"), ThirteenOrphans],
+        ] {
+            assert_eq!(best_estimate(&shapes, &hand, &[], &[]), None);
+            rules.winning.accepted_shapes = shapes;
+            let shanten =
+                |tiles: &[TileKind]| shanten_with_wildcards(&rules, tiles, &[], None, &[]);
+            assert_eq!((shanten(&tiles), shanten(&complete)), (0, -1));
+        }
+    }
+
+    #[test]
+    fn treasure_is_not_a_structural_wait_and_knitted_aliases_have_bounds() {
+        let knitted = [0, 3, 6, 10, 13, 16, 20, 23, 26].map(face);
+        let hand = bag(&knitted, &[], &[]).unwrap();
+        let estimate = |id: &str| best_estimate(&[HandPattern::Custom(id.into())], &hand, &[], &[]);
+        assert_eq!(estimate("mo_bao"), Some(99));
+        // Seven unique honors, five unique honors, or one set and a pair.
+        assert_eq!(estimate("greater_honors_and_knitted_tiles"), Some(6));
+        assert_eq!(estimate("lesser_honors_and_knitted_tiles"), Some(4));
+        assert_eq!(estimate("knitted_straight"), Some(4));
     }
 }
