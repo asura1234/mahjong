@@ -57,20 +57,33 @@ impl Game {
     // be serialized without making the order of network replies authoritative.
     fn checkpoint_events(&self) -> Vec<Event> {
         let mut events = self.events.clone();
-        for e in &self.s.window.entries {
-            if let Some((action, expired)) = &e.reply {
-                events.push(Event {
-                    sequence: EventId(events.len() as u64 + 1),
-                    branch: self.s.branch,
-                    hand: HAND,
-                    cause: Some(e.key.clone()),
-                    kind: if *expired {
-                        EventKind::Expired(e.obligation)
-                    } else {
-                        EventKind::Attempted(action.clone())
-                    },
-                });
-            }
+        // Keep the durable prefix intact even when a newly submitted seat
+        // comes earlier in table order. Only new replies need ordering.
+        let window = &self.s.window;
+        let mut entries: Vec<_> = window
+            .entries
+            .iter()
+            .filter_map(|e| Some((e, e.reply.as_ref()?)))
+            .collect();
+        entries.sort_by_key(|(e, _)| {
+            window
+                .durable_replies
+                .iter()
+                .position(|&p| p == e.key.seat)
+                .unwrap_or(usize::MAX)
+        });
+        for (e, (action, expired)) in entries {
+            events.push(Event {
+                sequence: EventId(events.len() as u64 + 1),
+                branch: self.s.branch,
+                hand: HAND,
+                cause: Some(e.key.clone()),
+                kind: if *expired {
+                    EventKind::Expired(e.obligation)
+                } else {
+                    EventKind::Attempted(action.clone())
+                },
+            });
         }
         events
     }
@@ -405,6 +418,7 @@ impl Game {
             self.execute(p, cmd)?;
             let after = self.events.len();
             if after == before {
+                self.s.window.durable_replies.push(p);
                 next += 1;
                 continue;
             }
@@ -424,6 +438,7 @@ impl Game {
         }
         self.s.branch = branch;
         self.session = SessionBinding::fresh_runtime();
+        self.s.window.durable_replies.clear();
         for e in &mut self.s.window.entries {
             e.key.branch = branch;
             e.key.decision = DecisionId(self.s.next_decision);
@@ -441,13 +456,9 @@ impl Game {
         let committed = child.events.len();
         child.events = child.checkpoint_events();
         child.events.extend_from_slice(&self.future);
-        // A rewind already owns a durable suffix. A live partial window
-        // has never emitted its checkpoint replies to the append-only host.
-        let start = if self.future.is_empty() {
-            committed
-        } else {
-            child.events.len()
-        };
+        // A replayed log may end inside this batch even without a future.
+        // Live replies beyond the host's durable boundary still need appending.
+        let start = committed + self.s.window.durable_replies.len() + self.future.len();
         child.branch_at(branch, parent)?;
         let t = child.transition(start);
         Ok((child, t))

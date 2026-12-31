@@ -19,6 +19,8 @@ pub(crate) struct Window {
     pub event: Option<EventId>,
     pub simultaneous: bool,
     pub before_edits: Option<(Vec<SeatSnapshot>, Vec<usize>)>,
+    /// Pending replies already written to the host log, in durable order.
+    pub durable_replies: Vec<SeatId>,
     concealed: Option<[SeatTileId; 3]>,
 }
 impl Game {
