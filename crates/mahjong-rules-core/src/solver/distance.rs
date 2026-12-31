@@ -274,6 +274,7 @@ struct TableStock {
     physical_declared: Counts,
     declared: Counts,
     stock: Counts,
+    natural_honors: [u8; 7],
     wild_supply: Counts,
     has_wildcards: bool,
 }
@@ -306,7 +307,7 @@ impl TableStock {
 fn needs_stock(p: &HandPattern) -> bool {
     match p {
         HandPattern::AnyOf(ps) | HandPattern::AllOf(ps) => ps.iter().any(needs_stock),
-        HandPattern::Custom(id) => matches!(id.as_str(), "gen" | "yao_jiu"),
+        HandPattern::Custom(id) => matches!(id.as_str(), "gen" | "yao_jiu" | "zi_shun"),
         HandPattern::Not(_) => true,
         _ => false,
     }
@@ -355,6 +356,7 @@ fn table_stock(
         physical_declared: [0; 34],
         declared: [0; 34],
         stock: [0; 34],
+        natural_honors: [0; 7],
         wild_supply: [0; 34],
         has_wildcards: !configs.is_empty() || !dynamic.is_empty(),
     };
@@ -388,8 +390,8 @@ fn table_stock(
     let mut joker_stock = TileCounts::new();
     let mut held_counts = TileCounts::new();
     for &t in tiles {
+        held_counts.add(t, 1);
         if need_quad {
-            held_counts.add(t, 1);
             wilds.held.extend(table_wild(t));
         }
         if let Some(i) = index(t) {
@@ -418,20 +420,25 @@ fn table_stock(
             joker_stock.add(t, 1);
         }
         let non_exposed = !exposed.remove(t, 1);
-        let in_deck = need_quad && non_exposed && !held_counts.remove(t, 1);
+        let in_deck = non_exposed && !held_counts.remove(t, 1);
         let Some(tw) = table_wild(t) else {
+            // A printed wildcard makes its face playable but cannot be
+            // drawn as a natural copy of that honor.
+            if let Some(i) = printed.filter(|&i| in_deck && i >= 27) {
+                table.natural_honors[i - 27] = table.natural_honors[i - 27].saturating_add(1);
+            }
             continue;
         };
         // Slots sharing a limit can serve different faces. Cap each face
         // independently and keep each distinct slot for the joint search.
         let (supply, limit) = if let Some(k) = tw.cfg {
             let limit = wilds.limits[k];
-            if in_deck && wilds.deck.iter().filter(|&&x| x == tw).count() < limit {
+            if need_quad && in_deck && wilds.deck.iter().filter(|&&x| x == tw).count() < limit {
                 wilds.deck.push(tw);
             }
             (&mut cfg_supply[k], limit.min(u8::MAX as usize) as u8)
         } else {
-            if in_deck {
+            if need_quad && in_deck {
                 wilds.deck.push(tw);
             }
             (&mut table.wild_supply, u8::MAX)
@@ -1031,40 +1038,117 @@ fn honor_distance(
     wilds: &WildSupply,
     table: &TableStock,
 ) -> i8 {
+    honor_distance_with_wall(b, locked, sets, offset, wilds, table, table.natural_honors)
+}
+
+fn honor_distance_with_wall(
+    b: &Bag,
+    locked: &[SetGroup],
+    sets: u8,
+    offset: usize,
+    wilds: &WildSupply,
+    table: &TableStock,
+    natural: [u8; 7],
+) -> i8 {
     if sets as usize <= locked.len() {
         return 99;
     }
     let mut best = 99;
     for (i, group) in HONOR_RUNS.iter().enumerate().skip(offset) {
+        // Even a wildcard may only represent a playable face.
+        if group.iter().any(|&t| table.stock[t] == 0) {
+            continue;
+        }
         let mut rest = b.clone();
-        let mut missing = 0;
+        let mut missing = Vec::new();
         for &t in group {
             if rest.n[t] > 0 {
-                rest.n[t] -= 1
+                rest.n[t] -= 1;
             } else {
-                missing += 1
+                missing.push(t);
             }
         }
-        let used = rest.wild.len().min(missing);
-        rest.wild.truncate(rest.wild.len() - used);
-        let mut rest_wilds;
-        let wilds = if used > 0 && wilds.held.len() >= used {
-            rest_wilds = wilds.clone();
-            rest_wilds.held.truncate(rest_wilds.held.len() - used);
-            &rest_wilds
-        } else {
-            wilds
+        let mut score = |rest: &Bag, wilds: &WildSupply, natural, cost| {
+            let standard_cost = distance(&standard(sets - 1), rest, locked, wilds, table)
+                .expect("standard distance");
+            best = best.min(cost + standard_cost);
+            if missing.len() < 3 && cost <= best {
+                let more =
+                    honor_distance_with_wall(rest, locked, sets - 1, i, wilds, table, natural);
+                best = best.min(cost + more);
+            }
         };
-        let cost = (missing - used) as i8;
-        best = best.min(
-            cost + distance(&standard(sets - 1), &rest, locked, wilds, table)
-                .expect("standard distance"),
-        );
-        if missing < 3 && cost <= best {
-            best = best.min(cost + honor_distance(&rest, locked, sets - 1, i, wilds, table));
-        }
+        assign_honor_missing(&missing, &rest, wilds, natural, 0, &mut score);
     }
     best
+}
+
+// Visit each feasible remainder after filling the missing faces of one run.
+fn assign_honor_missing(
+    missing: &[usize],
+    rest: &Bag,
+    wilds: &WildSupply,
+    mut natural: [u8; 7],
+    cost: i8,
+    visit: &mut impl FnMut(&Bag, &WildSupply, [u8; 7], i8),
+) {
+    let Some((&face, more)) = missing.split_first() else {
+        return visit(rest, wilds, natural, cost);
+    };
+
+    // Both spending and discarding a held copy must preserve the sorted
+    // correspondence between the bag and the physical supply.
+    let remove_held = |next: &mut WildSupply, j: usize| {
+        let mut bag = rest.clone();
+        bag.wild.remove(j);
+        next.held.remove(j);
+        bag
+    };
+    for (j, &tw) in wilds.held.iter().enumerate() {
+        if !tw.wild.permits(face, false) || wilds.held[..j].contains(&tw) {
+            continue;
+        }
+        let mut next = wilds.clone();
+        let bag = remove_held(&mut next, j);
+        if let Some(k) = tw.cfg {
+            next.limits[k] = next.limits[k].saturating_sub(1);
+        }
+        assign_honor_missing(more, &bag, &next, natural, cost, visit);
+    }
+
+    // A natural draw costs the same as drawing a joker and leaves every
+    // wildcard allowance available to the rest of the hand.
+    if natural[face - 27] > 0 {
+        natural[face - 27] -= 1;
+        return assign_honor_missing(more, rest, wilds, natural, cost + 1, visit);
+    }
+    for (j, &tw) in wilds.deck.iter().enumerate() {
+        if !tw.wild.permits(face, false) || wilds.deck[..j].contains(&tw) {
+            continue;
+        }
+        let mut next = wilds.clone();
+        next.deck.remove(j);
+        if let Some(k) = tw.cfg {
+            let Some(limit) = wilds.limits[k].checked_sub(1) else {
+                continue;
+            };
+            next.limits[k] = limit;
+            // At the limit, the draw must displace a held sibling. Different
+            // slots in the same configuration can serve different faces.
+            if wilds.held.iter().filter(|h| h.cfg == Some(k)).count() > limit {
+                for (d, &held) in wilds.held.iter().enumerate() {
+                    if held.cfg != Some(k) || wilds.held[..d].contains(&held) {
+                        continue;
+                    }
+                    let mut exchanged = next.clone();
+                    let bag = remove_held(&mut exchanged, d);
+                    assign_honor_missing(more, &bag, &exchanged, natural, cost + 1, visit);
+                }
+                continue;
+            }
+        }
+        assign_honor_missing(more, rest, &next, natural, cost + 1, visit);
+    }
 }
 
 fn standard_distance(
@@ -1402,6 +1486,7 @@ mod tests {
         physical_declared: [0; 34],
         declared: [0; 34],
         stock: [4; 34],
+        natural_honors: [0; 7],
         wild_supply: [0; 34],
         has_wildcards: false,
     };
@@ -2281,25 +2366,174 @@ mod tests {
         assert_eq!(east_choices(&rules, &hand), [(0, 2), (1, 1), (2, 0)]);
     }
 
-    #[test]
-    fn a_joker_spent_on_an_honor_run_cannot_also_extend_east() {
+    fn honor_run_rules() -> ResolvedRuleset {
         let mut rules = standard_with_honor_jokers();
-        let hand = [27, 27, 27, 27, 31, 32, 0].map(face);
-        let dynamic = [face(0)];
+        rules.winning.accepted_shapes = vec![HandPattern::Custom("zi_shun".into())];
+        rules
+    }
+
+    #[test]
+    fn a_natural_white_draw_keeps_the_wind_joker_for_east() {
+        let rules = honor_run_rules();
+        let mut hand = [0, 1, 2, 3, 4, 5, 27, 27, 27, 27, 31, 32]
+            .map(face)
+            .to_vec();
+        hand.push(joker(6));
+        let before = shanten(&rules, &hand, &[], None);
+        hand.push(face(33));
+        assert_eq!((before, shanten(&rules, &hand, &[], None)), (0, -1));
+    }
+
+    #[test]
+    fn the_dragon_run_and_wind_quads_share_one_joker_limit() {
+        let mut rules = honor_run_rules();
+        // No West or North, so even a wind joker cannot form a wind run.
+        rules.setup.tile_inventory = TileInventorySpec::Custom(vec![
+            (face(27), 4),
+            (face(28), 4),
+            (face(0), 4),
+            (face(31), 4),
+            (face(32), 4),
+            (face(33), 4),
+            (joker(5), 1),
+            (joker(6), 1),
+        ]);
+        let mut hand = [27, 27, 27, 27, 28, 28, 28, 28, 0, 0, 0, 31]
+            .map(face)
+            .to_vec();
+        hand.push(joker(5));
+        assert_eq!(shanten(&rules, &hand, &[], None), 2);
+        rules.setup.wildcards[0].max_per_hand = Some(2);
+        assert_eq!(shanten(&rules, &hand, &[], None), 1);
+    }
+
+    #[test]
+    fn a_second_dragon_run_must_exchange_the_wind_joker_for_a_dragon() {
+        let mut rules = honor_run_rules();
         rules.setup.tile_inventory = TileInventorySpec::Custom(vec![
             (face(27), 4),
             (face(31), 4),
             (face(32), 4),
-            (face(0), 1),
+            (face(33), 1),
+            (joker(5), 1),
+            (joker(6), 1),
+        ]);
+        let mut hand = [31, 32, 33, 31, 32, 27].map(face).to_vec();
+        hand.push(joker(6));
+        // The only White is held. Drawing slot 5 displaces East's partner
+        // unless the two jokers can be kept together.
+        for (limit, expected) in [(1, 1), (2, 0)] {
+            rules.setup.wildcards[0].max_per_hand = Some(limit);
+            let b = bag(&hand, &rules.setup.wildcards, &[]).unwrap();
+            let (table, wilds) = table_stock(&rules, &hand, &[], None, &[], false);
+            assert_eq!(honor_distance(&b, &[], 2, 4, &wilds, &table), expected);
+        }
+    }
+
+    #[test]
+    fn repeated_dragon_runs_draw_each_natural_or_dynamic_copy_only_once() {
+        let mut rules = honor_run_rules();
+        rules.setup.wildcards.clear();
+        let hand = [31, 32, 31, 32, 27, 27].map(face);
+        let b = bag(&hand, &[], &[]).unwrap();
+        // Two runs with the East pair need two Whites. With just one,
+        // completing a pung after the first run costs an extra draw.
+        for (copies, expected) in [(1, 2), (2, 1)] {
+            let mut stock = vec![(face(27), 4), (face(31), 4), (face(32), 4)];
+            stock.push((face(33), copies));
+            rules.setup.tile_inventory = TileInventorySpec::Custom(stock.clone());
+            let (table, wilds) = table_stock(&rules, &hand, &[], None, &[], false);
+            assert_eq!(honor_distance(&b, &[], 2, 4, &wilds, &table), expected);
+
+            // Lock all Whites in a kong and substitute dynamic draws.
+            stock.pop();
+            stock.extend([(face(33), 4), (face(0), copies)]);
+            rules.setup.tile_inventory = TileInventorySpec::Custom(stock);
+            let calls = [open_kong(33)];
+            let locked = declared(&calls, false).unwrap();
+            let (table, wilds) = table_stock(&rules, &hand, &calls, None, &[face(0)], false);
+            assert_eq!(honor_distance(&b, &locked, 3, 4, &wilds, &table), expected);
+        }
+    }
+
+    #[test]
+    fn two_dragon_runs_cannot_reuse_one_allowance_for_a_locked_white() {
+        let mut rules = honor_run_rules();
+        rules.setup.tile_inventory = TileInventorySpec::Custom(vec![
+            (face(27), 4),
+            (face(31), 4),
+            (face(32), 4),
+            (face(33), 4),
+            (joker(5), 2),
+        ]);
+        let calls = [open_kong(33)];
+        let locked = declared(&calls, false).unwrap();
+        let mut hand = [31, 32, 31, 32, 27, 27].map(face).to_vec();
+        hand.push(joker(5));
+        // One slot 5 is held and the other is in the wall.
+        for (limit, expected) in [(1, 1), (2, 0)] {
+            rules.setup.wildcards[0].max_per_hand = Some(limit);
+            let b = bag(&hand, &rules.setup.wildcards, &[]).unwrap();
+            let (table, wilds) = table_stock(&rules, &hand, &calls, None, &[], false);
+            assert_eq!(honor_distance(&b, &locked, 3, 4, &wilds, &table), expected);
+        }
+    }
+
+    #[test]
+    fn a_suited_only_red_dragon_is_not_a_natural_honor_draw() {
+        let mut rules = no_gen_with_suited_red(1);
+        rules.winning.accepted_shapes = vec![HandPattern::Custom("zi_shun".into())];
+        rules.setup.tile_inventory = TileInventorySpec::Custom(vec![
+            (face(27), 4),
+            (face(31), 4),
+            (face(32), 4),
+            (face(33), 4),
             (joker(5), 1),
         ]);
+        let hand = [32, 33, 27, 27].map(face);
+        let b = bag(&hand, &rules.setup.wildcards, &[]).unwrap();
+        let score = |rules: &ResolvedRuleset| {
+            let (table, wilds) = table_stock(rules, &hand, &[], None, &[], false);
+            honor_distance(&b, &[], 1, 4, &wilds, &table)
+        };
+        assert_eq!(score(&rules), 99);
+        rules.setup.wildcards.push(WildcardConfig {
+            wildcards: vec![joker(5)],
+            constraint: WildcardConstraint::HonorOnly,
+            ..rules.setup.wildcards[0].clone()
+        });
+        assert_eq!(score(&rules), 0);
+    }
+
+    #[test]
+    fn a_joker_spent_on_an_honor_run_cannot_also_extend_east() {
+        let mut rules = honor_run_rules();
+        let hand = [27, 27, 27, 27, 31, 32, 0].map(face);
+        let dynamic = [face(0)];
+        let mut stock = vec![
+            (face(27), 4),
+            (face(31), 4),
+            (face(32), 4),
+            (face(33), 4),
+            (face(0), 1),
+        ];
+        rules.setup.tile_inventory = TileInventorySpec::Custom(stock.clone());
         let b = bag(&hand, &rules.setup.wildcards, &dynamic).unwrap();
         let (table, wilds) = table_stock(&rules, &hand, &[], None, &dynamic, true);
-        // Reserve the dragon run. East now needs a separate pair.
-        assert_eq!(honor_distance(&b, &[], 2, 4, &wilds, &table), 1);
+        // Drawing White leaves the dynamic joker free to pair with East.
+        assert_eq!(honor_distance(&b, &[], 2, 4, &wilds, &table), 0);
+
+        // With White locked and no dragon joker to draw, spending the
+        // dynamic joker on the run leaves East needing a separate pair.
+        let calls = [open_kong(33)];
+        let locked = declared(&calls, false).unwrap();
+        let (table, wilds) = table_stock(&rules, &hand, &calls, None, &dynamic, true);
+        assert_eq!(honor_distance(&b, &locked, 3, 4, &wilds, &table), 1);
 
         // The dragon joker fills the run, leaving the dynamic joker for East
         // regardless of the order in which they arrived.
+        stock.push((joker(5), 1));
+        rules.setup.tile_inventory = TileInventorySpec::Custom(stock);
         for pair in [[joker(5), face(0)], [face(0), joker(5)]] {
             let mut complete = hand[..6].to_vec();
             complete.extend(pair);

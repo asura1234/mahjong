@@ -404,3 +404,81 @@ fn negated_gen_locked_kongs_require_matching_wildcard_domains() {
         "two locked honor kongs with only one HonorOnly wildcard are impossible even when a concealed suited quad has a SuitedOnly wildcard"
     );
 }
+
+#[test]
+fn honor_run_spending_shared_joker_cannot_leave_allowance_for_wind_quad() {
+    let joker = |slot| TileKind::Joker(JokerSlot::Specific(slot));
+    let mut r = rules("vietnam-160");
+    r.setup.wildcards = vec![WildcardConfig {
+        wildcards: vec![joker(5), joker(6)],
+        constraint: WildcardConstraint::HonorOnly,
+        max_per_hand: Some(1),
+        dynamic_indicator: None,
+        no_wildcard_bonus_fan: None,
+    }];
+    r.winning.accepted_shapes = vec![HandPattern::Custom("zi_shun".into())];
+    // Inventory has only East and South winds (no West/North, so no wind honor run),
+    // all three dragons, Wan 1m, plus one dragon joker (slot 5) and one wind joker (slot 6)
+    // sharing max_per_hand = 1.
+    r.setup.tile_inventory = TileInventorySpec::Custom(vec![
+        (TileKind::Wind(Wind::East), 4),
+        (TileKind::Wind(Wind::South), 4),
+        (TileKind::suited(Wan, 1), 4),
+        (TileKind::Dragon(Dragon::Red), 4),
+        (TileKind::Dragon(Dragon::Green), 4),
+        (TileKind::Dragon(Dragon::White), 4),
+        (joker(5), 1),
+        (joker(6), 1),
+    ]);
+
+    let red = TileKind::Dragon(Dragon::Red);
+    let mut hand = vec![TileKind::Wind(Wind::East); 4];
+    hand.extend([TileKind::Wind(Wind::South); 4]);
+    hand.extend([TileKind::suited(Wan, 1); 3]);
+    hand.extend([red, joker(5)]);
+    assert_eq!(hand.len(), 13);
+    assert!(winning_tiles(&r, &hand, &[], &[], None, None).is_empty());
+
+    // Exhaustively verify no single exchange (discard one held tile, draw one remaining tile)
+    // can reach tenpai: spending joker(5) on the dragon honor run exhausts the shared limit,
+    // so joker(6) cannot be drawn to extend East or South, while discarding joker(5) leaves
+    // both wind quads unbroken and still needs both Green and White.
+    let mut available = TileCounts::from_tiles(
+        mahjong_rules_core::expand_inventory(&r.setup.tile_inventory)
+            .into_iter()
+            .map(|(_, t)| t),
+    );
+    for &t in &hand {
+        available.remove(t, 1);
+    }
+    let draws: Vec<_> = available.iter().map(|(t, _)| t).collect();
+    for i in [0, 4, 8, 11, 12] {
+        let mut after = hand.clone();
+        for &draw in &draws {
+            after[i] = draw;
+            available.remove(draw, 1);
+            assert!(
+                winning_tiles(&r, &after, &[], &[], None, Some(&available)).is_empty(),
+                "replacing index {i} with {draw:?} should not reach tenpai"
+            );
+            available.add(draw, 1);
+        }
+    }
+
+    // Two exchanges (e.g., break East quad and South quad to draw Green and White) reach tenpai
+    // waiting on Red/Green/White/1m; specifically replacing one East with Green and one South
+    // with Green gives East*3 + South*3 + 1m*3 + [Red, Green, joker(5)] + Green (wait on Green).
+    let mut two_exchanges = hand.clone();
+    two_exchanges[0] = TileKind::Dragon(Dragon::Green);
+    two_exchanges[4] = TileKind::Dragon(Dragon::Green);
+    assert!(
+        !winning_tiles(&r, &two_exchanges, &[], &[], None, None).is_empty(),
+        "two exchanges should reach tenpai"
+    );
+
+    assert_eq!(
+        shanten(&r, &hand, &[], None),
+        2,
+        "spending joker(5) on the dragon honor run consumes the shared max_per_hand=1 allowance, so neither wind quad can draw joker(6)"
+    );
+}

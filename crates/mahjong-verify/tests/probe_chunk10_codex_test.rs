@@ -836,3 +836,35 @@ fn standard_quad_cannot_use_a_wind_joker_while_retaining_its_dragon_sibling() {
     hand.push(red);
     assert_eq!((before, shanten(&r, &hand, &[], None)), (2, 1));
 }
+
+#[test]
+fn a_wind_joker_can_pair_with_east_while_waiting_on_a_natural_dragon_run() {
+    use mahjong_types::{Effect, HandPattern, WildcardConstraint};
+
+    let joker = |slot| TileKind::Joker(JokerSlot::Specific(slot));
+    let mut preset = preset_by_id("vietnam-160").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        match &mut clause.effect {
+            Effect::ConfigureWildcard(w) if w.wildcards == [joker(0)] => {
+                // Only the held wind joker can represent East.
+                w.constraint = WildcardConstraint::SuitedOnly;
+            }
+            Effect::AcceptShape(shape) => {
+                *shape =
+                    HandPattern::AnyOf(vec![shape.clone(), HandPattern::Custom("zi_shun".into())]);
+            }
+            _ => {}
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let mut hand = tiles("123456", "", "");
+    hand.extend([TileKind::Wind(Wind::East); 4]);
+    hand.extend([
+        TileKind::Dragon(Dragon::Red),
+        TileKind::Dragon(Dragon::Green),
+        joker(6),
+    ]);
+    // Three East form a pung, the fourth pairs with slot 6, and White
+    // completes the three natural dragons without spending that joker.
+    check_wait(&r, hand, &[], TileKind::Dragon(Dragon::White));
+}
