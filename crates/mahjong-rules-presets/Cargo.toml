@@ -1,0 +1,10 @@
+[package]
+name = "mahjong-rules-presets"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+mahjong-types.workspace = true
+mahjong-rules-core.workspace = true

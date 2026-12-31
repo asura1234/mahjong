@@ -1,0 +1,16 @@
+[package]
+name = "mahjong-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dev-dependencies]
+mahjong-types.workspace = true
+mahjong-rules-core.workspace = true
+mahjong-rules-presets.workspace = true
+mahjong-core.workspace = true
+mahjong-bots.workspace = true
+mahjong-runner.workspace = true
+serde.workspace = true
+serde_json.workspace = true
