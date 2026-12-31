@@ -79,60 +79,61 @@ fn header(data: &[u8], n: u64, seat: bool) -> ResultOf<()> {
     }
     Ok(())
 }
+fn engine_version(recorded: &str) -> ResultOf<()> {
+    if recorded != VERSION {
+        return Err(IncompatibleEngine {
+            recorded: recorded.into(),
+            expected: VERSION.into(),
+        });
+    }
+    Ok(())
+}
 fn verify(record: &FullRecord) -> ResultOf<Game> {
     let m = &record.meta;
     if m.view != RecordView::Full {
         return Err(WrongView);
     }
     version(m.format_version)?;
-    let game = Game::replay(record, m.resume_point).map_err(|_| BrokenSequence)?;
-    // Verify inactive continuations too. They remain usable for subsequent
-    // rewinds, even if the current cursor predates the last durable event.
-    for e in record.events.iter().rev().take(1).chain(
-        record
-            .events
-            .windows(2)
-            .filter(|pair| pair[0].branch != pair[1].branch)
-            .map(|pair| &pair[0]),
-    ) {
-        if e.sequence != m.resume_point.sequence {
-            Game::replay(
-                record,
-                ReplayPoint {
-                    hand: e.hand,
-                    branch: e.branch,
-                    sequence: e.sequence,
-                },
-            )
-            .map_err(|_| BrokenSequence)?;
-        }
-    }
-    Ok(game)
+    engine_version(&m.engine_version)?;
+    Game::replay(record, m.resume_point).map_err(|_| BrokenSequence)
 }
 fn seat_check(r: &SeatRecord) -> ResultOf<()> {
     version(r.format_version)?;
+    engine_version(&r.engine_version)?;
     let count = r.ruleset.seat_count();
-    if r.engine_version != VERSION
-        || !count.contains(r.seat)
+    let Some((opening, later)) = r.events.split_at_checked(count.as_usize()) else {
+        return Err(InvalidLine(1));
+    };
+    let Some(VisibleEvent::OwnDeal(hand)) = opening.first() else {
+        return Err(InvalidLine(1));
+    };
+    if !count.contains(r.seat)
         || r.seats.len() != count.as_usize()
         || !count.seats().all(|p| r.seats.iter().any(|v| v.seat == p))
-        || !matches!(r.events.first(), Some(VisibleEvent::OwnDeal(_)))
+        || hand.is_empty()
+        || hand.iter().any(|t| t.handle.0 >> 24 != u32::from(r.seat.0))
+        || !count.seats().filter(|&p| p != r.seat).all(|p| {
+            opening
+                .iter()
+                .any(|e| matches!(e, VisibleEvent::PublicDeal {seat, ..} if *seat == p))
+        })
+        || later.iter().any(|e| {
+            matches!(
+                e,
+                VisibleEvent::OwnDeal(_) | VisibleEvent::PublicDeal { .. }
+            )
+        })
     {
         return Err(InvalidLine(1));
     }
     Ok(())
 }
-fn position_check(start: &SavedPosition) -> ResultOf<()> {
+fn checked_position(mut start: SavedPosition) -> ResultOf<SavedPosition> {
     version(start.snapshot.format_version)?;
-    if start.at != start.snapshot.cursor
-        || start.source.game_id != start.snapshot.game_id
-        || start.snapshot.pending_window.is_none()
-    {
-        return Err(InvalidPosition);
-    }
-    Game::restore(start.snapshot.clone())
-        .map(|_| ())
-        .map_err(|_| InvalidPosition)
+    engine_version(&start.snapshot.engine_version)?;
+    let game = Game::training_start(&start).map_err(|_| InvalidPosition)?;
+    start.snapshot = game.snapshot();
+    Ok(start)
 }
 impl ReplayJsonl {
     pub fn write_events(out: &mut impl Write, events: &[Event]) -> ResultOf<()> {
@@ -146,6 +147,7 @@ impl ReplayJsonl {
             return Err(WrongView);
         }
         version(meta.format_version)?;
+        engine_version(&meta.engine_version)?;
         let mut events = vec![];
         for n in 1..=meta.last_durable_sequence.0 {
             let data = line(&mut src, n)?.ok_or(BrokenSequence)?;
@@ -203,6 +205,7 @@ impl ReplayJsonl {
         };
         header(&data, 1, false)?;
         let a: Archive = parse(&data, 1)?;
+        engine_version(&a.engine_version)?;
         let ruleset = catalog
             .get(&a.ruleset)
             .filter(|r| ArchiveCatalog::key_for(r) == a.ruleset)
@@ -263,8 +266,7 @@ impl ReplayJsonl {
         Ok(Some(record))
     }
     pub fn write_position(out: &mut impl Write, start: &SavedPosition) -> ResultOf<()> {
-        position_check(start)?;
-        write(out, start)
+        write(out, &checked_position(start.clone())?)
     }
     pub fn read_position(src: &mut impl BufRead) -> ResultOf<Option<SavedPosition>> {
         let Some(data) = line(src, 1)? else {
@@ -272,7 +274,6 @@ impl ReplayJsonl {
         };
         header(&data, 1, false)?;
         let start = parse(&data, 1)?;
-        position_check(&start)?;
-        Ok(Some(start))
+        checked_position(start).map(Some)
     }
 }

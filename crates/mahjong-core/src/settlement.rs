@@ -3,7 +3,7 @@ use crate::{
     claims::Window,
     game::{Game, ResultOf, Tile},
 };
-use mahjong_rules_core::{compute_win_transfers, score_win};
+use mahjong_rules_core::{horse_hits, quote_with_marker, score_win};
 use mahjong_types::*;
 use std::collections::{BTreeMap, BTreeSet};
 use Account::{DepositPool, Seat};
@@ -16,6 +16,8 @@ pub(crate) struct Ledger {
     pool_beans: ExactRatio,
     paid: Vec<Transfer>,
     jing: BTreeMap<SeatId, Vec<(PhysicalTileId, i128, Option<SeatId>)>>,
+    jj_credits: SeatMap<u8>,
+    reversible_chi: Option<(SeatId, SeatId, TileKind, CallPayment)>,
     // Only undisposed receipts are refundable.
     receipts: BTreeMap<EventId, Vec<Transfer>>,
 }
@@ -28,6 +30,8 @@ impl Ledger {
             pool_beans: ExactRatio::ZERO,
             paid: vec![],
             jing: BTreeMap::new(),
+            jj_credits: n.seats().map(|p| (p, 0)).collect(),
+            reversible_chi: None,
             receipts: BTreeMap::new(),
         }
     }
@@ -98,6 +102,16 @@ impl Game {
         native: NativeAmount,
         reason: PaymentReason,
     ) -> ResultOf<()> {
+        self.pay_linked(from, to, native, reason, None)
+    }
+    fn pay_linked(
+        &mut self,
+        from: Account,
+        to: Account,
+        native: NativeAmount,
+        reason: PaymentReason,
+        link: Option<EventId>,
+    ) -> ResultOf<()> {
         if native.is_zero() {
             return Ok(());
         }
@@ -107,6 +121,7 @@ impl Game {
             .checked_mul(ExactRatio::from_int(native.0))
             .map_err(|_| EngineError::InvalidConfig)?;
         self.post(Transfer {
+            kong_event_id: link,
             from,
             to,
             native: native.into(),
@@ -121,6 +136,7 @@ impl Game {
         native: ExactRatio,
         beans: ExactRatio,
         reason: PaymentReason,
+        link: Option<EventId>,
     ) -> ResultOf<()> {
         if to.is_empty() {
             return Ok(());
@@ -134,6 +150,7 @@ impl Game {
             .map_err(|_| EngineError::InvalidConfig)?;
         for &recipient in to {
             self.post(Transfer {
+                kong_event_id: link,
                 from,
                 to: recipient,
                 native: points,
@@ -207,6 +224,7 @@ impl Game {
             native,
             beans,
             PaymentReason::Violation(plan.code),
+            None,
         )
     }
     pub(crate) fn deposit(
@@ -295,11 +313,45 @@ impl Game {
     }
     pub(crate) fn gold_win_input(&self, p: SeatId) -> Option<WinInput> {
         let marker = self.s.wall.reserved(0)?;
-        Some(WinInput {
-            hand: self.completed(p, marker.1, None),
-            source: WinSource::Other(WinOrigin::OpeningWin),
-            context: self.context(p),
+        let held = self.seat(p).hand.iter().filter(|t| t.2 == marker.1).count();
+        let (k, skip) = if held == 3 {
+            let &(_, h, k) = self.seat(p).hand.iter().find(|t| t.2 != marker.1)?;
+            (k, Some(h))
+        } else {
+            if p == self.dealer {
+                return None;
+            }
+            (marker.1, None)
+        };
+        Some(self.scoring_input(p, WinSource::Other(WinOrigin::OpeningWin), k, skip))
+    }
+    pub(crate) fn red_opening(&self) -> bool {
+        self.rules.payments.settlement_rules.iter().any(|r| {
+            matches!(
+                r,
+                SettlementRule::OpeningHandBonus {
+                    ends_hand: true,
+                    ..
+                }
+            )
         })
+    }
+    pub(crate) fn terminal_reds(&mut self, p: SeatId) -> ResultOf<bool> {
+        if !self.red_opening() {
+            return Ok(false);
+        }
+        let red = TileKind::Dragon(Dragon::Red);
+        let mut reds = self.seat(p).hand.iter().filter(|t| t.2 == red);
+        let Some(h) = reds.nth(3).map(|t| t.1) else {
+            return Ok(false);
+        };
+        let (draw, cause) = self.s.last_draw.ok_or(EngineError::InvalidRecord)?;
+        let input = self.scoring_input(p, WinSource::SelfDraw { draw, cause }, red, Some(h));
+        self.book_wins(vec![input])?;
+        let tile = self.take(p, h)?;
+        self.keep_win_tile(&[p], tile);
+        self.after_wins(p, &[p])?;
+        Ok(true)
     }
     pub(crate) fn pay_opening(&mut self, p: SeatId) -> ResultOf<()> {
         if self.rules.id.as_str() == "fuzhou" {
@@ -336,6 +388,7 @@ impl Game {
         for rule in self.rules.payments.settlement_rules.clone() {
             if let SettlementRule::OpeningHandBonus {
                 native_per_opponent,
+                ..
             } = rule
             {
                 for q in self.ordered(p) {
@@ -382,6 +435,72 @@ impl Game {
         }
         Ok(())
     }
+    fn jj(&self) -> Option<DazhongJjSpec> {
+        self.rules
+            .payments
+            .settlement_rules
+            .iter()
+            .find_map(|r| match r {
+                SettlementRule::DazhongJj(spec) => Some(*spec),
+                _ => None,
+            })
+    }
+    fn jj_credit(&mut self, p: SeatId, fee: CallPayment) {
+        let credits = self.s.ledger.jj_credits.get_mut(p).unwrap();
+        *credits = credits.saturating_add(fee.flip_credits);
+    }
+    pub(crate) fn jj_declare(&mut self, p: SeatId) -> ResultOf<()> {
+        if let Some(spec) = self.jj() {
+            self.jj_credit(p, spec.bao_ting);
+            for q in self.ordered(p) {
+                self.pay(
+                    Seat(q),
+                    Seat(p),
+                    spec.bao_ting.native,
+                    PaymentReason::Other("bao_ting".into()),
+                )?;
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn jj_meld(
+        &mut self,
+        p: SeatId,
+        from: SeatId,
+        kind: MeldKind,
+        face: TileKind,
+    ) -> ResultOf<()> {
+        let Some(spec) = self.jj() else { return Ok(()) };
+        let (fee, reason) = if kind == MeldKind::Chi {
+            if spec.reverse_same_face_chi {
+                self.s.ledger.reversible_chi = Some((p, from, face, spec.chi));
+            }
+            (spec.chi, "chi")
+        } else {
+            (spec.pong, "pong")
+        };
+        self.jj_credit(p, fee);
+        self.pay(
+            Seat(from),
+            Seat(p),
+            fee.native,
+            PaymentReason::Other(reason.into()),
+        )
+    }
+    pub(crate) fn reverse_chi(&mut self, p: SeatId, kind: TileKind) -> ResultOf<()> {
+        if let Some((caller, from, face, fee)) = self.s.ledger.reversible_chi.take() {
+            if caller == p && face.base_kind() == kind.base_kind() {
+                *self.s.ledger.jj_credits.get_mut(p).unwrap() -= fee.flip_credits;
+                self.pay(
+                    Seat(p),
+                    Seat(from),
+                    fee.native,
+                    PaymentReason::Other("chi_reversal".into()),
+                )?;
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn pay_kong(
         &mut self,
         p: SeatId,
@@ -389,23 +508,49 @@ impl Game {
         k: MeldKind,
         from: Option<SeatId>,
     ) -> ResultOf<()> {
-        if !self
-            .rules
-            .payments
-            .kong_rules
-            .contains(&KongPaymentRule::PayImmediate)
-        {
-            return Ok(());
-        }
-        let begin = self.s.ledger.paid.len();
-        let n = if matches!(k, MeldKind::OpenKong | MeldKind::ConcealedKong) {
-            2
+        let amount = if let Some(spec) = self.jj() {
+            let fee = match k {
+                MeldKind::OpenKong => spec.open_kong,
+                MeldKind::AddedKong => spec.added_kong,
+                MeldKind::ConcealedKong => spec.concealed_kong,
+                _ => return Ok(()),
+            };
+            self.jj_credit(p, fee);
+            fee.native
         } else {
-            1
+            if !self
+                .rules
+                .payments
+                .kong_rules
+                .contains(&KongPaymentRule::PayImmediate)
+            {
+                return Ok(());
+            }
+            let (direct, added, concealed) = self
+                .rules
+                .payments
+                .settlement_rules
+                .iter()
+                .find_map(|r| match r {
+                    SettlementRule::KongTariffs {
+                        open_supplier,
+                        added_each,
+                        concealed_each,
+                    } => Some((*open_supplier, *added_each, *concealed_each)),
+                    _ => None,
+                })
+                .unwrap_or((NativeAmount(2), NativeAmount(1), NativeAmount(2)));
+            match k {
+                MeldKind::OpenKong => direct,
+                MeldKind::ConcealedKong => concealed,
+                MeldKind::AddedKong => added,
+                _ => return Ok(()),
+            }
         };
+        let begin = self.s.ledger.paid.len();
         for q in self.ordered(p) {
             if k != MeldKind::OpenKong || from == Some(q) {
-                self.pay(Seat(q), Seat(p), NativeAmount(n), PaymentReason::Kong(k))?;
+                self.pay_linked(Seat(q), Seat(p), amount, PaymentReason::Kong(k), Some(id))?;
             }
         }
         self.s
@@ -430,18 +575,12 @@ impl Game {
         if rules
             .kong_rules
             .contains(&KongPaymentRule::CancelOnGangShangPao)
-            || rules
-                .settlement_rules
-                .contains(&SettlementRule::CancelGangOnGangShangPao)
         {
             return self.reverse_kong(id);
         }
         if rules
             .kong_rules
             .contains(&KongPaymentRule::TransferToWinners)
-            || rules
-                .settlement_rules
-                .contains(&SettlementRule::HuJiaoZhuanYi)
         {
             if let Some(receipts) = self.s.ledger.receipts.remove(&id) {
                 if let Some(first) = receipts.first() {
@@ -452,6 +591,7 @@ impl Game {
                         receipts.iter().map(|t| t.native).sum(),
                         receipts.iter().map(|t| t.beans).sum(),
                         PaymentReason::KongTransfer,
+                        Some(id),
                     )?;
                 }
             }
@@ -478,7 +618,31 @@ impl Game {
         } else {
             self.s.linked
         };
+        let seat = self.seat(p);
+        let EventKind::HandStarted(deal) = &self.events[0].kind else {
+            unreachable!()
+        };
+        let mut declared = seat.restrictions.declared.clone();
+        if seat.discards.first().is_some_and(|d| d.riichi_declaration)
+            && self.s.double_riichi.contains(&p)
+        {
+            for d in &mut declared {
+                if *d == DeclarationKind::Riichi {
+                    *d = DeclarationKind::DoubleRiichi;
+                }
+            }
+        }
         ScoringContext {
+            ippatsu_eligible: self.s.ippatsu.contains(&p),
+            dealer_opening_hand: false,
+            first_uninterrupted_draw: false,
+            direct_kong_supplier: None,
+            visible_copies_of_winning_tile: 0,
+            wait_count: 0,
+            nine_gates_true_wait: false,
+            drawable_tiles_remaining: Some(self.remaining()),
+            dealer_streak: deal.dealer_streak,
+            honba: deal.honba,
             winner: p,
             dealer: self.dealer,
             active_seats: self.active(),
@@ -486,7 +650,7 @@ impl Game {
             seat_wind: Wind::ALL[p.offset_from(self.dealer, n) as usize],
             round_wind: Wind::East,
             missing_suit: self.seat(p).restrictions.missing_suit,
-            declared: self.seat(p).restrictions.declared.clone(),
+            declared,
             is_last_wall_tile: self.remaining() == 0,
             is_last_discard: self.remaining() == 0 && self.s.phase == Phase::DiscardClaims,
             first_discard_after_kong: link.is_some()
@@ -529,7 +693,177 @@ impl Game {
                 .collect(),
         }
     }
+    fn marker(&self, p: SeatId) -> Option<TileKind> {
+        if self.rules.id.as_str() == "harbin" {
+            return self
+                .seat(p)
+                .restrictions
+                .riichi_locked
+                .then(|| self.s.wall.reserved(0).map(|t| t.1))
+                .flatten();
+        }
+        self.s.public_indicators.first().copied()
+    }
+    pub(crate) fn score(&self, input: &WinInput) -> Result<WinScore, ScoreError> {
+        quote_with_marker(&self.rules, input, self.marker(input.context.winner)).map(|v| v.0)
+    }
+    pub(crate) fn scoring_input(
+        &self,
+        p: SeatId,
+        source: WinSource,
+        k: TileKind,
+        skip: Option<SeatTileId>,
+    ) -> WinInput {
+        let hand = self.completed(p, k, skip);
+        let mut context = self.context(p);
+        let seat = self.seat(p);
+        if !self.s.interrupted {
+            match source {
+                WinSource::SelfDraw { .. } if seat.discards.is_empty() => {
+                    context.dealer_opening_hand = p == self.dealer && self.s.last_discard.is_none();
+                    context.first_uninterrupted_draw = p != self.dealer;
+                }
+                WinSource::Discard { from, .. }
+                    if from == self.dealer && self.seat(from).discards.len() == 1 =>
+                {
+                    context.dealer_opening_hand = true
+                }
+                _ => {}
+            }
+        }
+        if let WinSource::SelfDraw {
+            cause: DrawCause::KongReplacement(id),
+            ..
+        } = source
+        {
+            if context.linked_kong_event == Some(id) {
+                if let EventKind::KongCompleted(kong) = &self.events[id.0 as usize - 1].kind {
+                    if kong.kind == MeldKind::OpenKong && kong.seat == p {
+                        context.direct_kong_supplier = kong.from;
+                    }
+                }
+            }
+        }
+        let face = k.base_kind();
+        let mut public = 0;
+        for other in &self.s.seats {
+            public += other
+                .discards
+                .iter()
+                .filter(|d| !d.claimed && d.tile.base_kind() == face)
+                .count();
+            public += other
+                .melds
+                .iter()
+                .filter(|m| !m.concealed || self.rules.actions.priority.concealed_kong_visible)
+                .flat_map(|m| &m.tiles)
+                .filter(|t| t.base_kind() == face)
+                .count();
+        }
+        if let Some(o) = self
+            .s
+            .window
+            .offer
+            .filter(|_| matches!(source, WinSource::Discard { .. }))
+        {
+            if self
+                .seat(o.from)
+                .discards
+                .last()
+                .is_some_and(|d| !d.claimed)
+            {
+                public = public.saturating_sub(1);
+            }
+        }
+        context.visible_copies_of_winning_tile = public as u8;
+        context.nine_gates_true_wait = hand.concealed.len() == 13
+            && hand.melds.is_empty()
+            && hand
+                .concealed
+                .iter()
+                .all(|t| t.is_suited() && t.suit() == k.suit())
+            && (1..=9).all(|r| {
+                hand.concealed
+                    .iter()
+                    .filter(|t| t.rank() == Some(r))
+                    .count()
+                    == if r == 1 || r == 9 { 3 } else { 1 }
+            });
+        if context
+            .declared
+            .iter()
+            .any(|d| matches!(d, DeclarationKind::Riichi | DeclarationKind::DoubleRiichi))
+        {
+            context.ura_dora_indicators = self
+                .s
+                .wall
+                .clone()
+                .reveal_ura_dora()
+                .iter()
+                .map(|t| t.1)
+                .collect();
+        }
+        // Only completed shapes need a wait query. Zero delegates to the
+        // scorer for special shapes outside the ordinary structural wait.
+        if !context.missing_suit.is_some_and(|s| {
+            k.suit() == Some(s) || hand.concealed.iter().any(|t| t.suit() == Some(s))
+        }) && !mahjong_rules_core::find_decompositions_with_wildcards(
+            &self.rules,
+            &hand.concealed,
+            k,
+            &hand.melds,
+            &hand.flowers,
+            &context.wildcards,
+        )
+        .is_empty()
+        {
+            context.wait_count = self
+                .waits(p, skip)
+                .into_iter()
+                .map(TileKind::base_kind)
+                .collect::<BTreeSet<_>>()
+                .len() as u8;
+        }
+        WinInput {
+            hand,
+            source,
+            context,
+        }
+    }
     pub(crate) fn win_input(&self, p: SeatId, flower: bool) -> Option<WinInput> {
+        if flower {
+            if let Some(o) = self.s.flower_offer {
+                let source = if o.owner == p {
+                    WinSource::Other(WinOrigin::FlowerWin)
+                } else {
+                    WinSource::Discard {
+                        discard: o.event,
+                        from: o.owner,
+                    }
+                };
+                return Some(self.scoring_input(p, source, o.face, None));
+            }
+            if self.s.phase == Phase::Draw && self.s.deferred_seven.contains(&p) {
+                let k = self.s.bonuses[p.index()].last()?.1;
+                return Some(self.scoring_input(
+                    p,
+                    WinSource::Other(WinOrigin::FlowerWin),
+                    k,
+                    None,
+                ));
+            }
+            let h = self.seat(p).drawn?;
+            let k = self
+                .seat(p)
+                .hand
+                .iter()
+                .find(|t| t.1 == h && t.2.is_flower())?
+                .2;
+            let mut input =
+                self.scoring_input(p, WinSource::Other(WinOrigin::FlowerWin), k, Some(h));
+            input.hand.flowers.push(k);
+            return Some(input);
+        }
         let (source, k, skip) = if let Some(o) = self.s.window.offer {
             let source = if self.s.phase == Phase::RobKong {
                 WinSource::RobKong {
@@ -547,26 +881,38 @@ impl Game {
             let h = self.seat(p).drawn?;
             let k = self.seat(p).hand.iter().find(|t| t.1 == h)?.2;
             let (draw, cause) = self.s.last_draw?;
-            let source = if flower {
-                WinSource::Other(WinOrigin::FlowerWin)
-            } else {
-                WinSource::SelfDraw { draw, cause }
-            };
-            (source, k, Some(h))
+            (WinSource::SelfDraw { draw, cause }, k, Some(h))
         };
-        let mut hand = self.completed(p, k, skip);
-        if flower && k.is_flower() {
-            hand.flowers.push(k);
-        }
-        Some(WinInput {
-            hand,
-            source,
-            context: self.context(p),
-        })
+        Some(self.scoring_input(p, source, k, skip))
     }
     pub(crate) fn book_wins(&mut self, inputs: Vec<WinInput>) -> ResultOf<()> {
         let mut flips = vec![];
-        for spec in self.s.wall.procedure().post_win_flips.clone() {
+        let mut specs = self.s.wall.procedure().post_win_flips.clone();
+        if let Some(spec) = self.jj() {
+            if let [input] = inputs.as_slice() {
+                let credits = *self.s.ledger.jj_credits.get(input.context.winner).unwrap();
+                specs.push(PostWinFlipSpec {
+                    label: "zhong_pai".into(),
+                    count: spec.base_flips.saturating_add(credits).min(spec.max_flips),
+                    from_tail: true,
+                    rule: PostWinFlipRule::MaiMa,
+                });
+            }
+        }
+        if self.s.phase == Phase::Setup
+            && self.rules.payments.settlement_rules.iter().any(|r| {
+                matches!(
+                    r,
+                    SettlementRule::OpeningHandBonus {
+                        apply_birds: false,
+                        ..
+                    }
+                )
+            })
+        {
+            specs.clear();
+        }
+        for spec in specs {
             let tiles = self.s.wall.flip_post_win(&spec);
             if !tiles.is_empty() {
                 flips.extend(tiles.iter().map(|t| t.1));
@@ -581,12 +927,6 @@ impl Game {
             .first()
             .filter(|i| i.context.first_discard_after_kong)
             .and_then(|i| i.context.linked_kong_event);
-        let mut scoring = self.rules.clone();
-        // Animal pairs have already been credited when the second tile appeared.
-        scoring
-            .payments
-            .settlement_rules
-            .retain(|r| !matches!(r, SettlementRule::AnimalPairBonus { .. }));
         for mut input in inputs {
             let p = input.context.winner;
             if input
@@ -599,28 +939,35 @@ impl Game {
                     self.s.wall.reveal_ura_dora().iter().map(|t| t.1).collect();
             }
             input.context.post_win_flips = flips.clone();
-            let mut score =
-                score_win(&scoring, &input).map_err(|_| EngineError::InvalidArgument)?;
-            let mut transfers = compute_win_transfers(&scoring, &input, &score);
-            if scoring.setup.require_missing_suit
-                && matches!(
-                    input.source,
-                    WinSource::SelfDraw {
-                        cause: DrawCause::KongReplacement(_),
+            let (score, transfers) = quote_with_marker(&self.rules, &input, self.marker(p))
+                .map_err(|_| EngineError::InvalidArgument)?;
+            if let Some(count) = self
+                .rules
+                .payments
+                .settlement_rules
+                .iter()
+                .find_map(|r| match r {
+                    SettlementRule::MaMultiplier {
+                        multiply_kongs: true,
+                        count,
                         ..
-                    }
-                )
+                    } => Some(*count),
+                    _ => None,
+                })
             {
-                if let Some(t) = self
-                    .s
-                    .linked
-                    .and_then(|id| self.s.ledger.receipts.get(&id))
-                    .and_then(|v| v.first())
-                    .filter(|t| t.reason == PaymentReason::Kong(MeldKind::OpenKong))
-                {
-                    transfers.retain(|x| x.from == t.from);
-                    score.native_gain = tally(&transfers)?;
-                    score.gold_beans = transfers.iter().map(|t| t.beans).sum();
+                let hits = horse_hits(&input.context, count);
+                if hits > 0 {
+                    for mut receipt in std::mem::take(&mut self.s.ledger.receipts)
+                        .into_values()
+                        .flatten()
+                    {
+                        receipt.native = receipt
+                            .native
+                            .checked_mul(ExactRatio::from_int(hits))
+                            .map_err(|_| EngineError::InvalidConfig)?;
+                        receipt.beans = self.rules.native_to_beans(receipt.native);
+                        self.post(receipt)?;
+                    }
                 }
             }
             if score.native_gain != tally(&transfers)?
@@ -672,18 +1019,29 @@ impl Game {
             .win_input(p, flower)
             .ok_or(EngineError::InvalidArgument)?;
         self.book_wins(vec![input])?;
-        let tile = self.take(p, self.seat(p).drawn.ok_or(EngineError::InvalidArgument)?)?;
-        self.keep_win_tile(&[p], tile);
+        if !flower || self.s.flower_offer.is_none() && self.seat(p).drawn.is_some() {
+            let tile = self.take(p, self.seat(p).drawn.ok_or(EngineError::InvalidArgument)?)?;
+            self.keep_win_tile(&[p], tile);
+        }
+        self.s.flower_offer = None;
         self.after_wins(p, &[p])
     }
-    pub(crate) fn after_wins(&mut self, from: SeatId, wins: &[SeatId]) -> ResultOf<()> {
+    pub(crate) fn record_winners(&mut self, wins: &[SeatId]) {
         self.s.winners.extend(wins);
+        if matches!(
+            self.rules.continuation.continuation,
+            ContinuationMode::XueZhanDaoDi { .. }
+        ) {
+            for &p in wins {
+                self.seat_mut(p).active = false;
+            }
+        }
+    }
+    pub(crate) fn after_wins(&mut self, from: SeatId, wins: &[SeatId]) -> ResultOf<()> {
+        self.record_winners(wins);
         match self.rules.continuation.continuation {
             ContinuationMode::EndOnFirstWin => return self.finish(SettlementReason::FirstWin),
             ContinuationMode::XueZhanDaoDi { stop_at_winners } => {
-                for &p in wins {
-                    self.seat_mut(p).active = false;
-                }
                 if self.s.winners.len() >= stop_at_winners as usize || self.active().len() <= 1 {
                     return self.finish(SettlementReason::TargetWinnersReached);
                 }
@@ -702,16 +1060,41 @@ impl Game {
             c.first_discard_after_kong = false;
             c.chained_kong = false;
         }
+        let kawuxing = self.rules.setup.tile_inventory == TileInventorySpec::Kaxing84;
+        let mut scoring = self.rules.clone();
+        if kawuxing {
+            scoring
+                .scoring
+                .patterns
+                .retain(|a| a.pattern.as_str() != "shu_kan");
+        }
         let mut scores = self.waits(p, None).into_iter().filter_map(|t| {
             let input = WinInput {
                 hand: self.completed(p, t, None),
                 context: c.clone(),
-                source: WinSource::Discard {
-                    discard: EventId(0),
-                    from: p.next(self.rules.seat_count()),
+                source: if kawuxing {
+                    WinSource::SelfDraw {
+                        draw: EventId(0),
+                        cause: DrawCause::Ordinary,
+                    }
+                } else {
+                    WinSource::Discard {
+                        discard: EventId(0),
+                        from: p.next(self.rules.seat_count()),
+                    }
                 },
             };
-            score_win(&self.rules, &input).ok().map(|s| s.native_gain)
+            score_win(&scoring, &input).ok().map(|s| {
+                if kawuxing {
+                    NativeAmount(if max {
+                        s.native_gain.0 / (c.active_seats.len() as i128 - 1)
+                    } else {
+                        1
+                    })
+                } else {
+                    s.native_gain
+                }
+            })
         });
         if max {
             scores.max()
@@ -794,13 +1177,20 @@ impl Game {
         let third = reason == SettlementReason::TargetWinnersReached && self.s.winners.len() >= 3;
         let rules = self.rules.payments.settlement_rules.clone();
         let n = self.rules.seat_count();
-        if reason == SettlementReason::WallExhausted && self.rules.id.as_str() == "hubei-kawuxing" {
+        if reason == SettlementReason::WallExhausted {
+            let fee = self
+                .rules
+                .actions
+                .declarations
+                .iter()
+                .find(|d| d.kind == DeclarationKind::LiangDao)
+                .map_or(NativeAmount::ZERO, |d| d.first_declarer_draw_fee);
             if let Some(p) = self.s.first_liang_dao {
                 for q in self.ordered(p) {
                     self.pay(
                         Seat(p),
                         Seat(q),
-                        NativeAmount(1),
+                        fee,
                         PaymentReason::Other("liang_dao".into()),
                     )?;
                 }
@@ -817,6 +1207,7 @@ impl Game {
                 .collect::<BTreeSet<_>>();
         for rule in &rules {
             if let SettlementRule::ChongGuan {
+                basis: ChongGuanBasis::RetainedJing,
                 threshold,
                 multiplier,
             } = rule
@@ -849,10 +1240,7 @@ impl Game {
             .rules
             .payments
             .kong_rules
-            .contains(&KongPaymentRule::RefundIfUnready)
-            || rules.contains(&SettlementRule::TuiGang {
-                refund_unready_kongs: true,
-            });
+            .contains(&KongPaymentRule::RefundIfUnready);
         let check = rules.iter().find_map(|r| {
             if let SettlementRule::ChaJiao {
                 use_max_eligible_hand,
@@ -885,7 +1273,12 @@ impl Game {
                         self.pay(Seat(p), Seat(q), v, PaymentReason::ChaJiao)?;
                     }
                 }
-                if refund {
+            }
+            if refund {
+                for p in n.seats().filter(|p| !ready.contains_key(*p)) {
+                    if self.s.winners.contains(&p) {
+                        continue;
+                    }
                     let ids = self
                         .s
                         .ledger

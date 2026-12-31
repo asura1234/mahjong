@@ -32,6 +32,7 @@ pub struct Wall {
     dice_rolls: Vec<DiceRoll>,
     /// Canonical ring tile index where the break occurred (`start_stack * 2`).
     break_index: usize,
+    protected_slot: Option<usize>,
     cursor: WallCursor,
     revealed_indicators: Vec<(PhysicalTileId, TileKind)>,
     revealed_ura_dora: Vec<(PhysicalTileId, TileKind)>,
@@ -133,6 +134,7 @@ impl Wall {
             wall_order,
             dice_rolls,
             break_index,
+            protected_slot: None,
             cursor,
             revealed_indicators: Vec::new(),
             revealed_ura_dora: Vec::new(),
@@ -146,7 +148,7 @@ impl Wall {
             && wall.procedure.dead_wall.dora_indicators > 0
         {
             for idx in 0..wall.procedure.dead_wall.dora_indicators {
-                if let Some(slot) = wall.dora_indicator_slot(idx) {
+                if let Some(slot) = wall.dora_indicator_slot(usize::from(idx)) {
                     wall.revealed_indicators.push(wall.wall_order[slot]);
                 }
             }
@@ -224,10 +226,16 @@ impl Wall {
     /// tiles in draw order. The deal event retains the original stack order.
     pub(crate) fn protect_stack(&mut self, stack: usize) -> Option<(PhysicalTileId, TileKind)> {
         let end = self.cursor.dead_wall_end;
-        let slot = end.checked_sub(stack * 2)?;
-        if stack == 0 || slot < self.cursor.head || end != self.cursor.tail + 1 {
+        let slot = end.checked_sub(stack.checked_mul(2)?)?
+            + usize::from(self.procedure.stack_order == StackReadOrder::LowerThenUpper);
+        if stack == 0
+            || slot < self.cursor.head
+            || end != self.cursor.tail + 1
+            || self.protected_slot.is_some()
+        {
             return None;
         }
+        self.protected_slot = Some(slot);
         self.wall_order[slot..end].rotate_left(1);
         self.reserved(0)
     }
@@ -276,6 +284,12 @@ impl Wall {
         }
         let total_stacks = total_tiles / 2;
         let start_stack = self.break_index / 2;
+        // Undo precisely the rotation made by protect_stack.
+        let draw_idx = match self.protected_slot {
+            Some(slot) if draw_idx == total_tiles - 1 => slot,
+            Some(slot) if draw_idx >= slot => draw_idx + 1,
+            _ => draw_idx,
+        };
         let step = draw_idx / 2;
         let ring_stack = match self.procedure.draw_direction {
             DrawWalkDirection::Clockwise => (start_stack + step) % total_stacks,
@@ -363,7 +377,8 @@ impl Wall {
         if self.kan_doras_revealed >= self.procedure.dead_wall.kan_dora_indicators {
             return None;
         }
-        let indicator_index = self.procedure.dead_wall.dora_indicators + self.kan_doras_revealed;
+        let indicator_index = usize::from(self.procedure.dead_wall.dora_indicators)
+            + usize::from(self.kan_doras_revealed);
         let slot = self.dora_indicator_slot(indicator_index)?;
         let tile = self.wall_order[slot];
         self.kan_doras_revealed += 1;
@@ -381,7 +396,10 @@ impl Wall {
         }
         let target_count = self.revealed_indicators.len();
         while self.revealed_ura_dora.len() < target_count {
-            let idx = self.revealed_ura_dora.len() as u8;
+            let mut idx = self.revealed_ura_dora.len();
+            if !self.procedure.dead_wall.reveal_first_indicator {
+                idx += usize::from(self.procedure.dead_wall.dora_indicators);
+            }
             match self.ura_dora_indicator_slot(idx) {
                 Some(slot) => self.revealed_ura_dora.push(self.wall_order[slot]),
                 None => break,
@@ -433,6 +451,7 @@ impl Wall {
             wall_order: self.wall_order.clone(),
             dice_rolls: self.dice_rolls.clone(),
             break_index: self.break_index,
+            protected_slot: self.protected_slot,
             cursor: self.cursor.clone(),
             revealed_indicators: self.revealed_indicators.clone(),
             revealed_ura_dora: self.revealed_ura_dora.clone(),
@@ -446,14 +465,11 @@ impl Wall {
         if total_tiles == 0 || !total_tiles.is_multiple_of(2) {
             return Err(EngineError::InvalidRecord);
         }
-        let expected_tiles: usize = procedure.seat_stacks.iter().map(|&s| s as usize * 2).sum();
-        if expected_tiles != total_tiles {
-            return Err(EngineError::InvalidRecord);
-        }
+        validate_procedure_and_tiles(&procedure, &snap.wall_order, SeatId::EAST)
+            .map_err(|_| EngineError::InvalidRecord)?;
         if snap.break_index >= total_tiles || !snap.break_index.is_multiple_of(2) {
             return Err(EngineError::InvalidRecord);
         }
-        check_unique_physical_ids(&snap.wall_order).map_err(|_| EngineError::InvalidRecord)?;
 
         let c = &snap.cursor;
         if c.head > c.tail
@@ -465,18 +481,52 @@ impl Wall {
             return Err(EngineError::InvalidRecord);
         }
 
-        let initial_dora = if procedure.dead_wall.reveal_first_indicator {
-            procedure.dead_wall.dora_indicators as usize
+        let dead = &procedure.dead_wall;
+        if procedure.replacement_origin == ReplacementOrigin::DeadWallTail
+            || dead.dora_indicators > 0
+            || dead.kan_dora_indicators > 0
+        {
+            let shifted = if dead.shift_live_boundary_on_kan
+                && procedure.replacement_origin == ReplacementOrigin::DeadWallTail
+            {
+                usize::from(c.replacements_drawn)
+            } else {
+                0
+            };
+            if c.dead_wall_end != total_tiles
+                || c.dead_wall_start + usize::from(dead.reserved_tiles) + shifted != total_tiles
+            {
+                return Err(EngineError::InvalidRecord);
+            }
+        }
+        if let Some(slot) = snap.protected_slot {
+            if dead.reserved_tiles != 1
+                || c.dead_wall_end != total_tiles
+                || slot >= total_tiles
+                || slot % 2 != usize::from(procedure.stack_order == StackReadOrder::LowerThenUpper)
+            {
+                return Err(EngineError::InvalidRecord);
+            }
+        }
+        let initial_dora = if dead.reveal_first_indicator {
+            usize::from(dead.dora_indicators)
         } else {
             0
         };
-        let kan_doras_revealed = snap.revealed_indicators.len().saturating_sub(initial_dora) as u8;
+        let kan_doras_revealed = snap
+            .revealed_indicators
+            .len()
+            .checked_sub(initial_dora)
+            .and_then(|n| u8::try_from(n).ok())
+            .filter(|&n| n <= dead.kan_dora_indicators)
+            .ok_or(EngineError::InvalidRecord)?;
 
         let mut wall = Self {
             procedure,
             wall_order: snap.wall_order,
             dice_rolls: snap.dice_rolls,
             break_index: snap.break_index,
+            protected_slot: snap.protected_slot,
             cursor: snap.cursor,
             revealed_indicators: snap.revealed_indicators,
             revealed_ura_dora: snap.revealed_ura_dora,
@@ -488,13 +538,27 @@ impl Wall {
         if wall.revealed_ura_dora.len() > wall.revealed_indicators.len()
             || (!wall.revealed_ura_dora.is_empty()
                 && wall.procedure.dead_wall.ura_dora_indicators == 0)
-            || wall.revealed_ura_dora.iter().enumerate().any(|(i, tile)| {
-                wall.ura_dora_indicator_slot(i as u8)
-                    .and_then(|slot| wall.wall_order.get(slot))
-                    != Some(tile)
-            })
         {
             return Err(EngineError::InvalidRecord);
+        }
+        for (i, tile) in wall.revealed_indicators.iter().enumerate() {
+            // Unrevealed initial slots are still reserved ahead of kan indicators.
+            let idx = if i < initial_dora {
+                i
+            } else {
+                usize::from(wall.procedure.dead_wall.dora_indicators) + i - initial_dora
+            };
+            let upper = wall
+                .dora_indicator_slot(idx)
+                .ok_or(EngineError::InvalidRecord)?;
+            if wall.wall_order[upper] != *tile
+                || wall
+                    .revealed_ura_dora
+                    .get(i)
+                    .is_some_and(|ura| wall.wall_order[upper ^ 1] != *ura)
+            {
+                return Err(EngineError::InvalidRecord);
+            }
         }
 
         // Reconstruct consumed dead-wall replacement slots if replacements were drawn from DeadWallTail.
@@ -574,13 +638,14 @@ impl Wall {
         if reserved < 2 {
             return None;
         }
-        let max_replacements = self.procedure.dead_wall.kan_dora_indicators.max(4) as usize;
+        let max_replacements = 4;
         let n = n as usize;
         if n >= max_replacements || n >= reserved {
             return None;
         }
         let stack_from_tail = n / 2;
-        let is_lower = n % 2 == 1;
+        let is_lower =
+            (n % 2 == 1) ^ (self.procedure.stack_order == StackReadOrder::LowerThenUpper);
         let stack_base = end.checked_sub((stack_from_tail + 1) * 2)?;
         let slot = if is_lower { stack_base + 1 } else { stack_base };
         if slot >= self.cursor.dead_wall_start && slot < end {
@@ -594,31 +659,17 @@ impl Wall {
     ///
     /// Placed immediately before the 2 rinshan stacks (3rd stack from dead-wall tail, moving
     /// inward toward the live wall).
-    fn dora_indicator_slot(&self, idx: u8) -> Option<usize> {
+    fn dora_indicator_slot(&self, idx: usize) -> Option<usize> {
         let end = self.cursor.dead_wall_end;
-        let reserved = self.procedure.dead_wall.reserved_tiles as usize;
-        let orig_dead_start = end.checked_sub(reserved)?;
-        // Reserve 2 stacks (4 tiles) for rinshan if reserved >= 6, otherwise 0 stacks.
-        let rinshan_stacks = if reserved >= 6 { 2 } else { 0 };
-        let stack_from_tail = rinshan_stacks + idx as usize;
-        let stack_base = end.checked_sub((stack_from_tail + 1) * 2)?;
-        if stack_base >= orig_dead_start && stack_base < end {
-            Some(stack_base)
-        } else {
-            None
-        }
+        let start = end.checked_sub(usize::from(self.procedure.dead_wall.reserved_tiles))?;
+        let base = end.checked_sub(4 + 2 * (idx + 1))?;
+        (base >= start).then_some(
+            base + usize::from(self.procedure.stack_order == StackReadOrder::LowerThenUpper),
+        )
     }
 
-    /// Index into `wall_order` for the `idx`-th (0-based) ura-dora indicator (lower tile directly
-    /// under the corresponding dora/kan-dora indicator).
-    fn ura_dora_indicator_slot(&self, idx: u8) -> Option<usize> {
-        let upper = self.dora_indicator_slot(idx)?;
-        let lower = upper + 1;
-        if lower < self.cursor.dead_wall_end {
-            Some(lower)
-        } else {
-            None
-        }
+    fn ura_dora_indicator_slot(&self, idx: usize) -> Option<usize> {
+        self.dora_indicator_slot(idx).map(|slot| slot ^ 1)
     }
 }
 
@@ -637,7 +688,13 @@ fn validate_procedure_and_tiles(
     if expected_tiles == 0 || expected_tiles != tiles.len() {
         return Err(EngineError::InvalidConfig);
     }
-    if procedure.dead_wall.reserved_tiles as usize > tiles.len() {
+    let dead = &procedure.dead_wall;
+    let pairs = usize::from(dead.dora_indicators) + usize::from(dead.kan_dora_indicators);
+    let reserve = usize::from(dead.reserved_tiles);
+    if reserve > tiles.len()
+        || (pairs > 0 && reserve < 4 + pairs * 2)
+        || dead.ura_dora_indicators > dead.dora_indicators
+    {
         return Err(EngineError::InvalidConfig);
     }
     check_unique_physical_ids(tiles)
@@ -709,11 +766,7 @@ fn compute_start_stack(
                 .ok_or(EngineError::InvalidConfig)?;
             Ok((base + skip_stacks as usize) % total_stacks)
         }
-        WallBreakPolicy::SichuanDice {
-            seat_count_rule,
-            skip_rule,
-        }
-        | WallBreakPolicy::StandardDiceSum {
+        WallBreakPolicy::StandardDiceSum {
             seat_count_rule,
             skip_rule,
         } => {
@@ -722,15 +775,15 @@ fn compute_start_stack(
             }
             let first_roll = &dice_rolls[0];
             let last_roll = &dice_rolls[dice_rolls.len() - 1];
-            let total_sum: u32 = dice_rolls.iter().map(|r| r.sum as u32).sum();
+            let total_sum: u32 = dice_rolls.iter().map(|r| r.sum() as u32).sum();
 
             let break_seat = match seat_count_rule {
                 SeatCountRule::FromDealerCounterClockwise => {
-                    let steps = first_roll.sum.saturating_sub(1) as usize;
+                    let steps = first_roll.sum().saturating_sub(1) as usize;
                     (dealer_idx + steps) % seat_count
                 }
                 SeatCountRule::FromDealerClockwise => {
-                    let steps = (first_roll.sum.saturating_sub(1) as usize) % seat_count;
+                    let steps = (first_roll.sum().saturating_sub(1) as usize) % seat_count;
                     (dealer_idx + seat_count - steps) % seat_count
                 }
                 SeatCountRule::FixedSeatOffset(off) => (dealer_idx + off as usize) % seat_count,
@@ -739,13 +792,13 @@ fn compute_start_stack(
             let seat_stack_len = procedure.seat_stacks[break_seat] as usize;
             let skip = match skip_rule {
                 StackSkipRule::MinDie => *last_roll
-                    .dice
+                    .dice()
                     .iter()
                     .min()
                     .ok_or(EngineError::InvalidConfig)?
                     as usize,
                 StackSkipRule::MaxDie => *last_roll
-                    .dice
+                    .dice()
                     .iter()
                     .max()
                     .ok_or(EngineError::InvalidConfig)?

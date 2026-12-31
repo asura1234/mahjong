@@ -5,33 +5,30 @@
 //! private restrictions, and concealed kongs) can never leak into any seat observation.
 
 use mahjong_types::{
-    Action, ArrangementMode, ArrangementView, ClaimSource, EngineError, Event, EventKind,
+    Action, ArrangementMode, ArrangementView, ClaimSource, EngineError, Event, EventId, EventKind,
     HandLayout, KongRecord, LayoutEdit, Meld, MeldKind, OfferedTile, OwnFact, Phase,
-    PhysicalTileId, ProjectionScope, PublicFact, PublicSeat, ResolvedRuleset, SeatCursor,
-    SeatDelta, SeatId, SeatMap, SeatSnapshot, SeatTileId, SeatView, TileRef, VisibleEvent,
-    VisibleLayout, VisibleMeld, VisibleMovement, VisibleSlot,
+    PhysicalTileId, ProjectionScope, PublicFact, PublicSeat, ResolvedRuleset, RevealedTile,
+    SeatCursor, SeatDelta, SeatId, SeatMap, SeatSnapshot, SeatTileId, SeatView, TileCounts,
+    TileKind, TileRef, VisibleEvent, VisibleLayout, VisibleMeld, VisibleMovement, VisibleSlot,
+    WinOrigin, WinSource,
 };
 
 /// Returns `true` if the ruleset explicitly exposes concealed-kong tile faces to opponents.
 ///
 /// Defaults to `false` so concealed kongs hide their faces (`None`) from opponents unless
 /// a ruleset explicitly enables disclosure.
-pub fn ruleset_exposes_concealed_kong(ruleset: &ResolvedRuleset) -> bool {
-    ruleset
-        .rules
-        .iter()
-        .any(|r| r.id.as_str().contains("expose_concealed_kong"))
+pub(crate) fn ruleset_exposes_concealed_kong(ruleset: &ResolvedRuleset) -> bool {
+    ruleset.actions.priority.concealed_kong_visible
 }
 
 /// Project one [`Meld`] into a [`VisibleMeld`] for `recipient`.
-pub fn project_visible_meld(
+fn project_visible_meld(
     meld: &Meld,
     owner: SeatId,
     recipient: SeatId,
     ruleset: &ResolvedRuleset,
 ) -> VisibleMeld {
     let hide_faces = meld.kind == MeldKind::ConcealedKong
-        && meld.concealed
         && owner != recipient
         && !ruleset_exposes_concealed_kong(ruleset);
 
@@ -50,7 +47,7 @@ pub fn project_visible_meld(
 }
 
 /// Project a [`KongRecord`] into a [`VisibleMeld`] for `recipient`.
-pub fn project_visible_kong(
+fn project_visible_kong(
     kong: &KongRecord,
     recipient: SeatId,
     ruleset: &ResolvedRuleset,
@@ -73,41 +70,12 @@ pub fn project_visible_kong(
     }
 }
 
-/// Project a single authoritative [`Event`] into its primary [`VisibleEvent`] for `recipient`,
-/// or `None` if the event is hidden from `recipient`.
-///
-/// `tile_resolver` maps `(recipient, PhysicalTileId)` to the recipient's opaque [`SeatTileId`].
-/// `movement_resolver` maps `(seat, &LayoutEdit)` to an opponent-safe [`VisibleMovement`]
-/// (or `None` when opponent movements are hidden).
-pub fn project_visible_event<F, M>(
-    event: &Event,
-    recipient: SeatId,
-    ruleset: &ResolvedRuleset,
-    tile_resolver: &mut F,
-    movement_resolver: &mut M,
-) -> Option<VisibleEvent>
-where
-    F: FnMut(SeatId, PhysicalTileId) -> Option<SeatTileId>,
-    M: FnMut(SeatId, &LayoutEdit) -> Option<VisibleMovement>,
-{
-    project_visible_events_for_event(
-        event,
-        recipient,
-        ruleset,
-        ArrangementMode::WithMoves,
-        tile_resolver,
-        movement_resolver,
-    )
-    .into_iter()
-    .next()
-}
-
 /// Project a single authoritative [`Event`] into zero or more [`VisibleEvent`]s for `recipient`,
 /// respecting `arrangement_mode` for opponent `Arranged` events.
 ///
 /// Note: `EventKind::HandStarted(Deal)` expands into `OwnDeal` for `recipient` plus one
 /// `PublicDeal { seat, count }` for each other seat.
-pub fn project_visible_events_for_event<F, M>(
+fn project_visible_events_for_event<F, M>(
     event: &Event,
     recipient: SeatId,
     ruleset: &ResolvedRuleset,
@@ -142,8 +110,12 @@ where
             out
         }
 
-        EventKind::BranchStarted(_) | EventKind::PostWinFlipped(_) | EventKind::GameEnded(_) => {
-            Vec::new()
+        EventKind::BranchStarted(_) | EventKind::GameEnded(_) => Vec::new(),
+        EventKind::PostWinFlipped(batch) => {
+            vec![VisibleEvent::Public(PublicFact::PostWinFlipped {
+                label: batch.label.clone(),
+                tiles: batch.tiles.iter().map(|t| t.1).collect(),
+            })]
         }
 
         EventKind::Attempted(action) => {
@@ -241,7 +213,9 @@ where
         }
 
         EventKind::Melded(meld) => {
-            let owner = event.cause.as_ref().map(|k| k.seat).unwrap_or(SeatId::EAST);
+            let Some(owner) = event.cause.as_ref().map(|key| key.seat) else {
+                return Vec::new();
+            };
             let visible_meld = project_visible_meld(meld, owner, recipient, ruleset);
             vec![VisibleEvent::Public(PublicFact::Melded {
                 seat: owner,
@@ -261,20 +235,167 @@ where
             })]
         }
 
+        EventKind::KongCandidates {
+            seat, candidates, ..
+        } => {
+            vec![VisibleEvent::Public(PublicFact::KongCandidates {
+                seat: *seat,
+                candidates: candidates.map(|(_, tile)| tile),
+            })]
+        }
         EventKind::Paid(transfer) => {
-            vec![VisibleEvent::Public(PublicFact::Paid(transfer.clone()))]
+            let mut public = transfer.clone();
+            public.kong_event_id = None;
+            vec![VisibleEvent::Public(PublicFact::Paid(public))]
         }
 
         EventKind::HandSettled(settlement) => {
-            vec![VisibleEvent::Public(PublicFact::HandSettled(
-                settlement.clone(),
-            ))]
+            let mut public = settlement.clone();
+            for transfer in &mut public.transfers {
+                transfer.kong_event_id = None;
+            }
+            vec![VisibleEvent::Public(PublicFact::HandSettled(public))]
         }
     }
 }
 
-/// Project an entire slice of authoritative events into `recipient`'s visible history.
-pub fn project_visible_history<F, M>(
+/// A seat history and its private mapping from authoritative causes to visible
+/// positions. Unrecorded sibling branches and hidden events have no mapping.
+#[derive(Default)]
+pub(crate) struct VisibleHistory {
+    pub(crate) events: Vec<VisibleEvent>,
+    links: std::collections::BTreeMap<EventId, EventId>,
+}
+
+impl VisibleHistory {
+    pub(crate) fn len(&self) -> usize {
+        self.events.len()
+    }
+
+    pub(crate) fn push(&mut self, event: VisibleEvent) {
+        self.events.push(event);
+    }
+
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.events.truncate(len);
+        self.links.retain(|_, pos| pos.0 <= len as u64);
+    }
+
+    pub(crate) fn append(
+        &mut self,
+        event: &Event,
+        recipient: SeatId,
+        ruleset: &ResolvedRuleset,
+        seats: &[SeatSnapshot],
+        movement: Option<VisibleMovement>,
+    ) {
+        let own = &seats[recipient.index()];
+        let visible = project_visible_events_for_event(
+            event,
+            recipient,
+            ruleset,
+            ArrangementMode::WithMoves,
+            &mut |_, id| own.hand.iter().find(|t| t.0 == id).map(|t| t.1),
+            &mut |_, _| movement,
+        );
+        self.append_projected(event, visible);
+        match &event.kind {
+            EventKind::Discarded(d) => {
+                // The declaration has already committed and populated the public
+                // part of this seat. Never copy a later draw into this reveal.
+                let seat = &seats[d.seat.index()];
+                if seat.revealed.iter().any(|t| t.reason == "declared")
+                    && !self.events.iter().any(|e| {
+                        matches!(e, VisibleEvent::Public(
+                        PublicFact::HandRevealed { seat, .. }) if *seat == d.seat)
+                    })
+                {
+                    let tiles = seat
+                        .revealed
+                        .iter()
+                        .filter(|t| t.reason == "declared")
+                        .map(|t| t.kind)
+                        .collect();
+                    self.push(VisibleEvent::Public(PublicFact::HandRevealed {
+                        seat: d.seat,
+                        tiles,
+                    }));
+                }
+            }
+            EventKind::Won {
+                seat,
+                source: WinSource::Other(WinOrigin::OpeningWin),
+                score,
+            } => {
+                let tiles = opening_evidence(&seats[seat.index()], score);
+                if !tiles.is_empty() {
+                    self.push(VisibleEvent::Public(PublicFact::OpeningEvidence {
+                        seat: *seat,
+                        tiles,
+                    }));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn append_projected(&mut self, event: &Event, mut visible: Vec<VisibleEvent>) {
+        if visible.is_empty() {
+            return;
+        }
+        for item in &mut visible {
+            item.remap_links(|id| self.links.get(&id).copied());
+        }
+        if matches!(
+            event.kind,
+            EventKind::HandStarted(_)
+                | EventKind::Drawn(_)
+                | EventKind::Discarded(_)
+                | EventKind::ClaimOpened(_)
+                | EventKind::KongCompleted(_)
+                | EventKind::FlowerExposed(_)
+                | EventKind::KongCandidates { .. }
+        ) {
+            self.links
+                .insert(event.sequence, EventId(self.len() as u64 + 1));
+        }
+        self.events.extend(visible);
+    }
+}
+
+// Show one quad and/or two distinct sets. Overlapping proofs share physical
+// copies. Absence awards are already identified in the public score.
+fn opening_evidence(seat: &SeatSnapshot, score: &mahjong_types::WinScore) -> Vec<TileKind> {
+    let awarded = |id: &str| score.patterns.iter().any(|a| a.pattern.as_str() == id);
+    let counts = TileCounts::from_tiles(seat.hand.iter().map(|t| t.2.base_kind()));
+    let quad = counts
+        .iter()
+        .find_map(|(kind, n)| (n == 4 && awarded("si_xi")).then_some(kind));
+    let sets = if awarded("liu_liu_shun") {
+        2 - usize::from(quad.is_some())
+    } else {
+        0
+    };
+    let triplets = counts
+        .iter()
+        .filter(|(kind, n)| *n >= 3 && Some(*kind) != quad)
+        .map(|(kind, _)| (kind, 3))
+        .take(sets);
+    let mut tiles = Vec::new();
+    for (face, n) in quad.into_iter().map(|kind| (kind, 4)).chain(triplets) {
+        tiles.extend(
+            seat.hand
+                .iter()
+                .map(|t| t.2)
+                .filter(|k| k.base_kind() == face)
+                .take(n),
+        );
+    }
+    tiles
+}
+
+#[cfg(test)]
+fn project_visible_history<F, M>(
     events: &[Event],
     recipient: SeatId,
     ruleset: &ResolvedRuleset,
@@ -286,22 +407,23 @@ where
     F: FnMut(SeatId, PhysicalTileId) -> Option<SeatTileId>,
     M: FnMut(SeatId, &LayoutEdit) -> Option<VisibleMovement>,
 {
-    let mut history = Vec::new();
+    let mut history = VisibleHistory::default();
     for event in events {
-        history.extend(project_visible_events_for_event(
+        let projected = project_visible_events_for_event(
             event,
             recipient,
             ruleset,
             arrangement_mode,
             tile_resolver,
             movement_resolver,
-        ));
+        );
+        history.append_projected(event, projected);
     }
-    history
+    history.events
 }
 
 /// All authoritative inputs needed to project one [`SeatView`] for `recipient`.
-pub struct SeatViewContext<'a> {
+pub(crate) struct SeatViewContext<'a> {
     pub recipient: SeatId,
     pub phase: Phase,
     pub dealer: SeatId,
@@ -313,14 +435,14 @@ pub struct SeatViewContext<'a> {
     /// `true` once opening missing-suit selections have been revealed publicly to all seats.
     pub missing_suits_public: bool,
     pub visible_history: Vec<VisibleEvent>,
-    /// Optional explicit revealed opponent layouts (e.g. 卡五星 亮倒); falls back to masked slots.
+    /// Optional explicit revealed opponent layouts (e.g. a declared open hand); falls back to masked slots.
     pub revealed_opponent_layouts: &'a SeatMap<VisibleLayout>,
     /// Optional opponent visible movements used only when `arrangement_mode == ArrangementMode::WithMoves`.
     pub opponent_moves: &'a SeatMap<Vec<VisibleMovement>>,
 }
 
 /// Build an owned, hidden-info-isolated [`SeatView`] for `ctx.recipient`.
-pub fn project_seat_view(ctx: SeatViewContext<'_>) -> SeatView {
+pub(crate) fn project_seat_view(ctx: SeatViewContext<'_>) -> SeatView {
     let recipient = ctx.recipient;
 
     let mut own_hand = Vec::new();
@@ -374,6 +496,14 @@ pub fn project_seat_view(ctx: SeatViewContext<'_>) -> SeatView {
             None
         };
 
+        // The private Harbin marker is added to the accepted declarer's own
+        // projection by Game. It never belongs in the common table state.
+        let revealed = seat_snap
+            .revealed
+            .iter()
+            .filter(|tile| tile.reason != "bao")
+            .cloned()
+            .collect();
         table.push(PublicSeat {
             seat: seat_snap.seat,
             active: seat_snap.active,
@@ -381,13 +511,28 @@ pub fn project_seat_view(ctx: SeatViewContext<'_>) -> SeatView {
             concealed_count: seat_snap.hand.len() as u8,
             melds: visible_melds,
             discards: seat_snap.discards.clone(),
-            revealed: seat_snap.revealed.clone(),
+            revealed,
             declared: seat_snap.restrictions.declared.clone(),
             missing_suit: public_missing_suit,
         });
     }
 
+    // Pooled inputs omit history, but still need the sets already revealed
+    // for opening awards. Do not add them to physical tile ownership zones.
+    for event in &ctx.visible_history {
+        if let VisibleEvent::Public(PublicFact::OpeningEvidence { seat, tiles }) = event {
+            if let Some(owner) = table.iter_mut().find(|p| p.seat == *seat) {
+                owner
+                    .revealed
+                    .extend(tiles.iter().map(|&kind| RevealedTile {
+                        kind,
+                        reason: "opening".into(),
+                    }));
+            }
+        }
+    }
     SeatView {
+        public_indicator_faces: Vec::new(),
         seat: recipient,
         phase: ctx.phase,
         dealer: ctx.dealer,
@@ -399,13 +544,17 @@ pub fn project_seat_view(ctx: SeatViewContext<'_>) -> SeatView {
         others,
         table,
         remaining: ctx.remaining,
-        history: ctx.visible_history,
+        history: if ctx.arrangement_mode == ArrangementMode::WithMoves {
+            ctx.visible_history
+        } else {
+            mahjong_types::filter_movements(&ctx.visible_history, Some(recipient))
+        },
     }
 }
 
 /// Mask an opponent's [`HandLayout`] into a [`VisibleLayout`] with all tile faces hidden (`None`)
 /// and no private [`SeatTileId`] handles.
-pub fn mask_layout(layout: &HandLayout) -> VisibleLayout {
+fn mask_layout(layout: &HandLayout) -> VisibleLayout {
     VisibleLayout {
         rows: layout
             .rows
@@ -419,7 +568,7 @@ pub fn mask_layout(layout: &HandLayout) -> VisibleLayout {
 ///
 /// Rejects any mismatched `session_nonce`, `hand`, `branch`, `seat`, or out-of-bounds offset with
 /// `Err(EngineError::InvalidCursor)`.
-pub fn validate_and_slice_cursor(
+pub(crate) fn validate_and_slice_cursor(
     history: &[VisibleEvent],
     scope: ProjectionScope,
     after: Option<&SeatCursor>,
@@ -445,11 +594,11 @@ mod tests {
     use super::*;
     use mahjong_types::{
         ActionRules, BranchId, ClaimPriorityConfig, ClaimTimingConfig, ContinuationMode, Deal,
-        Draw, DrawCause, EditOrigin, EndRules, EventId, ExactRatio, HandId, MeldId, MovementKind,
-        NativeAmount, NativeScore, PaymentRules, ReferenceWinSpec, RulesetId, RulesetVersion,
-        ScoringRules, SeatCount, SeatRestrictions, SelfDrawPaymentRule, SetupRules, Suit,
-        TileInventorySpec, TileKind, VisibleDiscard, WallCursor, WallProcedure, WallStateSnapshot,
-        WinRules,
+        Discard, Draw, DrawCause, EditOrigin, EndRules, EventId, ExactRatio, HandId, MeldId,
+        MovementKind, NativeAmount, NativeScore, PaymentRules, ReferenceWinSpec, Rule, RuleId,
+        RulesetId, RulesetVersion, ScoringRules, SeatCount, SeatRestrictions, SelfDrawPaymentRule,
+        SetupRules, Suit, TileInventorySpec, TileKind, VisibleDiscard, WallCursor, WallProcedure,
+        WallStateSnapshot, WinRules, WinScore,
     };
 
     fn dummy_ruleset() -> ResolvedRuleset {
@@ -526,12 +675,16 @@ mod tests {
                 branch: BranchId(0),
                 cause: None,
                 kind: EventKind::HandStarted(Deal {
+                    dealer_streak: 0,
+                    honba: 0,
+                    deal_seed: None,
                     hand: HandId(1),
                     dealer: SeatId::EAST,
                     wall: WallStateSnapshot {
                         wall_order: Vec::new(),
                         dice_rolls: Vec::new(),
                         break_index: 0,
+                        protected_slot: None,
                         cursor: WallCursor {
                             head: 0,
                             tail: 0,
@@ -595,6 +748,8 @@ mod tests {
                 },
             },
         ];
+
+        check_private_projection(&events, &ruleset);
 
         // Project for East with ArrangementMode::Hidden.
         let east_hist = project_visible_history(
@@ -844,5 +999,377 @@ mod tests {
         let east_public = view.table.iter().find(|s| s.seat == SeatId::EAST).unwrap();
         assert_eq!(east_public.discards.len(), 1);
         assert!(east_public.discards[0].claimed);
+    }
+
+    fn check_private_projection(events: &[Event], ruleset: &ResolvedRuleset) {
+        use mahjong_types::{Account, DealSeedRecord, PaymentReason, ShuffleSeed, Transfer};
+        let project = |event: &Event| {
+            project_visible_events_for_event(
+                event,
+                SeatId::EAST,
+                ruleset,
+                ArrangementMode::WithMoves,
+                &mut |_, _| None,
+                &mut |_, _| None,
+            )
+        };
+        let before = project(&events[0]);
+        let mut seeded = events[0].clone();
+        let EventKind::HandStarted(deal) = &mut seeded.kind else {
+            panic!("expected deal")
+        };
+        deal.deal_seed = Some(DealSeedRecord {
+            seed: ShuffleSeed(99),
+            generator_version: "test-version".into(),
+            stream_tag: 37,
+        });
+        assert_eq!(before, project(&seeded));
+        let mut paid = events[0].clone();
+        let mut receipt = Transfer {
+            from: Account::Seat(SeatId::EAST),
+            to: Account::Seat(SeatId::SOUTH),
+            reason: PaymentReason::KongRefund,
+            native: ExactRatio::ONE,
+            beans: ExactRatio::from_int(100),
+            kong_event_id: Some(EventId(41)),
+        };
+        paid.kind = EventKind::Paid(receipt.clone());
+        receipt.kong_event_id = None;
+        assert_eq!(
+            project(&paid),
+            [VisibleEvent::Public(PublicFact::Paid(receipt))]
+        );
+    }
+    fn wan(rank: u8) -> TileKind {
+        TileKind::suited(Suit::Wan, rank)
+    }
+
+    #[test]
+    fn won_source_event_ids_do_not_leak_hidden_opponent_events() {
+        let ruleset = dummy_ruleset();
+
+        let make_history = |insert_hidden_opponent_events: bool| {
+            let mut events = Vec::new();
+            let mut seq = 1u64;
+
+            events.push(Event {
+                sequence: EventId(seq),
+                hand: HandId(1),
+                branch: BranchId(0),
+                cause: None,
+                kind: mahjong_types::EventKind::Drawn(Draw {
+                    seat: SeatId::SOUTH,
+                    tile: PhysicalTileId(1),
+                    kind: wan(5),
+                    cause: DrawCause::Ordinary,
+                    revealed: false,
+                }),
+            });
+            seq += 1;
+
+            if insert_hidden_opponent_events {
+                // Hidden opponent arrangement (omitted under ArrangementMode::Hidden)
+                // and hidden opponent attempt.
+                events.push(Event {
+                    sequence: EventId(seq),
+                    hand: HandId(1),
+                    branch: BranchId(0),
+                    cause: None,
+                    kind: mahjong_types::EventKind::Arranged {
+                        seat: SeatId::WEST,
+                        edit: LayoutEdit::Merge,
+                        revision: 1,
+                        origin: EditOrigin::Voluntary,
+                    },
+                });
+                seq += 1;
+
+                events.push(Event {
+                    sequence: EventId(seq),
+                    hand: HandId(1),
+                    branch: BranchId(0),
+                    cause: None,
+                    kind: mahjong_types::EventKind::Attempted(Action::Pass),
+                });
+                seq += 1;
+            }
+
+            let discard_seq = EventId(seq);
+            events.push(Event {
+                sequence: discard_seq,
+                hand: HandId(1),
+                branch: BranchId(0),
+                cause: None,
+                kind: mahjong_types::EventKind::Discarded(Discard {
+                    seat: SeatId::SOUTH,
+                    tile: PhysicalTileId(1),
+                    kind: wan(5),
+                    from_row: 0,
+                    from_slot: 0,
+                    is_tsumogiri: true,
+                    linked_kong: None,
+                }),
+            });
+            seq += 1;
+
+            events.push(Event {
+                sequence: EventId(seq),
+                hand: HandId(1),
+                branch: BranchId(0),
+                cause: None,
+                kind: mahjong_types::EventKind::Won {
+                    seat: SeatId::NORTH,
+                    source: WinSource::Discard {
+                        discard: discard_seq,
+                        from: SeatId::SOUTH,
+                    },
+                    score: WinScore {
+                        patterns: Vec::new(),
+                        native_gain: NativeAmount(1),
+                        gold_beans: ExactRatio::from_int(100),
+                    },
+                },
+            });
+
+            project_visible_history(
+                &events,
+                SeatId::EAST,
+                &ruleset,
+                ArrangementMode::Hidden,
+                &mut |_, phys| Some(SeatTileId(phys.0 as u32 + 1)),
+                &mut |seat, _| {
+                    Some(VisibleMovement {
+                        seat,
+                        kind: MovementKind::Merge,
+                        from_row: Some(1),
+                        from_slot: Some(0),
+                        to_row: Some(0),
+                        to_slot: Some(1),
+                    })
+                },
+            )
+        };
+
+        let without_hidden = make_history(false);
+        let with_hidden = make_history(true);
+
+        // East's projected history must be invariant to hidden opponent events.
+        assert_eq!(without_hidden, with_hidden);
+        assert!(matches!(
+            with_hidden.last(),
+            Some(VisibleEvent::Public(PublicFact::Won {
+                source: WinSource::Discard {
+                    discard: EventId(2),
+                    ..
+                },
+                ..
+            }))
+        ));
+    }
+
+    #[test]
+    fn causeless_melded_concealed_kong_does_not_attribute_to_east_or_expose_faces() {
+        let ruleset = dummy_ruleset();
+        let event = Event {
+            sequence: EventId(10),
+            hand: HandId(1),
+            branch: BranchId(0),
+            cause: None,
+            kind: mahjong_types::EventKind::Melded(Meld {
+                id: MeldId(1),
+                kind: MeldKind::ConcealedKong,
+                tiles: vec![wan(9); 4],
+                claimed_tile: None,
+                from: None,
+                concealed: true,
+            }),
+        };
+
+        let visible = project_visible_events_for_event(
+            &event,
+            SeatId::EAST,
+            &ruleset,
+            ArrangementMode::Hidden,
+            &mut |_, _| None,
+            &mut |_, _| None,
+        );
+
+        assert!(visible.is_empty());
+    }
+
+    #[test]
+    fn negated_expose_concealed_kong_rule_id_does_not_expose_faces() {
+        let mut ruleset = dummy_ruleset();
+        ruleset.rules.push(Rule {
+            id: RuleId::new("no_expose_concealed_kong"),
+            clauses: Vec::new(),
+        });
+
+        assert!(!ruleset_exposes_concealed_kong(&ruleset));
+        ruleset.actions.priority.concealed_kong_visible = true;
+        assert!(ruleset_exposes_concealed_kong(&ruleset));
+    }
+
+    #[test]
+    fn project_seat_view_strips_opponent_arranged_events_when_moves_hidden() {
+        let ruleset = dummy_ruleset();
+        let east_snap = SeatSnapshot {
+            seat: SeatId::EAST,
+            active: true,
+            score: NativeScore(0),
+            hand: vec![(PhysicalTileId(0), SeatTileId(1), wan(1))],
+            drawn: None,
+            layout: HandLayout {
+                rows: vec![vec![SeatTileId(1)]],
+            },
+            layout_revision: 0,
+            melds: Vec::new(),
+            discards: Vec::new(),
+            revealed: Vec::new(),
+            restrictions: SeatRestrictions::default(),
+        };
+        let west_snap = SeatSnapshot {
+            seat: SeatId::WEST,
+            active: true,
+            score: NativeScore(0),
+            hand: vec![(PhysicalTileId(1), SeatTileId(2), wan(2))],
+            drawn: None,
+            layout: HandLayout {
+                rows: vec![vec![SeatTileId(2)]],
+            },
+            layout_revision: 0,
+            melds: Vec::new(),
+            discards: Vec::new(),
+            revealed: Vec::new(),
+            restrictions: SeatRestrictions::default(),
+        };
+
+        let opp_move = VisibleMovement {
+            seat: SeatId::WEST,
+            kind: MovementKind::Merge,
+            from_row: Some(1),
+            from_slot: Some(0),
+            to_row: Some(0),
+            to_slot: Some(1),
+        };
+
+        let seats = [east_snap, west_snap];
+        for mode in [ArrangementMode::Hidden, ArrangementMode::LayoutOnly] {
+            let view = project_seat_view(SeatViewContext {
+                recipient: SeatId::EAST,
+                phase: Phase::Discard,
+                dealer: SeatId::EAST,
+                turn: Some(SeatId::EAST),
+                remaining: 50,
+                seats: &seats,
+                ruleset: &ruleset,
+                arrangement_mode: mode,
+                missing_suits_public: false,
+                visible_history: vec![VisibleEvent::Arranged(opp_move)],
+                revealed_opponent_layouts: &SeatMap::new(),
+                opponent_moves: &SeatMap::new(),
+            });
+
+            assert!(
+        !view
+            .history
+            .iter()
+            .any(|ev| matches!(ev, VisibleEvent::Arranged(mv) if mv.seat != SeatId::EAST)),
+        "opponent Arranged event leaked into SeatView.history under ArrangementMode::Hidden"
+    );
+        }
+    }
+
+    #[test]
+    fn public_tail_pair_and_win_references_survive_movement_filtering() {
+        let seat = SeatId::WEST;
+        let event = |id, kind| Event {
+            sequence: EventId(id),
+            hand: HandId(1),
+            branch: BranchId(0),
+            cause: None,
+            kind,
+        };
+        let events = [
+            event(
+                100,
+                EventKind::Arranged {
+                    seat,
+                    edit: LayoutEdit::Merge,
+                    revision: 1,
+                    origin: EditOrigin::Voluntary,
+                },
+            ),
+            event(
+                103,
+                EventKind::KongCompleted(KongRecord {
+                    seat,
+                    meld_id: MeldId(3),
+                    kind: MeldKind::ConcealedKong,
+                    tiles: (10..14).map(|i| (PhysicalTileId(i), wan(6))).collect(),
+                    from: None,
+                }),
+            ),
+            event(
+                105,
+                EventKind::KongCandidates {
+                    seat,
+                    kong_event_id: EventId(103),
+                    candidates: [(PhysicalTileId(57), wan(8)), (PhysicalTileId(53), wan(2))],
+                },
+            ),
+            event(
+                108,
+                EventKind::Won {
+                    seat,
+                    source: WinSource::SelfDraw {
+                        draw: EventId(105),
+                        cause: DrawCause::KongReplacement(EventId(103)),
+                    },
+                    score: WinScore {
+                        patterns: vec![],
+                        native_gain: NativeAmount(1),
+                        gold_beans: ExactRatio::ONE,
+                    },
+                },
+            ),
+        ];
+        let history = project_visible_history(
+            &events,
+            SeatId::EAST,
+            &dummy_ruleset(),
+            ArrangementMode::WithMoves,
+            &mut |_, _| None,
+            &mut |seat, _| {
+                Some(VisibleMovement {
+                    seat,
+                    kind: MovementKind::Merge,
+                    from_row: Some(1),
+                    from_slot: Some(0),
+                    to_row: Some(0),
+                    to_slot: Some(1),
+                })
+            },
+        );
+        assert_eq!(history.len(), 4);
+        let filtered = mahjong_types::filter_movements(&history, Some(SeatId::EAST));
+        assert_eq!(filtered.len(), 3);
+        assert_eq!(
+            filtered[1],
+            VisibleEvent::Public(PublicFact::KongCandidates {
+                seat,
+                candidates: [wan(8), wan(2)]
+            })
+        );
+        assert!(matches!(
+            filtered[2],
+            VisibleEvent::Public(PublicFact::Won {
+                source: WinSource::SelfDraw {
+                    draw: EventId(2),
+                    cause: DrawCause::KongReplacement(EventId(1))
+                },
+                ..
+            })
+        ));
     }
 }

@@ -9,9 +9,9 @@ use crate::{
     view,
     wall::Wall,
 };
-use mahjong_rules_core::{expand_inventory, validate_wall_geometry};
+use mahjong_rules_core::{expand_inventory, validate_wall_geometry, wuhan_neighbor};
 use mahjong_types::*;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) type Tile = (PhysicalTileId, TileKind);
 pub(crate) type ResultOf<T> = Result<T, EngineError>;
@@ -24,6 +24,26 @@ pub(crate) enum Opening {
     Exchange,
     Missing,
     Done,
+}
+
+/// A publicly exposed flower awaiting a declaration or its replacement.
+#[derive(Clone, Copy)]
+pub(crate) struct FlowerOffer {
+    pub owner: SeatId,
+    pub event: EventId,
+    pub face: TileKind,
+    pub opening: bool,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Replacement {
+    Choose(EventId),
+    Candidates {
+        actor: SeatId,
+        kong: EventId,
+        event: EventId,
+        tiles: [Tile; 2],
+    },
 }
 
 #[derive(Clone)]
@@ -57,6 +77,15 @@ pub(crate) struct State {
     pub chained: bool,
     pub after_call: Option<MeldKind>,
     pub missed_value: SeatMap<NativeAmount>,
+    pub passed_win: SeatMap<Vec<TileKind>>,
+    pub double_riichi: BTreeSet<SeatId>,
+    pub ippatsu: BTreeSet<SeatId>,
+    pub interrupted: bool,
+    pub public_indicators: Vec<TileKind>,
+    pub flower_offer: Option<FlowerOffer>,
+    pub deferred_seven: BTreeSet<SeatId>,
+    opening_queue: VecDeque<(SeatId, SeatTileId)>,
+    pub replacement: Option<Replacement>,
     pub passed_pong: SeatMap<Vec<TileKind>>,
     pub expired: bool,
     pub edited: bool,
@@ -75,7 +104,7 @@ pub struct Game {
     pub(crate) s: State,
     pub(crate) events: Vec<Event>,
     pub(crate) future: Vec<Event>,
-    pub(crate) history: SeatMap<Vec<VisibleEvent>>,
+    pub(crate) history: SeatMap<view::VisibleHistory>,
     pub(crate) cause: Option<DecisionKey>,
     pub(crate) source: GameSource,
 }
@@ -99,7 +128,7 @@ impl Game {
             config.dealer,
             &mut rng,
         )?;
-        Self::deal(config, wall, None, rng)
+        Self::deal(config, wall, None, rng, true)
     }
     pub fn start_with_fixed_dice(
         config: GameConfig,
@@ -116,13 +145,13 @@ impl Game {
         } else {
             None
         };
-        if extra.as_ref().is_some_and(|roll| {
-            !matches!(roll.dice.as_slice(), [1..=6]) || roll.sum != u16::from(roll.dice[0])
-        }) || dice_rolls.len() != usize::from(d.rolls_per_hand)
+        if extra
+            .as_ref()
+            .is_some_and(|roll| !matches!(roll.dice(), [1..=6]))
+            || dice_rolls.len() != usize::from(d.rolls_per_hand)
             || dice_rolls.iter().any(|r| {
-                r.dice.len() != usize::from(d.num_dice)
-                    || r.dice.iter().any(|v| !(1..=d.sides).contains(v))
-                    || DiceRoll::new(r.dice.clone()).sum != r.sum
+                r.dice().len() != usize::from(d.num_dice)
+                    || r.dice().iter().any(|v| !(1..=d.sides).contains(v))
             })
             || TileCounts::from_tiles(ring_tiles.iter().map(|t| t.1))
                 != TileCounts::from_tiles(
@@ -136,7 +165,7 @@ impl Game {
         let wall =
             Wall::build_with_fixed_dice(procedure.clone(), ring_tiles, config.dealer, dice_rolls)?;
         let rng = DeterministicRng::from_seed(config.seed, HAND.0.into());
-        Self::deal(config, wall, extra, rng)
+        Self::deal(config, wall, extra, rng, false)
     }
     fn validate(config: &GameConfig) -> ResultOf<()> {
         let r = &config.ruleset;
@@ -153,7 +182,7 @@ impl Game {
             || config.seats.len() != n.as_usize()
             || !n.seats().all(|s| config.seats.iter().any(|p| p.seat == s))
             || config.sorting.keys().any(|s| !n.contains(s))
-            || !r.reference_rate.is_positive()
+            || r.validate_reference_rate().is_err()
             || r.setup.starting_hand_size == 0
             || r.setup.exchange.is_some_and(|e| e.count != 3)
             || validate_wall_geometry(n, &r.setup.tile_inventory, w).is_err()
@@ -168,15 +197,17 @@ impl Game {
         mut wall: Wall,
         post_deal: Option<DiceRoll>,
         mut rng: DeterministicRng,
+        generated: bool,
     ) -> ResultOf<(Self, Transition)> {
         let mut initial = wall.snapshot();
-        let mut segments = (c.ruleset.id.as_str() == "mcr-botzone-136").then(|| {
-            wall.procedure()
-                .seat_stacks
-                .iter()
-                .map(|&n| usize::from(n) * 2)
-                .collect::<Vec<_>>()
-        });
+        let mut segments =
+            (wall.procedure().deal_order == DealOrder::PrivateReverseSegments).then(|| {
+                wall.procedure()
+                    .seat_stacks
+                    .iter()
+                    .map(|&n| usize::from(n) * 2)
+                    .collect::<Vec<_>>()
+            });
         let mut deal_tile = |seat| {
             if let Some(left) = &mut segments {
                 wall.draw_segment(left, seat, false)
@@ -208,6 +239,13 @@ impl Game {
         let starting_scores: SeatMap<_> =
             c.seats.iter().map(|p| (p.seat, p.starting_score)).collect();
         let deal = Deal {
+            dealer_streak: c.dealer_streak,
+            honba: c.honba,
+            deal_seed: generated.then_some(DealSeedRecord {
+                seed: c.seed,
+                generator_version: "xoshiro256ss-splitmix64-v1".into(),
+                stream_tag: HAND.0.into(),
+            }),
             hand: HAND,
             dealer: c.dealer,
             wall: initial,
@@ -270,6 +308,15 @@ impl Game {
                 chained: false,
                 after_call: None,
                 missed_value: SeatMap::new(),
+                passed_win: SeatMap::new(),
+                double_riichi: BTreeSet::new(),
+                ippatsu: BTreeSet::new(),
+                interrupted: false,
+                public_indicators: vec![],
+                flower_offer: None,
+                deferred_seven: BTreeSet::new(),
+                opening_queue: VecDeque::new(),
+                replacement: None,
                 passed_pong: SeatMap::new(),
                 expired: false,
                 edited: false,
@@ -277,11 +324,17 @@ impl Game {
             },
             events: vec![],
             future: vec![],
-            history: n.seats().map(|p| (p, vec![])).collect(),
+            history: n
+                .seats()
+                .map(|p| (p, view::VisibleHistory::default()))
+                .collect(),
             cause: None,
             source: GameSource::EngineTest,
         };
         for (p, tiles) in deal.hands.iter() {
+            if p != g.dealer && tiles.iter().filter(|t| t.1.is_flower()).count() == 7 {
+                g.s.deferred_seven.insert(p);
+            }
             for &tile in tiles {
                 g.add_tile(p, tile, p == g.dealer);
             }
@@ -294,11 +347,8 @@ impl Game {
             g.indicators()?;
             g.opening_flowers()?;
         }
-        if g.s.result.is_none() {
-            for p in n.seats() {
-                g.sort_hand_automatic(p, None)?;
-            }
-            g.advance_setup()?;
+        if g.s.result.is_none() && g.s.flower_offer.is_none() {
+            g.finish_opening()?;
         }
         g.verify_tile_conservation()?;
         let t = g.transition(0);
@@ -322,6 +372,7 @@ impl Game {
                 IndicatorSpec::FixedWildcard(k) => self.s.wildcards.push(k),
                 IndicatorSpec::WildcardNextRank { .. } | IndicatorSpec::PiAndLaiZi => {
                     let marker = self.opening_marker()?;
+                    self.s.public_indicators.push(marker);
                     let id = self.rules.id.as_str();
                     let copies = self
                         .rules
@@ -363,7 +414,7 @@ impl Game {
                     .dice_rolls()
                     .last()
                     .ok_or(EngineError::InvalidConfig)?
-                    .sum;
+                    .sum();
                 self.s.wall.protect_stack(usize::from(die))
             }
             "shanghai-baida" => self.s.wall.reserved(0),
@@ -445,61 +496,7 @@ impl Game {
         };
         let movement = self.s.movement.take();
         for (p, history) in self.history.iter_mut() {
-            let own = &self.s.seats[p.index()];
-            let mut visible = view::project_visible_history(
-                std::slice::from_ref(&event),
-                p,
-                &self.rules,
-                ArrangementMode::WithMoves,
-                &mut |_, id| own.hand.iter().find(|t| t.0 == id).map(|t| t.1),
-                &mut |_, _| movement,
-            );
-            // Source links in seat records count visible events. Authoritative
-            // sequence gaps would disclose hidden attempts and private sorting.
-            for v in &mut visible {
-                if let VisibleEvent::Public(PublicFact::Won { source, .. }) = v {
-                    let last = |test: fn(&VisibleEvent) -> bool| {
-                        EventId(history.iter().rposition(test).map_or(1, |i| i as u64 + 1))
-                    };
-                    match source {
-                        WinSource::SelfDraw { draw, cause } => {
-                            *draw = last(|v| {
-                                matches!(
-                                    v,
-                                    VisibleEvent::OwnDraw(_) | VisibleEvent::OtherDraw { .. }
-                                )
-                            });
-                            match cause {
-                                DrawCause::KongReplacement(id) => {
-                                    *id = last(|v| {
-                                        matches!(v, VisibleEvent::Public(PublicFact::Melded { .. }))
-                                    })
-                                }
-                                DrawCause::FlowerReplacement(id)
-                                | DrawCause::OtherReplacement(id) => {
-                                    *id = last(|v| {
-                                        matches!(
-                                            v,
-                                            VisibleEvent::Public(PublicFact::FlowerExposed { .. })
-                                        )
-                                    })
-                                }
-                                DrawCause::Ordinary => (),
-                            }
-                        }
-                        WinSource::Discard { discard, .. } => {
-                            *discard = last(|v| {
-                                matches!(v, VisibleEvent::Public(PublicFact::Discarded { .. }))
-                            })
-                        }
-                        WinSource::RobKong { offer, .. } => {
-                            *offer = last(|v| matches!(v, VisibleEvent::Offered(_)))
-                        }
-                        WinSource::Other(_) => (),
-                    }
-                }
-            }
-            history.extend(visible);
+            history.append(&event, p, &self.rules, &self.s.seats, movement);
         }
         self.events.push(event);
         sequence
@@ -513,7 +510,7 @@ impl Game {
         Ok(self.projection(p, false))
     }
     fn projection(&self, p: SeatId, frozen: bool) -> SeatView {
-        let mut history = self.history.get(p).unwrap().clone();
+        let mut history = self.history.get(p).unwrap().events.clone();
         let mut seats = &self.s.seats;
         if frozen {
             if let Some((previous, lengths)) = &self.s.window.before_edits {
@@ -578,6 +575,9 @@ impl Game {
             revealed_opponent_layouts: &revealed,
             opponent_moves: &moves,
         });
+        view.public_indicator_faces = self.s.public_indicators.clone();
+        view.public_indicator_faces
+            .extend(self.s.wall.revealed_indicators().iter().map(|t| t.1));
         // 宝 belongs to the wall. Add it only to the recipient's projection
         // after the ready discard has survived the response window.
         if self.rules.id.as_str() == "harbin"
@@ -605,7 +605,7 @@ impl Game {
     ) -> ResultOf<SeatDelta> {
         let seat = access.verify_session(self.session)?;
         view::validate_and_slice_cursor(
-            self.history.get(seat).unwrap(),
+            &self.history.get(seat).unwrap().events,
             ProjectionScope {
                 session_nonce: self.session.nonce(),
                 hand: HAND,
@@ -668,11 +668,18 @@ impl Game {
                 key.seat
             }
         };
+        if !self.future.is_empty() {
+            return Err(EngineError::InvalidCursor);
+        }
         self.execute(p, command)
     }
     pub(crate) fn execute(&mut self, p: SeatId, command: Command) -> ResultOf<Transition> {
         let start = self.events.len();
-        let lengths: Vec<_> = self.history.values().map(Vec::len).collect();
+        let lengths: Vec<_> = self
+            .history
+            .values()
+            .map(view::VisibleHistory::len)
+            .collect();
         let old = self.s.clone();
         let result = self.process(p, command).and_then(|()| {
             // Bound forced work independently of the controller. A full wall
@@ -720,7 +727,10 @@ impl Game {
                 if self.s.window.before_edits.is_none() {
                     self.s.window.before_edits = Some((
                         self.s.seats.clone(),
-                        self.history.values().map(Vec::len).collect(),
+                        self.history
+                            .values()
+                            .map(view::VisibleHistory::len)
+                            .collect(),
                     ));
                 }
                 return self.edit(p, edit, EditOrigin::Voluntary);
@@ -743,23 +753,7 @@ impl Game {
         let obligation = entry.obligation;
         let mut ruling = classify_action(self, entry, &a)?;
         if expired && a == Action::EndTurn {
-            if let Some(plan) = self
-                .rules
-                .rules
-                .iter()
-                .flat_map(|r| &r.clauses)
-                .find_map(|c| match &c.effect {
-                    Effect::Punish(plan)
-                        if c.hook == Hook::ObligationExpired
-                            && mahjong_rules_core::eval_predicate(&c.when, &|f| {
-                                matches!(f, Fact::OwnDiscardTurn)
-                            }) =>
-                    {
-                        Some(plan.clone())
-                    }
-                    _ => None,
-                })
-            {
+            if let Some(plan) = self.expiry_plan(p) {
                 ruling = Ruling::Punishable(plan);
             }
         }
@@ -795,6 +789,7 @@ impl Game {
                 }
                 self.retry(p, obligation)
             }
+            Action::ChooseKongReplacement(choice) => self.choose_replacement(p, choice),
             Action::Draw => self.draw(p, DrawCause::Ordinary),
             Action::Pass => self.next_turn(p),
             Action::Discard(h) => self.discard(p, h, None),
@@ -806,6 +801,12 @@ impl Game {
             ),
             Action::ExposeFlower(h) | Action::ExtractBonus(h) => {
                 let id = self.expose(p, h)?;
+                if matches!(a, Action::ExposeFlower(_)) && self.flower_window(p, id, false)? {
+                    return Ok(());
+                }
+                if matches!(a, Action::ExtractBonus(_)) {
+                    self.interrupt(p);
+                }
                 self.draw(
                     p,
                     if matches!(a, Action::ExtractBonus(_)) {
@@ -861,7 +862,7 @@ impl Game {
         arrangement::apply_edit(&mut seat.layout, &edit, &handles)?;
         seat.layout_revision += 1;
         let revision = seat.layout_revision;
-        if origin == EditOrigin::Voluntary {
+        if origin == EditOrigin::Voluntary || self.s.phase != Phase::Setup {
             self.s.movement = movement;
         }
         self.emit(EventKind::Arranged {
@@ -956,42 +957,165 @@ impl Game {
         let order = std::iter::once(self.dealer)
             .chain(self.ordered(self.dealer))
             .collect::<Vec<_>>();
-        let mut left = self.s.wall.total_tile_count() + 1;
         loop {
-            let mut changed = false;
-            for &p in &order {
-                loop {
+            if self.s.opening_queue.is_empty() {
+                for &p in &order {
                     let batch = self
                         .seat(p)
                         .hand
                         .iter()
                         .filter(|t| self.bonus(t.2).is_some_and(|b| b.auto_replace))
-                        .map(|t| t.1)
+                        .map(|t| (p, t.1))
                         .collect::<Vec<_>>();
-                    if batch.is_empty() {
-                        break;
-                    }
-                    for h in batch {
-                        changed = true;
-                        left = left.checked_sub(1).ok_or(EngineError::NoProgress)?;
-                        let id = self.expose(p, h)?;
-                        if !self.draw_one(p, DrawCause::FlowerReplacement(id))? {
-                            return Ok(());
-                        }
-                        if p != self.dealer {
-                            self.seat_mut(p).drawn = None;
-                        }
-                    }
-                    if policy != OpeningFlowerPolicy::DealerAllThenNext {
+                    self.s.opening_queue.extend(batch);
+                    if policy == OpeningFlowerPolicy::DealerAllThenNext
+                        && !self.s.opening_queue.is_empty()
+                    {
                         break;
                     }
                 }
             }
-            if !changed {
-                break;
+            let Some((p, h)) = self.s.opening_queue.pop_front() else {
+                return Ok(());
+            };
+            let event = self.expose(p, h)?;
+            if self.flower_window(p, event, true)? || !self.opening_replacement(p, event)? {
+                return Ok(());
+            }
+        }
+    }
+    fn opening_replacement(&mut self, p: SeatId, event: EventId) -> ResultOf<bool> {
+        let drawn = self.draw_one(p, DrawCause::FlowerReplacement(event))?;
+        if p != self.dealer {
+            self.seat_mut(p).drawn = None;
+        }
+        Ok(drawn)
+    }
+    fn flower_window(&mut self, owner: SeatId, event: EventId, opening: bool) -> ResultOf<bool> {
+        if !self.rules.winning.allow_flower_win {
+            return Ok(false);
+        }
+        let face = self.s.bonuses[owner.index()]
+            .last()
+            .ok_or(EngineError::InvalidRecord)?
+            .1;
+        self.s.flower_offer = Some(FlowerOffer {
+            owner,
+            event,
+            face,
+            opening,
+        });
+        let mut players = self.ordered(owner);
+        if opening || self.seat_count_flower_min() == Some(8) {
+            players.insert(0, owner);
+        }
+        if let Some(p) = players.into_iter().find(|&p| self.can_flower_win(p)) {
+            if p == owner && self.seat_count_flower_min() == Some(8) {
+                self.self_win(p, true)?;
+            } else {
+                let phase = if opening {
+                    Phase::Setup
+                } else {
+                    Phase::DiscardClaims
+                };
+                self.open_window(phase, Some(p), vec![p], None)?;
+                self.s.window.simultaneous = true;
+            }
+            return Ok(true);
+        }
+        self.s.flower_offer = None;
+        Ok(false)
+    }
+    pub(crate) fn seat_count_flower_min(&self) -> Option<u8> {
+        self.rules
+            .setup
+            .bonuses
+            .iter()
+            .find_map(|b| b.flower_win_min)
+    }
+    pub(crate) fn finish_flower(&mut self, p: SeatId, a: Action) -> ResultOf<()> {
+        if a == Action::FlowerWin {
+            return self.self_win(p, true);
+        }
+        let offer = self
+            .s
+            .flower_offer
+            .take()
+            .ok_or(EngineError::InvalidRecord)?;
+        self.s.window = Window::default();
+        if !offer.opening {
+            return self.draw(offer.owner, DrawCause::FlowerReplacement(offer.event));
+        }
+        if self.opening_replacement(offer.owner, offer.event)? {
+            self.opening_flowers()?;
+            if self.s.result.is_none() && self.s.flower_offer.is_none() {
+                self.finish_opening()?;
             }
         }
         Ok(())
+    }
+    fn finish_opening(&mut self) -> ResultOf<()> {
+        for p in std::iter::once(self.dealer).chain(self.ordered(self.dealer)) {
+            if self.terminal_reds(p)? {
+                return Ok(());
+            }
+            // The dealer has an opening turn and must choose the order of
+            // forced extractions there. Other seats have no turn before the
+            // first claim window, so resolve their replacements here.
+            if p != self.dealer
+                && self
+                    .rules
+                    .actions
+                    .supported_actions
+                    .contains(&ActionKind::SpecialKong)
+            {
+                while let Some(h) = self
+                    .seat(p)
+                    .hand
+                    .iter()
+                    .find(|t| self.forced_special(t.2))
+                    .map(|t| t.1)
+                {
+                    let tile = self.take(p, h)?;
+                    let id =
+                        self.complete_kong(p, MeldKind::SpecialSingleKong, vec![tile], None, None)?;
+                    if !self.draw_one(p, DrawCause::KongReplacement(id))? {
+                        return Ok(());
+                    }
+                    self.seat_mut(p).drawn = None;
+                    self.s.linked = None;
+                    self.s.chained = false;
+                }
+            }
+            self.sort_hand_automatic(p, None)?;
+        }
+        self.advance_setup()
+    }
+    pub(crate) fn interrupt(&mut self, p: SeatId) {
+        self.s.ippatsu.clear();
+        self.s.interrupted = true;
+        self.s.deferred_seven.remove(&p);
+    }
+    pub(crate) fn clear_passes(&mut self, p: SeatId, draw: bool) {
+        if draw {
+            self.s.passed_pong.remove(p);
+        }
+        if !draw
+            && (self.rules.setup.require_missing_suit
+                || self.rules.setup.tile_inventory == TileInventorySpec::Kaxing84)
+        {
+            return;
+        }
+        self.s.missed_value.remove(p);
+        self.s.passed_win.remove(p);
+        let r = &mut self.seat_mut(p).restrictions;
+        if !r
+            .declared
+            .iter()
+            .any(|d| matches!(d, DeclarationKind::Riichi | DeclarationKind::DoubleRiichi))
+        {
+            r.missed_win_pass = false;
+        }
     }
     pub(crate) fn advance_setup(&mut self) -> ResultOf<()> {
         while self.s.opening != Opening::Done {
@@ -1003,7 +1127,7 @@ impl Game {
                 Opening::Done => unreachable!(),
             };
             if match step {
-                Opening::Bonus => self.rules.winning.allow_opening_win,
+                Opening::Bonus => self.rules.winning.allow_opening_win && !self.red_opening(),
                 Opening::Exchange => self.rules.setup.exchange.is_some(),
                 Opening::Missing => self.rules.setup.require_missing_suit,
                 _ => false,
@@ -1044,7 +1168,7 @@ impl Game {
                     ExchangeDirection::Clockwise => n.as_u8() - 1,
                     ExchangeDirection::Across => n.as_u8() / 2,
                     ExchangeDirection::DiceDetermined => {
-                        1 + (self.s.wall.dice_rolls().first().map_or(0, |r| r.sum)
+                        1 + (self.s.wall.dice_rolls().first().map_or(0, |r| r.sum())
                             % u16::from(n.as_u8() - 1)) as u8
                     }
                 };
@@ -1156,14 +1280,16 @@ impl Game {
             self.s.linked = None;
             self.s.chained = false;
         }
-        self.s.missed_value.remove(p);
-        self.s.passed_pong.remove(p);
-        let r = &mut self.seat_mut(p).restrictions;
-        if !r.riichi_locked {
-            r.missed_win_pass = false;
-        }
+        self.s.deferred_seven.remove(&p);
+        self.clear_passes(p, true);
         if !self.draw_one(p, cause)? {
             return Ok(());
+        }
+        if self.terminal_reds(p)? {
+            return Ok(());
+        }
+        if self.seat_count_flower_min() == Some(8) && self.can_flower_win(p) {
+            return self.self_win(p, true);
         }
         self.discard_due(p)
     }
@@ -1186,8 +1312,10 @@ impl Game {
             .layout
             .find_tile(h)
             .ok_or(EngineError::InvalidArgument)?;
+        self.s.ippatsu.remove(&p);
         let drawn = self.seat(p).drawn;
         let (tile, kind) = self.take(p, h)?;
+        self.reverse_chi(p, kind)?;
         self.release_jing(p, tile);
         let seat = self.seat_mut(p);
         seat.drawn = None;
@@ -1294,26 +1422,5 @@ pub(crate) fn regional_successor(k: TileKind) -> Option<TileKind> {
         TileKind::Dragon(Dragon::Green) => Some(TileKind::Dragon(Dragon::White)),
         TileKind::Dragon(Dragon::White) => Some(TileKind::Dragon(Dragon::Red)),
         _ => k.next_in_cycle(),
-    }
-}
-
-pub(crate) fn wuhan_neighbor(k: TileKind, forward: bool) -> Option<TileKind> {
-    if let TileKind::Suited { suit, rank, .. } = k {
-        return Some(TileKind::suited(
-            suit,
-            (rank + if forward { 0 } else { 7 }) % 9 + 1,
-        ));
-    }
-    let honors = Wind::ALL
-        .map(TileKind::Wind)
-        .into_iter()
-        .chain(Dragon::ALL.map(TileKind::Dragon))
-        .collect::<Vec<_>>();
-    let mut i = honors.iter().position(|&v| v == k)?;
-    loop {
-        i = (i + if forward { 1 } else { honors.len() - 1 }) % honors.len();
-        if honors[i] != TileKind::Dragon(Dragon::Red) {
-            return Some(honors[i]);
-        }
     }
 }

@@ -24,6 +24,7 @@ name = "mahjong-core"
 version = "0.1.0"
 dependencies = [
  "mahjong-rules-core",
+ "mahjong-rules-presets",
  "mahjong-types",
  "serde",
  "serde_json",

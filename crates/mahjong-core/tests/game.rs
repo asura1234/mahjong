@@ -1,18 +1,11 @@
 //! End-to-end tests. The core deliberately has no production dependency on
 //! presets. Import their definitions here to exercise the actual rule data.
-#[path = "../../mahjong-rules-presets/src/guangdong_dazhong.rs"]
-pub mod guangdong_dazhong;
-#[path = "../../mahjong-rules-presets/src/hubei_hunan.rs"]
-pub mod hubei_hunan;
-#[path = "../../mahjong-rules-presets/src/mcr_hk_tw.rs"]
-pub mod mcr_hk_tw;
-#[path = "../../mahjong-rules-presets/src/riichi.rs"]
-pub mod riichi;
-#[path = "../../mahjong-rules-presets/src/sichuan.rs"]
-pub mod sichuan;
 
 use mahjong_core::{Game, ReplayJsonl, SeatAccess};
 use mahjong_rules_core::{expand_inventory, RulesetExt};
+use mahjong_rules_presets::{
+    all_presets, asian_variants, hubei_hunan, mcr_hk_tw, regional_china, riichi, sichuan,
+};
 use mahjong_types::*;
 use std::io::Cursor;
 use SeatId as S;
@@ -21,6 +14,8 @@ fn config(preset: Ruleset) -> GameConfig {
     let ruleset = preset.resolve(&[]).unwrap();
     let n = ruleset.seat_count();
     GameConfig {
+        dealer_streak: 0,
+        honba: 0,
         id: "test".into(),
         ruleset,
         dealer: S::EAST,
@@ -436,8 +431,6 @@ fn rob(draw: TileKind) -> Table {
 fn deferred_promotion_does_not_leak_private_draw() {
     let mut a = rob(bamboo(2));
     let mut b = rob(bamboo(3));
-    // A changed draw may change the filler permutation. Swap the two
-    // reserved copies without changing the rest of the observer's deal.
     let view = a.decision(S::WEST);
     assert_eq!(view, b.decision(S::WEST));
     let before = a.g.snapshot().wall;
@@ -824,7 +817,7 @@ fn added_kong_split_keeps_fractional_native_and_replays_exactly() {
     let mut table = fixed(
         plain(),
         [vec![m(9)], vec![m(9), m(9), m(8)], wait(dots), wait(bamboo)],
-        &[m(1), m(2), m(6), m(9), m(5)],
+        &[m(1), m(7), m(6), m(9), m(5)],
     );
     table.discard(S::EAST, m(9));
     table.first(S::SOUTH, |a| matches!(a, Action::Pong(Some(_))));
@@ -873,7 +866,7 @@ fn kong_payment_adjustments_and_replacement_cause() {
     for cancel in [false, true] {
         let mut c = plain();
         if cancel {
-            c.ruleset.payments.settlement_rules = vec![SettlementRule::CancelGangOnGangShangPao];
+            c.ruleset.payments.settlement_rules.clear();
             c.ruleset.payments.kong_rules = vec![
                 KongPaymentRule::PayImmediate,
                 KongPaymentRule::CancelOnGangShangPao,
@@ -927,10 +920,6 @@ fn kong_payment_adjustments_and_replacement_cause() {
     }
 }
 
-#[path = "../../mahjong-rules-presets/src/asian_variants.rs"]
-pub mod asian_variants;
-#[path = "../../mahjong-rules-presets/src/regional_china.rs"]
-pub mod regional_china;
 #[test]
 fn post_deal_die_protects_only_the_selected_upper_tile() {
     let c = config(regional_china::hangzhou_flip());
@@ -979,15 +968,7 @@ fn post_deal_die_protects_only_the_selected_upper_tile() {
 
 #[test]
 fn other_preset_tables_reach_settlement() {
-    for preset in regional_china::regional_china_presets()
-        .into_iter()
-        .chain(asian_variants::asian_variant_presets())
-        .chain(hubei_hunan::hubei_hunan_presets())
-        .chain(guangdong_dazhong::guangdong_presets())
-        .chain(riichi::presets())
-        .chain(mcr_hk_tw::presets())
-        .chain(sichuan::presets())
-    {
+    for preset in all_presets() {
         let mut c = config(preset);
         for plan in c.sorting.values_mut() {
             *plan = SortPlan::Automatic;
@@ -1170,6 +1151,26 @@ fn wall_exhaustion_refunds_only_undisposed_receipts_and_checks_ready_hands() {
     t.first(S::EAST, |a| matches!(a, Action::Kong(Kong::Concealed(_))));
     assert_eq!(t.g.snapshot().wall.cursor.live_remaining, 0);
     t.discard(S::EAST, m(5));
+    let mut taken = Table::new(Game::restore(t.g.snapshot()).unwrap());
+    taken.act(S::SOUTH, Action::Win);
+    taken.pass();
+    let settled = taken.g.snapshot();
+    assert_eq!(settled.phase, Phase::Settlement);
+    let mut transferred = ExactRatio::ZERO;
+    for event in &settled.events {
+        if let EventKind::Paid(t) = &event.kind {
+            assert_ne!(t.reason, PaymentReason::KongRefund);
+            if t.reason == PaymentReason::KongTransfer {
+                assert_eq!(
+                    (t.from, t.to),
+                    (Account::Seat(S::EAST), Account::Seat(S::SOUTH))
+                );
+                transferred = transferred.checked_add(t.native).unwrap();
+            }
+        }
+    }
+    assert_eq!(transferred, ExactRatio::from_int(6));
+    taken.check();
     t.pass();
     let snap = t.g.snapshot();
     assert_eq!(snap.phase, Phase::Settlement);
@@ -1206,7 +1207,7 @@ fn missed_win_expiry_and_furiten_never_block_self_draw() {
     let mut t = fixed(
         c,
         [vec![m(5)], vec![m(5)], wait(dots), vec![]],
-        &[m(8), m(5)],
+        &[m(8), m(5), m(2), bamboo(4), bamboo(5), m(2)],
     );
     t.discard(S::EAST, m(5));
     assert!(t.decision(S::WEST).legal_actions().contains(&Action::Win));
@@ -1218,6 +1219,24 @@ fn missed_win_expiry_and_furiten_never_block_self_draw() {
     t.pass();
     t.act(S::WEST, Action::Draw);
     assert!(!t.decision(S::WEST).view().own.missed_win_pass);
+    assert!(t.decision(S::WEST).legal_actions().contains(&Action::Win));
     t.discard(S::WEST, m(5));
     assert!(t.g.view(t.access(S::WEST)).unwrap().own.in_furiten);
+    t.pass();
+    for (p, k) in [
+        (S::NORTH, m(2)),
+        (S::EAST, bamboo(4)),
+        (S::SOUTH, bamboo(5)),
+    ] {
+        t.act(p, Action::Draw);
+        t.discard(p, k);
+        if p == S::NORTH {
+            assert!(!t.decision(S::WEST).legal_actions().contains(&Action::Win));
+        }
+        t.pass();
+    }
+    t.act(S::WEST, Action::Draw);
+    let west = t.decision(S::WEST);
+    assert!(west.view().own.in_furiten);
+    assert!(west.legal_actions().contains(&Action::Win));
 }

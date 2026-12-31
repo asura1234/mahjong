@@ -13,7 +13,7 @@ use mahjong_types::{
 /// - Every row is non-empty (except when `expected_handles` is empty, where `[]` or `[[]]` is valid).
 /// - Every handle in `expected_handles` appears in `layout` **exactly once** (no missing, duplicate,
 ///   or foreign handles).
-pub fn validate_layout(
+pub(crate) fn validate_layout(
     layout: &HandLayout,
     expected_handles: &[SeatTileId],
 ) -> Result<(), EngineError> {
@@ -59,7 +59,7 @@ pub fn validate_layout(
 ///
 /// Rejects no-ops, a 3rd row, invalid gaps, and foreign handles with `Err(EngineError::InvalidArgument)`
 /// without mutating `layout`.
-pub fn apply_edit(
+pub(crate) fn apply_edit(
     layout: &mut HandLayout,
     edit: &LayoutEdit,
     expected_handles: &[SeatTileId],
@@ -73,11 +73,12 @@ pub fn apply_edit(
 
 /// Project a committed [`LayoutEdit`] into an opponent-observable [`VisibleMovement`]
 /// (strips private tile handles, hidden faces, and edit origin).
-pub fn describe_visible_movement(
+pub(crate) fn describe_visible_movement(
     seat: SeatId,
     before: &HandLayout,
     edit: &LayoutEdit,
 ) -> Option<VisibleMovement> {
+    before.apply(*edit)?;
     match *edit {
         LayoutEdit::Move { tile, row, gap } => {
             let (from_row, from_slot) = before.find_tile(tile)?;
@@ -119,7 +120,7 @@ pub fn describe_visible_movement(
 /// - Preserves the **first-seen order** of suit/honor/bonus groups (never imposes a universal
 ///   万/条/筒 order).
 /// - Sorts tiles by rank/order within each group, keeping equal copies stable.
-pub fn sort_opening(hand: &[TileRef]) -> HandLayout {
+pub(crate) fn sort_opening(hand: &[TileRef]) -> HandLayout {
     if hand.is_empty() {
         return HandLayout { rows: Vec::new() };
     }
@@ -152,7 +153,7 @@ pub fn sort_opening(hand: &[TileRef]) -> HandLayout {
 ///
 /// Returns `Some(edit)` if `layout` was updated, or `None` if `drawn` is already in place
 /// (skipping unchanged layouts) or not present.
-pub fn insert_retained_draw(
+pub(crate) fn insert_retained_draw(
     layout: &mut HandLayout,
     hand: &[TileRef],
     drawn: SeatTileId,
@@ -256,7 +257,7 @@ fn intra_group_key(kind: TileKind) -> (u8, u8) {
                 Flower::Orchid => 5,
                 Flower::Bamboo => 6,
                 Flower::Chrysanthemum => 7,
-                Flower::Extra(i) => 8u8.saturating_add(i),
+                Flower::Extra(i) => return (8, i),
             },
             0,
         ),
@@ -289,28 +290,22 @@ fn find_insertion_slot(
     // Case 1: Group already exists in the remaining hand.
     // Find the first occurrence of `drawn_group` and insert by rank within its block
     // (keeping equal copies stable by inserting after equal keys).
-    for (r_idx, row) in remaining_rows.iter().enumerate() {
-        let mut group_start: Option<usize> = None;
-        let mut group_end: usize = 0;
-        for (s_idx, &h) in row.iter().enumerate() {
-            if let Some(&k) = kind_by_handle.get(&h) {
-                if tile_group(k) == drawn_group {
-                    if group_start.is_none() {
-                        group_start = Some(s_idx);
-                    }
-                    group_end = s_idx + 1;
-                    if intra_group_key(k) > drawn_key {
-                        return (r_idx, s_idx);
-                    }
-                } else if group_start.is_some() {
-                    // End of the first contiguous block of `drawn_group` in this row.
-                    return (r_idx, group_end);
+    let mut block_end = None;
+    for (row, handles) in remaining_rows.iter().enumerate() {
+        for (slot, handle) in handles.iter().enumerate() {
+            let kind = kind_by_handle[handle];
+            if tile_group(kind) == drawn_group {
+                if intra_group_key(kind) > drawn_key {
+                    return (row, slot);
                 }
+                block_end = Some((row, slot + 1));
+            } else if let Some(end) = block_end {
+                return end;
             }
         }
-        if group_start.is_some() {
-            return (r_idx, group_end);
-        }
+    }
+    if let Some(end) = block_end {
+        return end;
     }
 
     // Case 2: New group not yet present in the remaining hand.
@@ -332,8 +327,8 @@ fn find_insertion_slot(
         return (0, 0);
     }
 
-    // New non-suited group: place in deterministic non-suited order (Winds < Dragons < Flowers < Animals < Jokers)
-    // after all suited tiles and any lower-ranked non-suited groups.
+    // Insert before the first higher-ranked non-suited group. Existing
+    // groups retain first-seen order, so a suit may follow that group.
     let target_rank = drawn_group.non_suited_rank();
     for (r_idx, row) in remaining_rows.iter().enumerate() {
         for (s_idx, &h) in row.iter().enumerate() {
@@ -347,8 +342,12 @@ fn find_insertion_slot(
     }
 
     // Otherwise append to the end of the last non-empty row (or row 0).
-    let last_row = remaining_rows.len().saturating_sub(1);
-    (last_row, remaining_rows.get(last_row).map_or(0, Vec::len))
+    remaining_rows
+        .iter()
+        .enumerate()
+        .rev()
+        .find(|(_, row)| !row.is_empty())
+        .map_or((0, 0), |(i, row)| (i, row.len()))
 }
 
 #[cfg(test)]
@@ -572,6 +571,108 @@ mod tests {
         assert_eq!(
             insert_retained_draw(&mut layout, &hand, SeatTileId(6)),
             None
+        );
+    }
+    #[test]
+    fn insert_retained_draw_appends_new_non_suited_group_to_last_non_empty_row() {
+        // 2-row hand after discarding the other tile in row 1, leaving the newly drawn East Wind
+        // as the sole tile in row 1: [[2p, 5p], [East]].
+        let hand = vec![
+            tref(1, TileKind::suited(Suit::Tong, 2)),
+            tref(2, TileKind::suited(Suit::Tong, 5)),
+            tref(3, TileKind::Wind(Wind::East)),
+        ];
+        let mut layout = HandLayout {
+            rows: vec![vec![SeatTileId(1), SeatTileId(2)], vec![SeatTileId(3)]],
+        };
+
+        let edit = insert_retained_draw(&mut layout, &hand, SeatTileId(3));
+
+        assert_eq!(
+        edit,
+        Some(LayoutEdit::Move {
+            tile: SeatTileId(3),
+            row: 0,
+            gap: 2,
+        }),
+        "new non-suited tile stranded alone in row 1 should append to the last non-empty row (row 0, gap 2)"
+    );
+        assert_eq!(
+            layout.rows,
+            vec![vec![SeatTileId(1), SeatTileId(2), SeatTileId(3)]]
+        );
+    }
+
+    #[test]
+    fn describe_visible_movement_rejects_invalid_and_noop_edits() {
+        let single_row = HandLayout {
+            rows: vec![vec![SeatTileId(1), SeatTileId(2)]],
+        };
+
+        // Merging a 1-row layout is illegal (before.apply(Merge) == None).
+        assert_eq!(
+            describe_visible_movement(SeatId::EAST, &single_row, &LayoutEdit::Merge),
+            None,
+            "Merge on a 1-row layout must not fabricate a VisibleMovement from row 1"
+        );
+
+        // Splitting after the last tile is illegal.
+        assert_eq!(
+            describe_visible_movement(
+                SeatId::EAST,
+                &single_row,
+                &LayoutEdit::Split {
+                    after: SeatTileId(2),
+                },
+            ),
+            None,
+            "Split after trailing tile must return None"
+        );
+
+        // No-op move is illegal.
+        assert_eq!(
+            describe_visible_movement(
+                SeatId::EAST,
+                &single_row,
+                &LayoutEdit::Move {
+                    tile: SeatTileId(1),
+                    row: 0,
+                    gap: 0,
+                },
+            ),
+            None,
+            "no-op Move must return None"
+        );
+
+        // Out-of-bounds row/gap move is illegal.
+        assert_eq!(
+            describe_visible_movement(
+                SeatId::EAST,
+                &single_row,
+                &LayoutEdit::Move {
+                    tile: SeatTileId(1),
+                    row: 5,
+                    gap: 99,
+                },
+            ),
+            None,
+            "out-of-bounds Move must return None"
+        );
+    }
+
+    #[test]
+    fn sort_opening_preserves_order_for_high_extra_flower_indices() {
+        let hand = vec![
+            tref(1, TileKind::Flower(Flower::Extra(248))),
+            tref(2, TileKind::Flower(Flower::Extra(247))),
+        ];
+
+        let layout = sort_opening(&hand);
+
+        assert_eq!(
+            layout.rows,
+            vec![vec![SeatTileId(2), SeatTileId(1)]],
+            "Flower::Extra(247) must sort before Flower::Extra(248) without u8 saturation"
         );
     }
 }

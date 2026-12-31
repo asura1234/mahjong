@@ -4,8 +4,8 @@
 //! opponent movement logs, restriction flags (`in_furiten` / `missed_win_pass`), or candidate ordering.
 
 use mahjong_types::{
-    ArrangementMode, ArrangementView, Coverage, Decision, DiscardMode, DiscardView,
-    DrawDiscardInput, PolicyInput, SeatRestrictions, TileCounts, TileKind, TreeSearchInput,
+    ArrangementMode, Coverage, Decision, DiscardMode, DrawDiscardInput, PolicyInput,
+    SeatRestrictions, TileCounts, TileKind, TreeSearchInput,
 };
 
 /// Test whether two discard histories compatible with `(pooled_counts, coverage)` could produce
@@ -18,29 +18,18 @@ use mahjong_types::{
 /// - If any tile in `waiting_tiles` appears in `pooled_counts` (matching by `base_kind()`), one
 ///   compatible history attributes that discard to the acting seat (triggering 振听/漏胡) while
 ///   another attributes it to an opponent in a prior turn (no restriction).
-/// - If `own.in_furiten`, `own.missed_win_pass`, or `own.post_chi_forbidden.is_some()` is set
-///   while `pooled_counts` is non-empty, the flag itself depends on hidden order/attribution.
-/// - A confirmed empty pool (`Coverage::Complete` and `pooled_counts.is_empty()`) is never
-///   ambiguous for discard-derived restrictions.
+/// - Active discard restrictions can outlive all unclaimed discards.
 pub fn check_pooled_ambiguity(
     pooled_counts: &TileCounts,
     coverage: Coverage,
     waiting_tiles: &[TileKind],
     own: &SeatRestrictions,
 ) -> bool {
-    if matches!(coverage, Coverage::Partial) {
-        return !waiting_tiles.is_empty()
-            || own.in_furiten
-            || own.missed_win_pass
-            || own.post_chi_forbidden.is_some();
-    }
-
-    if pooled_counts.is_empty() {
-        return false;
-    }
-
     if own.in_furiten || own.missed_win_pass || own.post_chi_forbidden.is_some() {
         return true;
+    }
+    if coverage == Coverage::Partial {
+        return !waiting_tiles.is_empty();
     }
 
     for &wait in waiting_tiles {
@@ -58,14 +47,8 @@ pub fn check_pooled_ambiguity(
 
 /// Convenience helper checking pooled-discard ambiguity directly on a [`Decision`].
 pub fn check_decision_pooled_ambiguity(decision: &Decision, waiting_tiles: &[TileKind]) -> bool {
-    let mut pooled = TileCounts::new();
-    for seat in &decision.view().table {
-        for d in &seat.discards {
-            pooled.add(d.tile, 1);
-        }
-    }
     check_pooled_ambiguity(
-        &pooled,
+        &decision.pooled_discard_counts(),
         Coverage::Complete,
         waiting_tiles,
         &decision.view().own,
@@ -89,26 +72,12 @@ pub fn build_policy_input(
 ) -> PolicyInput {
     let mut input = decision.policy_input(mode, arrangements);
 
-    if matches!(mode, DiscardMode::Pooled) {
-        // Guarantee no opponent movement history survives in Pooled mode.
-        input.others = input.others.map_values(|_, view| match view {
-            ArrangementView::WithMoves { layout, .. } => ArrangementView::LayoutOnly(layout),
-            other => other,
-        });
-
-        if hide_ambiguous_restrictions {
-            let ambiguous = match &input.discards {
-                DiscardView::Pooled { counts, coverage } => {
-                    check_pooled_ambiguity(counts, *coverage, &[], &input.own)
-                }
-                DiscardView::OrderedBySeat { .. } => false,
-            };
-            if ambiguous {
-                input.own.in_furiten = false;
-                input.own.missed_win_pass = false;
-                input.own.post_chi_forbidden = None;
-            }
-        }
+    // With no wait list the only ambiguity is an active restriction.
+    // Clearing these unconditionally also covers a fully claimed river.
+    if mode == DiscardMode::Pooled && hide_ambiguous_restrictions {
+        input.own.in_furiten = false;
+        input.own.missed_win_pass = false;
+        input.own.post_chi_forbidden = None;
     }
 
     input
@@ -128,17 +97,18 @@ pub fn build_tree_search_input(decision: &Decision) -> TreeSearchInput {
 mod tests {
     use super::*;
     use mahjong_types::{
-        Action, BranchId, ClaimPriorityConfig, ContinuationMode, DecisionId, DecisionKey, GameId,
-        HandId, HandLayout, MovementKind, NativeScore, ObligationId, Phase, PublicSeat,
-        RuleFeatures, SeatCount, SeatId, SeatMap, SeatScoringContext, SeatTileId, SeatView,
-        SelfDrawPaymentRule, Suit, TileInventorySpec, TileRef, VisibleDiscard, VisibleLayout,
-        VisibleMovement, VisibleSlot, Wind, WindowId,
+        Action, ArrangementView, BranchId, ClaimPriorityConfig, ContinuationMode, DecisionId,
+        DecisionKey, DiscardView, GameId, HandId, HandLayout, MovementKind, NativeScore,
+        ObligationId, Phase, PublicSeat, RuleFeatures, SeatCount, SeatId, SeatMap,
+        SeatScoringContext, SeatTileId, SeatView, SelfDrawPaymentRule, Suit, TileInventorySpec,
+        TileRef, VisibleDiscard, VisibleLayout, VisibleMovement, VisibleSlot, Wind, WindowId,
     };
 
     fn sample_decision(
         in_furiten: bool,
         missed_win_pass: bool,
         discards: Vec<VisibleDiscard>,
+        history: Vec<mahjong_types::VisibleEvent>,
     ) -> Decision {
         let mut others = SeatMap::new();
         others.insert(
@@ -159,6 +129,7 @@ mod tests {
         );
 
         let view = SeatView {
+            public_indicator_faces: Vec::new(),
             seat: SeatId::EAST,
             phase: Phase::Discard,
             dealer: SeatId::EAST,
@@ -202,7 +173,7 @@ mod tests {
                 },
             ],
             remaining: 50,
-            history: Vec::new(),
+            history,
         };
 
         let features = RuleFeatures {
@@ -217,6 +188,8 @@ mod tests {
             allows_kong: true,
             allows_riichi: true,
             allows_flowers: false,
+            north_extraction: false,
+            gameplay: None,
             has_wildcards: false,
             continuation: ContinuationMode::EndOnFirstWin,
             min_score_points: 0,
@@ -267,7 +240,7 @@ mod tests {
             claimed: false,
             riichi_declaration: false,
         }];
-        let decision = sample_decision(true, true, discards);
+        let decision = sample_decision(true, true, discards, vec![]);
 
         // Waiting on 3p when 3p is in the pool -> ambiguous!
         assert!(check_decision_pooled_ambiguity(
@@ -348,5 +321,27 @@ mod tests {
             &waits,
             &clean
         ));
+    }
+
+    #[test]
+    fn public_candidate_pair_survives_pooled_and_ordered_inputs() {
+        use mahjong_types::{PublicFact, VisibleEvent};
+        let candidates = [
+            TileKind::suited(Suit::Wan, 8),
+            TileKind::suited(Suit::Tong, 2),
+        ];
+        let decision = sample_decision(
+            false,
+            false,
+            vec![],
+            vec![VisibleEvent::Public(PublicFact::KongCandidates {
+                seat: SeatId::SOUTH,
+                candidates,
+            })],
+        );
+        for mode in [DiscardMode::OrderedBySeat, DiscardMode::Pooled] {
+            let policy = build_policy_input(&decision, mode, ArrangementMode::Hidden, true);
+            assert_eq!(policy.table.kong_candidates, [(SeatId::SOUTH, candidates)]);
+        }
     }
 }

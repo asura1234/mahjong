@@ -4,10 +4,10 @@
 //! with private fields and NO public constructors or serde derives so that external crates
 //! and bots can never forge or persist seat bindings.
 
-pub mod access;
-pub mod arrangement;
+mod access;
+mod arrangement;
 pub mod input;
-pub mod view;
+mod view;
 pub mod wall;
 
 pub use mahjong_rules_core;

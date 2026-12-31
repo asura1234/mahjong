@@ -1,7 +1,7 @@
 //! Replies are buffered until the entire window can commit in table order.
 //! No score, hand or active-seat change is allowed between replies.
+use crate::game::Replacement;
 use crate::game::{Game, ResultOf, Tile, HAND};
-use mahjong_rules_core::score_win;
 use mahjong_types::*;
 
 #[derive(Clone)]
@@ -156,6 +156,12 @@ impl Game {
             }
         }
         self.cause = None;
+        if self.s.flower_offer.is_some() {
+            return self.finish_flower(answers[0].0, answers.remove(0).1);
+        }
+        if let Some(Replacement::Candidates { actor, .. }) = self.s.replacement {
+            return self.resolve_candidates(actor, answers);
+        }
         let Some(o) = self.s.window.offer else {
             return self.finish_setup(answers);
         };
@@ -199,7 +205,13 @@ impl Game {
             }
         }
         for (e, (p, a)) in entries.iter().zip(&answers) {
-            if e.legal.contains(&Action::Win) && *a != Action::Win {
+            let shape_pass = self.rules.actions.priority.furiten_blocks_discard_win
+                && !e.legal.contains(&Action::Win)
+                && self
+                    .waits(*p, None)
+                    .iter()
+                    .any(|k| k.base_kind() == o.kind.base_kind());
+            if (e.legal.contains(&Action::Win) || shape_pass) && *a != Action::Win {
                 let priority = &self.rules.actions.priority;
                 let graded = self.rules.setup.require_missing_suit
                     || self.rules.setup.tile_inventory == TileInventorySpec::Kaxing84;
@@ -207,10 +219,20 @@ impl Game {
                     || priority.furiten_blocks_discard_win
                     || graded
                 {
+                    if self
+                        .rules
+                        .payments
+                        .settlement_rules
+                        .iter()
+                        .any(|r| matches!(r, SettlementRule::JiPingHuCap { .. }))
+                    {
+                        let mut faces = self.s.passed_win.remove(*p).unwrap_or_default();
+                        faces.push(o.kind.base_kind());
+                        self.s.passed_win.insert(*p, faces);
+                    }
                     if graded {
-                        if let Some(score) = self
-                            .win_input(*p, false)
-                            .and_then(|i| score_win(&self.rules, &i).ok())
+                        if let Some(score) =
+                            self.win_input(*p, false).and_then(|i| self.score(&i).ok())
                         {
                             self.s.missed_value.insert(*p, score.native_gain);
                         }
@@ -218,10 +240,7 @@ impl Game {
                     self.seat_mut(*p).restrictions.missed_win_pass = true;
                 }
             }
-            if self.rules.setup.require_missing_suit
-                && *a == Action::Pass
-                && e.legal.iter().any(|v| matches!(v, Action::Pong(_)))
-            {
+            if *a == Action::Pass && e.legal.iter().any(|v| matches!(v, Action::Pong(_))) {
                 let mut passed = self.s.passed_pong.remove(*p).unwrap_or_default();
                 passed.push(o.kind.base_kind());
                 self.s.passed_pong.insert(*p, passed);
@@ -245,6 +264,15 @@ impl Game {
                     .retain(|v| *v != kind);
             } else {
                 self.seat_mut(o.from).restrictions.riichi_locked = d.locks_hand && wins.is_empty();
+                if kind == DeclarationKind::Riichi && wins.is_empty() {
+                    self.s.ippatsu.insert(o.from);
+                    if !self.s.interrupted && self.seat(o.from).discards.len() == 1 {
+                        self.s.double_riichi.insert(o.from);
+                    }
+                }
+                if kind == DeclarationKind::BaoTing && wins.is_empty() {
+                    self.jj_declare(o.from)?;
+                }
                 if kind == DeclarationKind::LiangDao && wins.is_empty() {
                     self.s.first_liang_dao.get_or_insert(o.from);
                 }
@@ -276,6 +304,8 @@ impl Game {
         } else if let Some((i, m)) = call {
             let (p, a) = &answers[i];
             self.cause = Some(entries[i].key.clone());
+            self.interrupt(*p);
+            self.clear_passes(*p, false);
             self.s.linked = None;
             self.s.last_draw = None;
             self.s.chained = false;
@@ -306,8 +336,9 @@ impl Game {
                 self.s.meld_tiles.insert(id, tiles);
                 self.seat_mut(*p).melds.push(meld.clone());
                 self.emit(EventKind::Melded(meld));
+                self.jj_meld(*p, o.from, m, o.kind)?;
                 self.s.after_call = Some(m);
-                if m == MeldKind::Chi && self.rules.actions.priority.post_chi_same_tile_forbidden {
+                if self.rules.actions.priority.post_chi_same_tile_forbidden {
                     self.seat_mut(*p).restrictions.post_chi_forbidden = Some(o.kind);
                 }
             }
@@ -336,13 +367,14 @@ impl Game {
         self.cause = None;
         self.s.window = Window::default();
         if end {
+            self.record_winners(&wins);
             return self.finish(SettlementReason::ViolationEndHand);
         }
         if !wins.is_empty() {
             return self.after_wins(o.from, &wins);
         }
         if let Some((p, id)) = replacement {
-            return self.draw(p, DrawCause::KongReplacement(id));
+            return self.replace_kong(p, id);
         }
         if let Some((i, _)) = call {
             if let Action::Declare(d) = &answers[i].1 {
@@ -392,9 +424,106 @@ impl Game {
             _ => return Err(EngineError::InvalidArgument),
         };
         let id = self.complete_kong(p, kind, tiles, None, old)?;
-        self.draw(p, DrawCause::KongReplacement(id))
+        self.replace_kong(p, id)
     }
-    fn complete_kong(
+    fn replace_kong(&mut self, p: SeatId, kong: EventId) -> ResultOf<()> {
+        if self.rules.actions.priority.allow_two_tile_kong_replacement
+            && self.remaining() >= 2
+            && !self.waits(p, None).is_empty()
+        {
+            self.s.replacement = Some(Replacement::Choose(kong));
+            return self.open_window(Phase::Draw, Some(p), vec![p], None);
+        }
+        self.draw(p, DrawCause::KongReplacement(kong))
+    }
+    pub(crate) fn choose_replacement(
+        &mut self,
+        p: SeatId,
+        choice: KongReplacementChoice,
+    ) -> ResultOf<()> {
+        let Some(Replacement::Choose(kong)) = self.s.replacement.take() else {
+            return Err(EngineError::InvalidRecord);
+        };
+        if choice == KongReplacementChoice::Single {
+            return self.draw(p, DrawCause::KongReplacement(kong));
+        }
+        let mut draw = || {
+            self.s
+                .wall
+                .draw_replacement()
+                .ok_or(EngineError::InvalidRecord)
+        };
+        let tiles = [draw()?, draw()?];
+        let event = self.emit(EventKind::KongCandidates {
+            seat: p,
+            kong_event_id: kong,
+            candidates: tiles,
+        });
+        // The public pair has one physical owner throughout both decision windows.
+        self.s.win_area.extend(tiles);
+        self.s.replacement = Some(Replacement::Candidates {
+            actor: p,
+            kong,
+            event,
+            tiles,
+        });
+        self.open_window(Phase::Draw, Some(p), vec![p], None)?;
+        self.s.window.simultaneous = true;
+        Ok(())
+    }
+    pub(crate) fn candidate_input(&self, p: SeatId, which: KongCandidate) -> Option<WinInput> {
+        let Replacement::Candidates {
+            actor,
+            kong,
+            event,
+            tiles,
+        } = self.s.replacement?
+        else {
+            return None;
+        };
+        let source = if p == actor {
+            WinSource::SelfDraw {
+                draw: event,
+                cause: DrawCause::KongReplacement(kong),
+            }
+        } else {
+            WinSource::Discard {
+                discard: event,
+                from: actor,
+            }
+        };
+        let tile = tiles[usize::from(which == KongCandidate::Second)].1;
+        Some(self.scoring_input(p, source, tile, None))
+    }
+    fn resolve_candidates(
+        &mut self,
+        actor: SeatId,
+        answers: Vec<(SeatId, Action)>,
+    ) -> ResultOf<()> {
+        let mut inputs = vec![];
+        for (p, action) in answers {
+            if let Action::WinKongCandidate(which) = action {
+                inputs.push(
+                    self.candidate_input(p, which)
+                        .ok_or(EngineError::InvalidRecord)?,
+                );
+            }
+        }
+        if inputs.is_empty() && self.s.phase == Phase::Draw {
+            self.open_window(Phase::DiscardClaims, None, self.ordered(actor), None)?;
+            self.s.window.simultaneous = true;
+            return Ok(());
+        }
+        self.s.replacement = None;
+        let wins = inputs.iter().map(|i| i.context.winner).collect::<Vec<_>>();
+        if wins.is_empty() {
+            self.seat_mut(actor).restrictions.riichi_locked = true;
+            return self.next_turn(actor);
+        }
+        self.book_wins(inputs)?;
+        self.after_wins(actor, &wins)
+    }
+    pub(crate) fn complete_kong(
         &mut self,
         p: SeatId,
         kind: MeldKind,
@@ -402,6 +531,8 @@ impl Game {
         mut from: Option<SeatId>,
         old: Option<MeldId>,
     ) -> ResultOf<EventId> {
+        self.interrupt(p);
+        self.seat_mut(p).drawn = None;
         let id = if let Some(id) = old {
             let mut prev = self
                 .s

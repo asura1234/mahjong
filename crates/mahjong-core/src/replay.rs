@@ -1,5 +1,6 @@
 //! Replay executes recorded commands, checking their consequences byte-for-byte
-//! at transition boundaries. No controller, clock or new shuffle participates.
+//! at transition boundaries. Seeded deals verify the original shuffle. Fixed
+//! imports use the recorded ring and dice without consulting a controller.
 pub mod jsonl;
 use crate::{
     access::SessionBinding,
@@ -117,6 +118,7 @@ impl Game {
                 .collect(),
         });
         Snapshot {
+            source: self.source,
             format_version: HISTORY_FORMAT_VERSION,
             engine_version: VERSION.into(),
             game_id: self.id.clone(),
@@ -155,7 +157,7 @@ impl Game {
                 format_version: snapshot.format_version,
                 engine_version: snapshot.engine_version.clone(),
                 game_id: snapshot.game_id.clone(),
-                source: GameSource::EngineTest,
+                source: snapshot.source,
                 view: RecordView::Full,
                 ruleset: snapshot.ruleset.clone(),
                 seats: snapshot.starting_seats.clone(),
@@ -174,15 +176,47 @@ impl Game {
         }
         Ok(g)
     }
-    pub fn resume_from(start: &SavedPosition, id: GameId) -> ResultOf<Self> {
-        if id == start.snapshot.game_id
-            || start.at != start.snapshot.cursor
-            || start.source.game_id != start.snapshot.game_id
-            || start.snapshot.pending_window.is_none()
+    /// Validate even the parts that will be discarded before making a
+    /// reusable position. Ordinary restore keeps partial replies and siblings.
+    fn training_start(start: &SavedPosition) -> ResultOf<Self> {
+        let snap = &start.snapshot;
+        if start.source.game_id != snap.game_id
+            || snap
+                .pending_window
+                .as_ref()
+                .is_none_or(|w| !w.submitted_replies.is_empty())
         {
             return Err(EngineError::InvalidArgument);
         }
-        let mut g = Self::restore(start.snapshot.clone())?;
+        let game = Self::restore(snap.clone())?;
+        let has_siblings = snap.events.iter().any(|e| {
+            matches!(e.kind,
+            EventKind::BranchStarted(parent) if parent.sequence.0 + 1 != e.sequence.0)
+        });
+        // A compacted fork still names its position in the original archive.
+        if start.at != snap.cursor
+            && (has_siblings
+                || snap.branch == BranchId(0)
+                || start.at.branch != snap.branch
+                || start.at.hand != snap.hand
+                || start.at.sequence <= snap.cursor.sequence)
+        {
+            return Err(EngineError::InvalidArgument);
+        }
+        if has_siblings {
+            // Replay the verified commands again without copying the abandoned
+            // suffixes. The engine assigns all linked IDs in compact order.
+            Self::replay_path(&game.full_record(), snap.cursor, true)
+        } else {
+            Ok(game)
+        }
+    }
+
+    pub fn resume_from(start: &SavedPosition, id: GameId) -> ResultOf<Self> {
+        if id == start.snapshot.game_id {
+            return Err(EngineError::InvalidArgument);
+        }
+        let mut g = Self::training_start(start)?;
         g.id = id.clone();
         // Rewrite routing addresses, including the replayable prefix. The
         // source identity stays in SavedPosition, never in a live key.
@@ -197,12 +231,17 @@ impl Game {
         Ok(g)
     }
     pub fn replay(record: &FullRecord, at: ReplayPoint) -> ResultOf<Self> {
+        if record.meta.engine_version != VERSION {
+            return Err(EngineError::IncompatibleEngine {
+                recorded: record.meta.engine_version.clone(),
+                expected: VERSION.into(),
+            });
+        }
         Self::rebuild(record, at).map_err(|_| EngineError::InvalidRecord)
     }
     fn rebuild(record: &FullRecord, at: ReplayPoint) -> ResultOf<Self> {
         let meta = &record.meta;
         if meta.view != RecordView::Full
-            || meta.engine_version != VERSION
             || meta.format_version != HISTORY_FORMAT_VERSION
             || record
                 .events
@@ -214,6 +253,28 @@ impl Game {
         {
             return Err(EngineError::InvalidRecord);
         }
+        // Every branch occupies one uninterrupted segment of the global log.
+        // Replaying each tail validates siblings as well as any retained future.
+        for (i, event) in record.events.iter().enumerate() {
+            let next = record.events.get(i + 1);
+            if next.is_none_or(|next| next.branch != event.branch) {
+                if next.is_some_and(|e| !matches!(e.kind, EventKind::BranchStarted(_))) {
+                    return Err(EngineError::InvalidRecord);
+                }
+                let tail = point(event);
+                if tail != at && tail != meta.resume_point {
+                    Self::replay_path(record, tail, false)?;
+                }
+            }
+        }
+        if at != meta.resume_point {
+            Self::replay_path(record, meta.resume_point, false)?;
+        }
+        Self::replay_path(record, at, false)
+    }
+
+    fn replay_path(record: &FullRecord, at: ReplayPoint, compact: bool) -> ResultOf<Self> {
+        let meta = &record.meta;
         let end = usize::try_from(at.sequence.0).map_err(|_| EngineError::InvalidRecord)?;
         let events = record.events.get(..end).ok_or(EngineError::InvalidRecord)?;
         if events.last().map(point) != Some(at) {
@@ -223,18 +284,27 @@ impl Game {
             return Err(EngineError::InvalidRecord);
         };
         let c = GameConfig {
+            dealer_streak: deal.dealer_streak,
+            honba: deal.honba,
             id: meta.game_id.clone(),
             ruleset: meta.ruleset.clone(),
             seats: meta.seats.clone(),
             sorting: meta.sorting.clone(),
             dealer: deal.dealer,
-            seed: ShuffleSeed(0),
+            seed: deal
+                .deal_seed
+                .as_ref()
+                .map_or(ShuffleSeed(0), |seed| seed.seed),
         };
-        let (mut g, _) = Self::start_with_fixed_dice(
-            c,
-            original_ring(deal, &meta.ruleset.setup.wall_procedure)?,
-            deal.wall.dice_rolls.clone(),
-        )?;
+        let (mut g, _) = if deal.deal_seed.is_some() {
+            Self::start(c)?
+        } else {
+            Self::start_with_fixed_dice(
+                c,
+                original_ring(deal, &meta.ruleset.setup.wall_procedure)?,
+                deal.wall.dice_rolls.clone(),
+            )?
+        };
         g.source = meta.source;
         // Walk backwards through fork points, then verify the selected path
         // forwards. Sibling events retain their original global sequence IDs.
@@ -262,14 +332,27 @@ impl Game {
         if events.get(..g.events.len()) != Some(&g.events) || limit < g.events.len() {
             return Err(EngineError::InvalidRecord);
         }
-        g.run_segment(&events[..limit])?;
+        g.run_segment(&events[..limit], 0)?;
         for (i, limit, branch, parent) in path.into_iter().rev() {
-            g.events = events[..i].to_vec();
-            g.branch_at(branch, parent)?;
-            if g.events.last() != Some(&events[i]) {
+            if g.events.len() != parent.sequence.0 as usize && !compact {
                 return Err(EngineError::InvalidRecord);
             }
-            g.run_segment(&events[..limit])?;
+            if compact {
+                g.branch_at(
+                    branch,
+                    point(g.events.last().ok_or(EngineError::InvalidRecord)?),
+                )?;
+            } else {
+                g.events.extend_from_slice(&events[g.events.len()..i]);
+                g.branch_at(branch, parent)?;
+                if g.events.last() != Some(&events[i]) {
+                    return Err(EngineError::InvalidRecord);
+                }
+            }
+            let omitted = (i + 1)
+                .checked_sub(g.events.len())
+                .ok_or(EngineError::InvalidRecord)?;
+            g.run_segment(&events[..limit], omitted)?;
         }
         if at == meta.resume_point && (meta.active_branch != at.branch || g.status() != meta.status)
         {
@@ -280,8 +363,10 @@ impl Game {
         g.verify_ledger_conservation()?;
         Ok(g)
     }
-    fn run_segment(&mut self, events: &[Event]) -> ResultOf<()> {
-        let mut next = self.events.len();
+    // A nonzero offset is used only when re-numbering commands that have
+    // already passed exact replay on the full record.
+    fn run_segment(&mut self, events: &[Event], omitted: usize) -> ResultOf<()> {
+        let mut next = self.events.len() + omitted;
         while next < events.len() {
             let e = &events[next];
             let key = || e.cause.clone().ok_or(EngineError::InvalidRecord);
@@ -323,12 +408,12 @@ impl Game {
                 next += 1;
                 continue;
             }
-            if events.get(before..after) != Some(&self.events[before..]) {
+            if omitted == 0 && events.get(before..after) != Some(&self.events[before..]) {
                 return Err(EngineError::InvalidRecord);
             }
-            next = after;
+            next = after + omitted;
         }
-        if self.checkpoint_events() != events {
+        if next != events.len() || (omitted == 0 && self.checkpoint_events() != events) {
             return Err(EngineError::InvalidRecord);
         }
         Ok(())
@@ -350,13 +435,19 @@ impl Game {
     }
     pub fn fork(&self, branch: BranchId) -> ResultOf<(Self, Transition)> {
         let mut child = Self::restore(self.snapshot())?;
-        child.source = self.source;
         // Branch from the start of the batch. Preserve even a parent's
         // partially collected replies in its own private history.
         let parent = point(child.events.last().unwrap());
+        let committed = child.events.len();
         child.events = child.checkpoint_events();
         child.events.extend_from_slice(&self.future);
-        let start = child.events.len();
+        // A rewind already owns a durable suffix. A live partial window
+        // has never emitted its checkpoint replies to the append-only host.
+        let start = if self.future.is_empty() {
+            committed
+        } else {
+            child.events.len()
+        };
         child.branch_at(branch, parent)?;
         let t = child.transition(start);
         Ok((child, t))

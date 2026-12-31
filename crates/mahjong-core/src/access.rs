@@ -16,7 +16,7 @@ static NEXT_SESSION_NONCE: AtomicU64 = AtomicU64::new(1);
 /// Intentionally has private fields, no public constructor, and no serde derives.
 /// Never persisted in snapshots or replay records.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SessionBinding {
+pub(crate) struct SessionBinding {
     nonce: u64,
 }
 
@@ -50,7 +50,7 @@ impl SessionBinding {
 /// Engine-issued, unforgeable capability binding one controller to one [`SeatId`] on one live `Game`.
 ///
 /// Intentionally has private fields, no public constructor, and no serde derives.
-/// Rebinding, restore, replay, fork, and mid-hand resume allocate a new [`SessionBinding`],
+/// Rebinding, restore, replay, fork, and mid-hand resume allocate a new `SessionBinding`,
 /// automatically invalidating all prior `SeatAccess` tokens.
 #[derive(PartialEq, Eq, Hash)]
 pub struct SeatAccess {
@@ -108,7 +108,7 @@ impl SeatAccess {
 /// Bind a fresh set of [`SeatAccess`] tokens for all `seats` under `session`.
 ///
 /// External callers cannot invoke this without a crate-internal [`SessionBinding`].
-pub fn bind_seats_helper(
+pub(crate) fn bind_seats_helper(
     session: SessionBinding,
     seats: impl IntoIterator<Item = SeatId>,
 ) -> SeatMap<SeatAccess> {
