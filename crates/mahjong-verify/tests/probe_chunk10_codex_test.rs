@@ -620,3 +620,54 @@ fn a_fifth_suited_copy_cannot_break_either_wind_quad() {
     hand.push(two);
     assert_eq!((before, shanten(&r, &hand, &calls, None)), (2, 1));
 }
+
+#[test]
+fn one_red_dragon_cannot_extend_two_suited_quads_after_breaking_east() {
+    use mahjong_types::{Effect, HandPattern, WildcardConstraint};
+
+    let mut preset = preset_by_id("guangdong-hongzhong-wang").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        match &mut clause.effect {
+            Effect::ConfigureWildcard(w) => {
+                w.constraint = WildcardConstraint::SuitedOnly;
+                w.max_per_hand = Some(1);
+            }
+            Effect::AcceptShape(shape @ HandPattern::SevenPairs { .. }) => {
+                let no_gen = HandPattern::Not(Box::new(HandPattern::Custom("gen".into())));
+                *shape = HandPattern::AllOf(vec![no_gen]);
+            }
+            _ => {}
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let mut hand = tiles("11119999", "5", "");
+    hand.extend([TileKind::Wind(Wind::East); 4]);
+    let mut standard = r.clone();
+    standard
+        .winning
+        .accepted_shapes
+        .retain(|p| matches!(p, HandPattern::SetsAndPair { .. }));
+    assert_eq!(shanten(&standard, &hand, &[], None), 2);
+    assert!(winning_tiles(&r, &hand, &[], &[], None, None).is_empty());
+
+    // Exchanging East leaves two suited quads competing for one Red.
+    // Any other exchange leaves all four East.
+    for i in [0, 4, 8, 9] {
+        let mut after = hand.clone();
+        for (_, draw) in mahjong_rules_core::expand_inventory(&r.setup.tile_inventory) {
+            if hand.iter().filter(|&&t| t == draw).count() == 4 {
+                continue;
+            }
+            after[i] = draw;
+            assert!(winning_tiles(&r, &after, &[], &[], None, None).is_empty());
+        }
+    }
+    let draw = TileKind::suited(Suit::Tong, 6);
+    let mut ready = hand.clone();
+    ready[9] = draw;
+    ready[0] = TileKind::suited(Suit::Tiao, 8);
+    check_wait(&r, ready, &[], TileKind::Dragon(Dragon::Red));
+    let before = shanten(&r, &hand, &[], None);
+    hand.push(draw);
+    assert_eq!((before, shanten(&r, &hand, &[], None)), (2, 1));
+}
