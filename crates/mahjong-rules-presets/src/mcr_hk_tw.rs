@@ -203,7 +203,7 @@ fn flowers(allow_discard: bool, flower_win_min: Option<u8>) -> Rule {
                 Predicate::All(vec![
                     pending,
                     Predicate::Any(vec![
-                        not(Predicate::Fact(Fact::OpeningPhase)),
+                        not(public_fact("deferred_seven_flower_win")),
                         Predicate::Fact(Fact::IsDealer),
                         Predicate::Fact(Fact::FlowerCountGte(8)),
                     ]),
@@ -886,7 +886,13 @@ mod tests {
             classify_attempt(&hk, ActionKind::FlowerWin, |f| seven(f) || pending(f)),
             Ruling::Legal
         );
-        let dealt_seven = |f: &Fact| seven(f) || pending(f) || matches!(f, Fact::OpeningPhase);
+        let opening_seven = |f: &Fact| seven(f) || pending(f) || matches!(f, Fact::OpeningPhase);
+        assert_eq!(
+            classify_attempt(&hk, ActionKind::FlowerWin, opening_seven),
+            Ruling::Legal
+        );
+        let deferred_seven = |f: &Fact| matches!(f, Fact::Custom { name, .. } if name == "deferred_seven_flower_win");
+        let dealt_seven = |f: &Fact| opening_seven(f) || deferred_seven(f);
         assert!(matches!(
             classify_attempt(&hk, ActionKind::FlowerWin, dealt_seven),
             Ruling::Impossible(_)
@@ -898,11 +904,7 @@ mod tests {
                 Ruling::Legal
             );
         }
-        let deferred = |f: &Fact| {
-            seven(f)
-                || matches!(f, Fact::OwnDrawTurn)
-                || matches!(f, Fact::Custom { name, .. } if name == "deferred_seven_flower_win")
-        };
+        let deferred = |f: &Fact| seven(f) || matches!(f, Fact::OwnDrawTurn) || deferred_seven(f);
         assert_eq!(
             classify_attempt(&hk, ActionKind::FlowerWin, deferred),
             Ruling::Legal

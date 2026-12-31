@@ -213,7 +213,7 @@ fn wuhan(
         &mut preset,
         "last_four",
         vec![
-            block(ActionKind::Kong, Is(Fact::WallRemainingLte(3)), "last_four"),
+            block(ActionKind::Kong, Is(Fact::WallRemainingLte(4)), "last_four"),
             block(
                 ActionKind::Discard,
                 Is(Fact::WallRemainingLte(3)),

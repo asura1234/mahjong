@@ -381,7 +381,10 @@ pub(crate) mod practice {
             "missed_win",
             vec![clause(
                 Hook::Restrict(ActionKind::Win),
-                All(vec![Is(Fact::DiscardResponse), Is(restriction)]),
+                All(vec![
+                    Any(vec![Is(Fact::DiscardResponse), Is(Fact::RobKongResponse)]),
+                    Is(restriction),
+                ]),
                 Effect::Impossible(BlockReason::RestrictedBy("missed_win".into())),
             )],
         );
@@ -706,11 +709,17 @@ mod tests {
                     || (passed && *fact == own("passed_win_face"))
             })
         };
-        assert_eq!(win(&ji, Fact::DiscardResponse, false), Ruling::Legal);
-        assert!(matches!(
-            win(&ji, Fact::DiscardResponse, true),
-            Ruling::Impossible(_)
-        ));
+        for phase in [Fact::DiscardResponse, Fact::RobKongResponse] {
+            assert_eq!(win(&ji, phase.clone(), false), Ruling::Legal);
+            assert!(matches!(win(&ji, phase, true), Ruling::Impossible(_)));
+        }
+        assert_eq!(
+            classify_attempt(&ji, ActionKind::Win, |f| {
+                matches!(f, Fact::OwnDiscardTurn | Fact::CanSelfDrawWin)
+                    || *f == own("passed_win_face")
+            }),
+            Ruling::Legal
+        );
         assert!(matches!(
             win(&tui, Fact::DiscardResponse, false),
             Ruling::Impossible(_)

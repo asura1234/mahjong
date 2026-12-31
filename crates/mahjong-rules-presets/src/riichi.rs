@@ -437,6 +437,7 @@ fn riichi_yaku_rule(seats: SeatCount, with_aka_dora: bool, with_held_north_bonus
         yaku_clause("ryanpeikou", 3, true),
         yaku_clause("honitsu", 3, true),
         yaku_clause("junchan", 3, true),
+        yaku_clause("renho", 5, true),
         yaku_clause("chinitsu", 6, true),
         yaku_clause("tian_hu", 13, true),
         yaku_clause("di_hu", 13, true),
@@ -531,6 +532,9 @@ mod tests {
             assert!(resolved.winning.require_qualifying_pattern);
             assert_eq!(resolved.winning.min_score_points, 1);
             assert!(resolved.winning.min_score_excludes_bonus);
+            assert!(resolved.scoring.patterns.iter().any(|p| {
+                p.pattern.as_str() == "renho" && p.qualifying && p.value == AwardValue::Fan(5)
+            }));
             assert!(resolved.actions.priority.furiten_blocks_discard_win);
             assert!(resolved
                 .actions
