@@ -370,3 +370,38 @@ fn nondealer_first_draw_before_any_call_pays_nine_per_opponent() {
     t.play(S, Action::Win);
     assert_eq!(t.win_gain(S), NativeAmount(27));
 }
+
+#[test]
+fn xueliu_second_self_draw_without_a_discard_does_not_repeat_di_hu() {
+    let mut t = Table::new(
+        rules("sichuan-xueliu"),
+        ["999p 9s", "12345678m 23455p", "456s", "789s"],
+        "9m 123s 9m",
+        Tiao,
+    );
+    t.discard(E, TileKind::suited(Tiao, 9));
+    t.resolve(&[]);
+    t.play(S, Action::Draw);
+    t.play(S, Action::Win);
+    for p in [W, N, E] {
+        t.discard_draw(p);
+        t.resolve(&[]);
+    }
+    t.play(S, Action::Draw);
+    t.play(S, Action::Win);
+
+    let awards: Vec<_> = t
+        .game
+        .snapshot()
+        .events
+        .into_iter()
+        .filter_map(|event| match event.kind {
+            EventKind::Won { seat: S, score, .. } => Some((
+                score.native_gain,
+                score.patterns.iter().any(|a| a.pattern.as_str() == "di_hu"),
+            )),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(awards, [(NativeAmount(27), true), (NativeAmount(6), false)]);
+}

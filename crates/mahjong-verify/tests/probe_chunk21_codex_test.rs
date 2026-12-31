@@ -130,7 +130,7 @@ fn a_claimed_wait_with_public_owner_is_absent_from_pooled_ambiguity() {
                 ),
                 (SeatId::EAST, Phase::DiscardClaims) => {
                     let input =
-                        build_policy_input(&d, DiscardMode::Pooled, ArrangementMode::Hidden, true);
+                        build_policy_input(&d, DiscardMode::Pooled, ArrangementMode::Hidden);
                     let DiscardView::Pooled { counts, coverage } = input.discards else {
                         panic!()
                     };
@@ -174,7 +174,7 @@ fn pooled_attempt_order_does_not_identify_a_missed_win() {
     assert!(!before.view().own.missed_win_pass && after.view().own.missed_win_pass);
     assert!(before.legal_actions().contains(&Action::Win));
     assert!(!after.legal_actions().contains(&Action::Win));
-    let project = |d| build_policy_input(d, DiscardMode::Pooled, ArrangementMode::Hidden, true);
+    let project = |d| build_policy_input(d, DiscardMode::Pooled, ArrangementMode::Hidden);
     let (mut a, mut b) = (project(&before), project(&after));
     let a_attempts = std::mem::take(&mut a.attempts);
     let b_attempts = std::mem::take(&mut b.attempts);

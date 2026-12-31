@@ -164,3 +164,30 @@ fn active_indicator_wild_changes_shanghai_distance() {
     assert_eq!(shanten(&r, &hand, &[], None), 0);
     assert_eq!(shanten_with_wildcards(&r, &hand, &[], None, &[east]), -1);
 }
+
+#[test]
+fn fourth_east_can_pair_with_a_vietnamese_wind_joker() {
+    let r = rules("vietnam-160");
+    let mut hand = tiles("123456", "123", "");
+    hand.extend([TileKind::Wind(Wind::East); 4]);
+    let joker = TileKind::Joker(JokerSlot::Specific(6));
+    // Three East form a pung. The fourth and hỉ form the pair.
+    check_wait(&r, hand, &[], joker);
+}
+
+#[test]
+fn mixed_flush_conjunction_keeps_a_legal_standard_wait() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let mut preset = preset_by_id("riichi-wrc-2025").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        if let Effect::AcceptShape(shape) = &mut clause.effect {
+            *shape =
+                HandPattern::AllOf(vec![shape.clone(), HandPattern::Custom("hun_yi_se".into())]);
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let mut hand = tiles("1234567895", "", "");
+    hand.extend([TileKind::Wind(Wind::East); 3]);
+    check_wait(&r, hand, &[], TileKind::suited(Suit::Wan, 5));
+}

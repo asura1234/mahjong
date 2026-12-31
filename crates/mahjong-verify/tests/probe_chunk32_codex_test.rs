@@ -488,3 +488,148 @@ fn shanten_allows_revealed_shanghai_wildcard_to_complete_the_pair() {
         )
     );
 }
+
+#[test]
+fn search_accepts_a_winning_changsha_kong_candidate() {
+    use mahjong_bots::Bot;
+
+    let mut hand = vec![TileKind::suited(Suit::Wan, 1); 4];
+    hand.extend((1..=6).map(dots));
+    hand.extend([bamboo(7), bamboo(8), bamboo(9), bamboo(2)]);
+    let mut table = Table::fixed("changsha", &hand, &[(107, dots(8)), (106, bamboo(2))]);
+    if table.game.snapshot().phase == Phase::Setup {
+        let GameStatus::Waiting(keys) = table.game.status() else {
+            panic!("expected opening decisions")
+        };
+        for key in keys {
+            table.act(key.seat, Action::Pass);
+        }
+    }
+    let kong = table
+        .decision(EAST)
+        .legal_actions()
+        .iter()
+        .find(|a| matches!(a, Action::Kong(Kong::Concealed(_))))
+        .unwrap()
+        .clone();
+    table.act(EAST, kong);
+    table.act(
+        EAST,
+        Action::ChooseKongReplacement(KongReplacementChoice::ExposeTwo),
+    );
+    let input = table.decision(EAST).tree_search_input();
+    let win = Action::WinKongCandidate(KongCandidate::Second);
+    assert!(input.legal.contains(&win) && input.legal.contains(&Action::Pass));
+    let bot = TreeSearchBot::new(table.game.ruleset().clone());
+    table.act(EAST, win.clone());
+    assert!(table
+        .game
+        .full_record()
+        .events
+        .iter()
+        .any(|event| { matches!(event.kind, EventKind::Won { seat: EAST, .. }) }));
+    assert_eq!(bot.choose(&input), Ok(win));
+}
+
+#[test]
+fn search_liang_dao_keeps_the_revealed_hand_for_the_next_draw() {
+    let mut hand: Vec<_> = (1..=6).map(dots).collect();
+    hand.extend((1..=3).map(bamboo));
+    hand.extend((7..=9).map(bamboo));
+    hand.extend([dots(9), RED]);
+    let mut table = Table::fixed(
+        "hubei-kawuxing",
+        &hand,
+        &[(40, RED), (41, RED), (42, dots(9))],
+    );
+    let input = table.decision(EAST).tree_search_input();
+    assert!(input.offered.is_none());
+    let declaration = rank(table.game.ruleset(), &input, 1)
+        .into_iter()
+        .find(|e| {
+            matches!(&e.action, Action::Declare(d)
+            if d.kind == DeclarationKind::LiangDao && d.discard == input.drawn
+                && d.exposed_tiles.len() == 13)
+        })
+        .unwrap();
+    table.act(EAST, declaration.action.clone());
+    for seat in [SeatId::SOUTH, SeatId::WEST, EAST] {
+        let GameStatus::Waiting(keys) = table.game.status() else {
+            panic!("expected response window")
+        };
+        for key in keys {
+            table.act(key.seat, Action::Pass);
+        }
+        table.act(seat, Action::Draw);
+        if seat != EAST {
+            let drawn = table.decision(seat).view().drawn.unwrap();
+            table.act(seat, Action::Discard(drawn));
+        }
+    }
+    let after = table.decision(EAST).tree_search_input();
+    assert!(after.legal.contains(&Action::Win));
+    assert!(after
+        .hand
+        .iter()
+        .any(|t| Some(t.handle) == after.drawn && t.kind == dots(9)));
+    assert_eq!(declaration.waits, [dots(9)]);
+}
+
+#[test]
+fn search_chi_ranks_only_discards_allowed_after_the_call() {
+    let south = SeatId::SOUTH;
+    let hand = [
+        dots(2),
+        dots(2),
+        dots(3),
+        dots(4),
+        dots(7),
+        dots(8),
+        dots(9),
+        bamboo(1),
+        bamboo(2),
+        bamboo(3),
+        RED,
+        RED,
+        RED,
+    ];
+    let extra: Vec<_> = [4, 5, 6, 7, 20, 21, 22, 23, 36, 37, 38, 39, 49]
+        .into_iter()
+        .zip(hand)
+        .collect();
+    let mut table = Table::fixed("riichi-wrc-2025", &[dots(7)], &extra);
+    let offer = table
+        .decision(EAST)
+        .view()
+        .hand
+        .iter()
+        .find(|t| t.kind == dots(7))
+        .unwrap()
+        .handle;
+    table.act(EAST, Action::Discard(offer));
+    let input = table.decision(south).tree_search_input();
+    let chi = rank(table.game.ruleset(), &input, 1)
+        .into_iter()
+        .find(|e| matches!(e.action, Action::Chi(_)))
+        .unwrap();
+    table.act(south, chi.action.clone());
+    let GameStatus::Waiting(keys) = table.game.status() else {
+        panic!("expected remaining responses")
+    };
+    for key in keys {
+        table.act(key.seat, Action::Pass);
+    }
+    let post = table.decision(south).tree_search_input();
+    let seven = post.hand.iter().find(|t| t.kind == dots(7)).unwrap().handle;
+    assert!(!post.legal.contains(&Action::Discard(seven)));
+    // Keeping 234p + 7p waits on two remaining sevens. Only the forbidden
+    // discard of 7p would leave 2234p waiting on six copies of 2p and 5p.
+    let legal = rank(table.game.ruleset(), &post, 1);
+    assert_eq!(legal[0].waits, [dots(7)]);
+    assert_eq!(legal[0].win_prob, ExactRatio::new(2, 122).unwrap());
+    assert_eq!(
+        chi.win_prob, legal[0].win_prob,
+        "predicted waits {:?}",
+        chi.waits
+    );
+}

@@ -441,3 +441,80 @@ fn sichuan_first_uninterrupted_nondealer_draw_prices_earthly_hand() {
         "{score:?}"
     );
 }
+
+#[test]
+fn dealer_ron_prices_the_starting_repeat_counter_for_each_table() {
+    use mahjong_rules_core::ResolvedRulesetExt;
+    use mahjong_rules_presets::{sanma_nuki, taiwan_16};
+
+    let increase = |preset: Ruleset, taiwan: bool| {
+        let rules = preset.resolve(&[]).unwrap();
+        let mut concealed: Vec<_> = [1, 2, 3, 4, 5, 6]
+            .map(|n| TileKind::suited(Tong, n))
+            .into_iter()
+            .chain([7, 8, 9, 4, 5, 8, 8].map(|n| TileKind::suited(Tiao, n)))
+            .collect();
+        if taiwan {
+            concealed.extend([1, 2, 3].map(|n| TileKind::suited(Wan, n)));
+        }
+        let mut input = WinInput {
+            hand: CompletedHand {
+                concealed,
+                winning_tile: TileKind::suited(Tiao, 3),
+                melds: vec![],
+                flowers: vec![],
+                animals: vec![],
+            },
+            source: WinSource::Discard {
+                discard: EventId(45),
+                from: SeatId::SOUTH,
+            },
+            context: ScoringContext {
+                winner: SeatId::EAST,
+                dealer: SeatId::EAST,
+                active_seats: rules.seat_count().seats().collect(),
+                starting_seat_count: rules.seat_count(),
+                seat_wind: Wind::East,
+                round_wind: Wind::East,
+                missing_suit: None,
+                declared: vec![],
+                is_last_wall_tile: false,
+                is_last_discard: false,
+                first_discard_after_kong: false,
+                chained_kong: false,
+                linked_kong_event: None,
+                ippatsu_eligible: false,
+                dealer_opening_hand: false,
+                first_uninterrupted_draw: false,
+                direct_kong_supplier: None,
+                visible_copies_of_winning_tile: 0,
+                wait_count: 2,
+                nine_gates_true_wait: false,
+                drawable_tiles_remaining: Some(30),
+                dealer_streak: 0,
+                honba: 0,
+                dora_indicators: vec![],
+                ura_dora_indicators: vec![],
+                wildcards: vec![],
+                post_win_flips: vec![],
+            },
+        };
+        let base = rules.score_win(&input).unwrap().native_gain.0;
+        if taiwan {
+            input.context.dealer_streak = 1;
+        } else {
+            input.context.honba = 1;
+        }
+        rules.score_win(&input).unwrap().native_gain.0 - base
+    };
+
+    // A single honba adds 300/200 on ron. Taiwan adds two tai worth 10 each.
+    assert_eq!(
+        (
+            increase(riichi_wrc_2025(), false),
+            increase(sanma_nuki(), false),
+            increase(taiwan_16(), true),
+        ),
+        (300, 200, 20)
+    );
+}

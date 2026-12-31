@@ -855,3 +855,109 @@ fn wuhan_forces_replacement_red_before_the_dealer_can_discard() {
     );
     replay_same(&t.game);
 }
+
+#[test]
+fn changsha_all_258_wait_after_kong_can_choose_two_tail_tiles() {
+    let wan = |n| TileKind::suited(Suit::Wan, n);
+    let hand = [
+        wan(2),
+        wan(2),
+        wan(2),
+        wan(2),
+        wan(5),
+        wan(5),
+        wan(8),
+        wan(8),
+        dots(2),
+        dots(5),
+        dots(8),
+        bamboo(2),
+        bamboo(5),
+        bamboo(8),
+    ];
+    let mut t = Table::fixed("changsha", &hand, &[(107, dots(2)), (106, bamboo(5))]);
+    t.skip_opening();
+    let kong = t
+        .decision(EAST)
+        .legal_actions()
+        .iter()
+        .find(|a| matches!(a, Action::Kong(Kong::Concealed(_))))
+        .unwrap()
+        .clone();
+    let before = t.game.snapshot().wall.cursor.live_remaining;
+    t.act(EAST, kong);
+    let snap = t.game.snapshot();
+    let melds = &snap.seat_states[EAST.index()].melds;
+    let r = t.game.ruleset();
+    let waits = mahjong_rules_core::winning_tiles(r, &hand[4..], melds, &[], None, None);
+    assert!(waits.contains(&dots(2)) && waits.contains(&bamboo(5)));
+    let d = t.decision(EAST);
+    assert!(
+        d.legal_actions().contains(&Action::ChooseKongReplacement(
+            KongReplacementChoice::ExposeTwo
+        )),
+        "both tail tiles complete all 2/5/8, shanten {}, wall {before} -> {}, actions {:?}",
+        mahjong_rules_core::shanten(r, &hand[4..], melds, None),
+        snap.wall.cursor.live_remaining,
+        d.legal_actions()
+    );
+}
+
+#[test]
+fn wuhan_last_ordinary_discard_cannot_divert_a_final_head_draw_to_a_kong() {
+    let mut t = Table::fixed(
+        "wuhan-hongzhong-gang",
+        &[],
+        &[
+            (8, dots(9)),
+            (9, dots(9)),
+            (10, dots(9)),
+            (121, dots(9)),
+            (122, bamboo(1)),
+            (125, bamboo(8)),
+            (132, RED),
+            (133, RED),
+            (134, RED),
+            (135, RED),
+        ],
+    );
+    // Play without calls through South's fifth-to-last draw.
+    for i in 0..69 {
+        let seat = [EAST, S, W, N][i % 4];
+        t.act(
+            seat,
+            Action::Discard(t.decision(seat).view().drawn.unwrap()),
+        );
+        t.pass_window();
+        t.act([S, W, N, EAST][i % 4], Action::Draw);
+    }
+    assert_eq!(t.decision(S).view().remaining, 4);
+    t.discard_face(S, dots(9));
+    let d = t.decision(W);
+    if let Some(kong) = d
+        .legal_actions()
+        .iter()
+        .find(|a| matches!(a, Action::Kong(Kong::Open(_))))
+    {
+        t.take_claim(W, kong.clone());
+        replay_same(&t.game);
+        let west = t.decision(W);
+        let drawn = west
+            .view()
+            .hand
+            .iter()
+            .find(|tile| Some(tile.handle) == west.view().drawn)
+            .unwrap();
+        panic!("West completed a kong with four left and drew {:?} from the tail, leaving {} head draws", drawn.kind, west.view().remaining);
+    }
+    t.pass_window();
+    t.act(W, Action::Draw);
+    let west = t.decision(W);
+    let drawn = west
+        .view()
+        .hand
+        .iter()
+        .find(|tile| Some(tile.handle) == west.view().drawn)
+        .unwrap();
+    assert_eq!(drawn.kind, bamboo(1));
+}

@@ -167,8 +167,8 @@ impl Table {
 
 /// Two Riichi positions with identical pooled discards and identical hand/offer,
 /// differing only in whether East or South discarded East's waiting tile (5m).
-/// In `DiscardMode::Pooled` with `hide_ambiguous_restrictions = true`, `attempts`
-/// ordering must not leak `in_furiten` (and thus hidden discard attribution).
+/// In `DiscardMode::Pooled`, `attempts` ordering must not leak `in_furiten`
+/// (and thus hidden discard attribution).
 #[test]
 fn pooled_policy_input_attempts_order_does_not_leak_furiten_attribution() {
     let rules = riichi_wrc_2025().resolve(&[]).unwrap();
@@ -301,8 +301,8 @@ fn pooled_policy_input_attempts_order_does_not_leak_furiten_attribution() {
         dec_b.legal_actions()
     );
 
-    let pooled_a = build_policy_input(&dec_a, DiscardMode::Pooled, ArrangementMode::Hidden, true);
-    let pooled_b = build_policy_input(&dec_b, DiscardMode::Pooled, ArrangementMode::Hidden, true);
+    let pooled_a = build_policy_input(&dec_a, DiscardMode::Pooled, ArrangementMode::Hidden);
+    let pooled_b = build_policy_input(&dec_b, DiscardMode::Pooled, ArrangementMode::Hidden);
 
     assert_eq!(pooled_a.discards, pooled_b.discards);
     assert_eq!(pooled_a.own, pooled_b.own);
@@ -314,9 +314,8 @@ fn pooled_policy_input_attempts_order_does_not_leak_furiten_attribution() {
 
 /// When the only discard in the hand is claimed (e.g. South chis East's Turn-1 discard),
 /// `DiscardView::Pooled` has empty `counts` (because claimed discards are omitted),
-/// yet `post_chi_forbidden` is set on South. `build_policy_input` with
-/// `hide_ambiguous_restrictions = true` must mask `post_chi_forbidden` consistently
-/// with `check_decision_pooled_ambiguity`.
+/// yet `post_chi_forbidden` is set on South. `build_policy_input` must mask
+/// `post_chi_forbidden` consistently with `check_decision_pooled_ambiguity`.
 #[test]
 fn pooled_policy_input_masks_post_chi_forbidden_when_only_discard_was_claimed() {
     let mut rules = riichi_wrc_2025().resolve(&[]).unwrap();
@@ -415,7 +414,7 @@ fn pooled_policy_input_masks_post_chi_forbidden_when_only_discard_was_claimed() 
         "check_decision_pooled_ambiguity should report ambiguity for post_chi_forbidden"
     );
 
-    let pooled = build_policy_input(&dec, DiscardMode::Pooled, ArrangementMode::Hidden, true);
+    let pooled = build_policy_input(&dec, DiscardMode::Pooled, ArrangementMode::Hidden);
     assert_eq!(
         pooled.own.post_chi_forbidden, None,
         "build_policy_input failed to mask post_chi_forbidden when only discard was claimed"

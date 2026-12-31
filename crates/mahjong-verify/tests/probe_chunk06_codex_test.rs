@@ -408,7 +408,7 @@ fn projected_added_kong_reply_targets_the_original_pong() {
 }
 
 #[test]
-fn private_deal_provenance_and_receipt_ids_do_not_reach_seats() {
+fn opening_deal_records_dealer_counters_and_full_record_round_trips_private_seed() {
     let mut cfg = config(sichuan_xuezhan().resolve(&[]).unwrap());
     cfg.dealer_streak = 2;
     cfg.honba = 3;

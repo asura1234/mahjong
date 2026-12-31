@@ -194,3 +194,43 @@ fn multiple_vietnamese_slots_must_fit_their_own_groups() {
     hand[13] = joker(6);
     assert!(shanten(&r, &hand, &[], None) >= 0);
 }
+
+#[test]
+fn honor_quad_with_wildcard_still_reports_tenpai_and_win() {
+    let r = rules("malaysia-3p");
+    let east = TileKind::Wind(Wind::East);
+    let south = TileKind::Wind(Wind::South);
+    let fly = TileKind::Joker(JokerSlot::General);
+
+    // 13-tile tenpai: 4xE + 123p + 456p + 77p + 1xFly (wildcard).
+    // Drawing 7p forms Triplet(E) + Pair(E + Fly) + 123p + 456p + 777p.
+    let mut tenpai = vec![east, east, east, east, fly];
+    tenpai.extend(suited(Tong, "12345677"));
+    assert_eq!(tenpai.len(), 13);
+    assert!(
+        winning_tiles(&r, &tenpai, &[], &[], None, None).contains(&TileKind::suited(Tong, 7)),
+        "13-tile honor-quad + wildcard hand must wait on 7p"
+    );
+    assert_eq!(
+        shanten(&r, &tenpai, &[], None),
+        0,
+        "13-tile tenpai hand with honor quad and wildcard must report shanten 0"
+    );
+
+    // 14-tile complete win: 4xE + 4xS + 123p + 3xFly (wildcards).
+    // Forms Triplet(E) + Triplet(E + 2 Fly) + Triplet(S) + Pair(S + Fly) + 123p.
+    let mut win = vec![
+        east, east, east, east, south, south, south, south, fly, fly, fly,
+    ];
+    win.extend(suited(Tong, "123"));
+    assert_eq!(win.len(), 14);
+    assert!(
+        !find_decompositions(&r, &win[..13], win[13], &[], &[]).is_empty(),
+        "14-tile honor-quad + wildcard hand must decompose as a legal win"
+    );
+    assert_eq!(
+        shanten(&r, &win, &[], None),
+        -1,
+        "14-tile winning hand with honor quads and wildcards must report shanten -1"
+    );
+}

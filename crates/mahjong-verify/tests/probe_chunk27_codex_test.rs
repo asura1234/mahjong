@@ -318,4 +318,22 @@ mod replay_contract {
         ReplayJsonl::write_position(&mut again, &saved).unwrap();
         assert_eq!(again, line);
     }
+
+    #[test]
+    fn fork_after_local_restart_does_not_repeat_a_durable_exchange_reply() {
+        let (mut game, _) = opening();
+        assert!(reply(&mut game).events.is_empty());
+        let checkpoint = game.full_record();
+        let mut stream = Vec::new();
+        ReplayJsonl::write_events(&mut stream, &checkpoint.events).unwrap();
+        let loaded = ReplayJsonl::read_local(&checkpoint.meta, stream.as_slice()).unwrap();
+        let restarted = Game::replay(&loaded, loaded.meta.resume_point).unwrap();
+
+        let (child, fork) = restarted.fork(BranchId(1)).unwrap();
+        ReplayJsonl::write_events(&mut stream, &fork.events).unwrap();
+        let expected = child.full_record();
+        let recovered = ReplayJsonl::read_local(&expected.meta, stream.as_slice())
+            .expect("appending a fork to a durable partial window must keep the log readable");
+        assert_eq!(recovered, expected);
+    }
 }

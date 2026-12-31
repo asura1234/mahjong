@@ -203,3 +203,37 @@ fn lower_first_stacks_keep_dora_above_ura_after_a_boundary_shift() {
         Err(EngineError::InvalidRecord)
     );
 }
+
+#[test]
+fn hangzhou_restore_cannot_move_the_marker_against_the_recorded_die() {
+    let cfg = config("hangzhou-flip");
+    let ring = expand_inventory(&cfg.ruleset.setup.tile_inventory);
+    let procedure = cfg.ruleset.setup.wall_procedure.clone();
+    let (game, _) = Game::start_with_fixed_dice(
+        cfg,
+        ring.clone(),
+        vec![DiceRoll::new(vec![4, 3]), DiceRoll::new(vec![1])],
+    )
+    .unwrap();
+    let mut snap = game.snapshot().wall;
+    assert_eq!(snap.protected_slot, Some(134));
+    // The recorded one protects West 7. Only the saved offset now says West 6.
+    snap.protected_slot = Some(132);
+    let mut wall = match Wall::restore(procedure, snap) {
+        Err(EngineError::InvalidRecord) => return,
+        other => other.unwrap(),
+    };
+    while wall.peek_remaining_count() > 3 {
+        wall.draw_head().unwrap();
+    }
+    let pos = wall.next_head_position();
+    assert_eq!(wall.draw_head(), Some(ring[78]));
+    assert_eq!(
+        pos,
+        Some(WallSlotPosition {
+            seat: SeatId::WEST,
+            stack_from_right: 5,
+            is_upper: true,
+        })
+    );
+}

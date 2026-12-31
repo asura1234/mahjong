@@ -499,3 +499,34 @@ fn wrc_temporary_furiten_ends_on_pong_before_next_draw() {
         "West called pong after declining ron"
     );
 }
+
+#[test]
+fn hong_kong_seventh_flower_from_opening_replacement_gets_a_declaration_window() {
+    let flowers = Flower::STANDARD_EIGHT.map(TileKind::Flower);
+    let mut t = Table::fixed(
+        "hong-kong-qingzhang",
+        &[(S, flowers[..6].to_vec())],
+        &[(138, flowers[6]), (80, flowers[7])],
+    );
+    let snap = t.0.snapshot();
+    assert!(snap.events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::Drawn(d) if d.seat == S && d.kind == flowers[6]
+            && matches!(d.cause, DrawCause::FlowerReplacement(_))
+    )));
+    if matches!(t.0.status(), GameStatus::Waiting(keys) if keys.iter().any(|k| k.seat == E)) {
+        t.discard_first();
+        for p in [S, W, N] {
+            t.play(p, Action::Pass);
+        }
+    }
+    let d = t.decision(S);
+    assert_eq!(d.view().table[S.index()].revealed.len(), 7);
+    assert!(
+        d.legal_actions().contains(&Action::FlowerWin),
+        "no declaration during opening or before South's first draw: {:?}",
+        d.legal_actions()
+    );
+    t.play(S, Action::FlowerWin);
+    assert!(matches!(t.0.status(), GameStatus::Finished(_)));
+}

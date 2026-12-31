@@ -549,3 +549,46 @@ fn regional_jj_single_winner_without_credits_flips_five() {
     t.pass();
     assert_eq!(t.flips(), 5);
 }
+
+#[test]
+fn fuzhou_marker_cannot_supply_a_third_held_gold() {
+    // With no natural set, even three wildcards cannot complete five sets.
+    let mut slots = vec![(143, p(7))];
+    for (i, k) in faces("77p 147m 258p 369s 159m 48s").into_iter().enumerate() {
+        slots.push((4 + i / 4 * 16 + i % 4, k));
+    }
+    let t = Table::new("fuzhou", ["", "", "", ""], &slots);
+    let d = t.decision(S);
+    assert_eq!(d.tree_search_input().scoring_context.wildcards, [p(7)]);
+    assert_eq!(d.view().hand.iter().filter(|x| x.kind == p(7)).count(), 2);
+    assert!(!d.legal_actions().contains(&Action::OpeningWin));
+}
+
+#[test]
+fn harbin_chi_ting_without_a_legal_wait_cannot_reveal_bao() {
+    // After 123p and dropping 4p, only 9p completes 123s 789s 456m 9p.
+    // That completion lacks both a triplet and a red dragon pair.
+    let mut t = Table::new(
+        "harbin",
+        ["3p", "", "124p 123789s 456m 9p", ""],
+        &[(111, p(6))],
+    );
+    t.discard(E, p(3));
+    let discard = t.handle(W, p(4));
+    let d = t.decision(W);
+    let call = d.legal_actions().iter().find(|a| {
+        matches!(a, Action::Declare(decl) if decl.kind == DeclarationKind::ChiTing
+            && decl.discard == Some(discard))
+    });
+    if let Some(call) = call {
+        t.play(W, call.clone());
+        t.pass();
+        t.pass();
+        let view = t.0.view(t.1.get(W).unwrap()).unwrap();
+        assert!(!view.table[W.index()]
+            .revealed
+            .iter()
+            .any(|x| x.reason == "bao"));
+    }
+    assert!(call.is_none());
+}

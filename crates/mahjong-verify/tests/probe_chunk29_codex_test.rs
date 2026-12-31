@@ -705,3 +705,63 @@ fn kong_tariff_defaults_and_features_preserve_each_supplier_rate() {
     *fee = default;
     assert_ne!(hash, f.compute_canonical_hash());
 }
+
+#[test]
+fn xueliu_second_self_draw_does_not_repeat_earthly_hand() {
+    let pass = vec![d(1), d(2), d(3)];
+    let mut south = completed_deal();
+    south.pop();
+    let mut table = Table::deal_with_draws(
+        "sichuan-xueliu",
+        &[pass.clone(), south, pass.clone(), pass.clone()],
+        &[],
+        &[b(7), b(9), b(9), b(9), b(7)],
+    );
+    table.step(|decision| {
+        let hand = &decision.view().hand;
+        let handles = pass
+            .iter()
+            .map(|&k| hand.iter().find(|t| t.kind == k).unwrap().handle)
+            .collect::<Vec<_>>();
+        decision
+            .legal_actions()
+            .iter()
+            .find(|a| matches!(a, Action::Exchange(hs) if hs.iter().all(|h| handles.contains(h))))
+            .unwrap()
+            .clone()
+    });
+    table.step(|_| Action::ChooseMissingSuit(Suit::Wan));
+    let discard = |decision: &Decision| {
+        decision
+            .legal_actions()
+            .iter()
+            .find(|a| matches!(a, Action::Discard(_)))
+            .unwrap()
+            .clone()
+    };
+    table.step(discard);
+    table.step(|_| Action::Pass);
+    table.step(|_| Action::Draw);
+    table.step(|_| Action::Win);
+    for _ in 0..3 {
+        table.step(|_| Action::Draw);
+        table.step(discard);
+        table.step(|_| Action::Pass);
+    }
+    table.step(|_| Action::Draw);
+    table.step(|_| Action::Win);
+    let gains = table
+        .events()
+        .into_iter()
+        .filter_map(|event| match event {
+            EventKind::Won {
+                seat: SeatId(1),
+                source: WinSource::SelfDraw { .. },
+                score,
+            } => Some(score.native_gain.0),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    // South's first draw pays 3 × (8 + 1), then the ordinary hand pays 3 × (1 + 1).
+    assert_eq!(gains, [27, 6]);
+}

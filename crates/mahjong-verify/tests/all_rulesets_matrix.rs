@@ -203,52 +203,60 @@ fn verify_reference_win(r: &ResolvedRuleset, expected_gain: i128) {
     let e = SeatId::EAST;
     let s = SeatId::SOUTH;
     let w = SeatId::WEST;
+    let n = SeatId::NORTH;
 
-    let input = match r.id.as_str() {
+    // Each hand lists the native shares owed by its payers under rulesets.md.
+    let (input, payers): (_, &[(SeatId, i128)]) = match r.id.as_str() {
         "mcr-144" | "mcr-botzone-136" => {
             // 8-point 无番和 ron: 16 + 8 + 8 = 32
             let mut i = ref_input(r, e, "234m 123p 33z 67s 8s", ron(s));
             open_meld(&mut i, MeldKind::Pong, "555p", s);
-            i
+            (i, &[(s, 16), (w, 8), (n, 8)])
         }
         "hong-kong-qingzhang" => {
             // Open 3-fan ron (all triplets, 1 non-seat flower -> 3 fan = 2 * 8 = 16)
             let mut i = ref_input(r, s, "444p 666s 22p 88m 8m", ron(w));
             open_meld(&mut i, MeldKind::Pong, "222m", e);
             i.hand.flowers.push(TileKind::Flower(Flower::Autumn));
-            i
+            (i, &[(w, 16)])
         }
         "taiwan-16" => {
             // Nondealer 0-tai ron (5 sets + pair, includes a triplet to avoid ping_hu): 30
             let mut i = ref_input(r, s, "222m 456m 789p 55p 67s 8s", ron(w));
             open_meld(&mut i, MeldKind::Chi, "123p", e);
-            i
+            (i, &[(w, 30)])
         }
         "riichi-wrc-2025" | "riichi-red-five" => {
             // Nondealer 1 han 30 fu pinfu ron: 1000
-            ref_input(r, s, "123789s 456p 77m 45m 3m", ron(e))
+            (
+                ref_input(r, s, "123789s 456p 77m 45m 3m", ron(e)),
+                &[(e, 1000)],
+            )
         }
         "sanma-nuki" | "sanma-kita" => {
             // Nondealer 1 han 30 fu tsumo (500 + 300 = 800): open tanyao with 30 fu
             let mut i = ref_input(r, s, "234p 567p 345s 8p 8p", self_draw);
             open_meld(&mut i, MeldKind::Pong, "222s", w);
-            i
+            (i, &[(e, 500), (w, 300)])
         }
         "sichuan-xuezhan" | "sichuan-xueliu" => {
             let mut i = ref_input(r, e, "123456m 23455p 78m 9m", ron(s));
             i.context.missing_suit = Some(Suit::Tiao);
-            i
+            (i, &[(s, 1)])
         }
         "sichuan-hongzhong" => {
             // Soft reference uses one 红中 (no zero-wildcard doubling): 1
             let mut i = ref_input(r, e, "123456m 2345p 7z 78m 9m", ron(s));
             i.context.missing_suit = Some(Suit::Tiao);
             i.context.wildcards = vec![RED];
-            i
+            (i, &[(s, 1)])
         }
         "guangdong-jipinghu" => {
             // 鸡胡 ron: 1 (no wind/dragon triplets)
-            ref_input(r, e, "123m 456p 789s 222p 55m", ron(s))
+            (
+                ref_input(r, e, "123m 456p 789s 222p 55m", ron(s)),
+                &[(s, 1)],
+            )
         }
         "guangdong-tuidaohu"
         | "guangdong-100"
@@ -260,33 +268,42 @@ fn verify_reference_win(r: &ResolvedRuleset, expected_gain: i128) {
             } else {
                 "123m 456p 789s 234m 55p"
             };
-            ref_input(r, e, hand, self_draw)
+            (ref_input(r, e, hand, self_draw), &[(s, 1), (w, 1), (n, 1)])
         }
         "wuhan-kaikoufan" | "wuhan-qipi-silai" => {
             // Open soft ron with one wildcard in concealed hand (2/5/8 pair, 1 opening fan = 2)
             let mut i = ref_input(r, e, "456p 789s 55m 2m 6z 4m", ron(s));
-            open_meld(&mut i, MeldKind::Chi, "123m", w);
+            open_meld(&mut i, MeldKind::Chi, "123m", n);
             i.context.wildcards = vec![TileKind::Dragon(Dragon::Green)];
-            i
+            (i, &[(s, 2)])
         }
         "wuhan-hongzhong-gang" | "wuhan-hongzhong-facai-gang" => {
             // Open ron (2/5/8 pair, 1 opening fan = 2)
             let mut i = ref_input(r, e, "456p 789s 55m 23m 4m", ron(s));
-            open_meld(&mut i, MeldKind::Chi, "123m", w);
-            i
+            open_meld(&mut i, MeldKind::Chi, "123m", n);
+            (i, &[(s, 2)])
         }
         "hubei-kawuxing" | "kawuxing-xiaogan" | "kawuxing-suizhou" | "kawuxing-shiyan"
         | "kawuxing-yicheng" => {
             // 3-player plain self-draw (no 46+5 ka_wu_xing): 2 x 1 = 2
-            ref_input(r, e, "123p 789p 789s 234s 22p", self_draw)
+            (
+                ref_input(r, e, "123p 789p 789s 234s 22p", self_draw),
+                &[(s, 1), (w, 1)],
+            )
         }
         "changsha" => {
             // Nondealer 小胡 ron (2/5/8 pair): 1
-            ref_input(r, s, "123m 456p 789s 234m 55p", ron(w))
+            (
+                ref_input(r, s, "123m 456p 789s 234m 55p", ron(w)),
+                &[(w, 1)],
+            )
         }
         "hunan-hongzhong" => {
             // Self-draw 3 x 2 = 6 (no birds)
-            ref_input(r, e, "123m 456p 789s 234m 55p", self_draw)
+            (
+                ref_input(r, e, "123m 456p 789s 234m 55p", self_draw),
+                &[(s, 2), (w, 2), (n, 2)],
+            )
         }
         "hunan-zhuanzhuan"
         | "guiyang-shangji"
@@ -295,78 +312,112 @@ fn verify_reference_win(r: &ResolvedRuleset, expected_gain: i128) {
         | "ningbo-seven"
         | "ningbo-xueliu-seven" => {
             // Plain ron: 1
-            ref_input(r, e, "123m 456p 789s 234m 55p", ron(s))
+            (
+                ref_input(r, e, "123m 456p 789s 234m 55p", ron(s)),
+                &[(s, 1)],
+            )
         }
         "dazhong-jj" => {
             // Basic ron: 6
-            ref_input(r, e, "123m 456p 789s 234m 55p", ron(s))
+            (
+                ref_input(r, e, "123m 456p 789s 234m 55p", ron(s)),
+                &[(s, 6)],
+            )
         }
         "jilin" => {
             // Two-sided ron (3 suits, terminal/honor, triplet/honor pair, 67s+8s wait): 1
-            ref_input(r, e, "123m 456p 111m 55p 67s 8s", ron(s))
+            (
+                ref_input(r, e, "123m 456p 111m 55p 67s 8s", ron(s)),
+                &[(s, 1)],
+            )
         }
         "shanghai-qiaoma" => {
             // Declared 敲 ron, 0 flowers: 1
             let mut i = ref_input(r, e, "123m 456p 789s 234m 55p", ron(s));
             i.context.declared.push(DeclarationKind::Qiao);
-            i
+            (i, &[(s, 1)])
         }
         "shanghai-baida" => {
             // Self-draw 3 x 1 = 3, 0 flowers
-            ref_input(r, e, "123m 456p 789s 234m 55p", self_draw)
+            (
+                ref_input(r, e, "123m 456p 789s 234m 55p", self_draw),
+                &[(s, 1), (w, 1), (n, 1)],
+            )
         }
         "shanghai-qinghunpeng" => {
             // All-triplets ron, 0 flowers: 1
-            ref_input(r, e, "111m 444p 777s 222m 55p", ron(s))
+            (
+                ref_input(r, e, "111m 444p 777s 222m 55p", ron(s)),
+                &[(s, 1)],
+            )
         }
         "hangzhou-white" | "hangzhou-flip" => {
             // Nondealer self-draw: dealer pays 2, other two pay 1 each = 4
-            ref_input(r, s, "123m 456p 789s 234m 55p", self_draw)
+            (
+                ref_input(r, s, "123m 456p 789s 234m 55p", self_draw),
+                &[(e, 2), (w, 1), (n, 1)],
+            )
         }
         "shenyang" => {
             // Open ron (open set, 3 suits, terminal/honor, triplet/dragon pair): 1
             let mut i = ref_input(r, e, "456p 789s 111m 55p", ron(s));
-            open_meld(&mut i, MeldKind::Chi, "123m", w);
-            i
+            open_meld(&mut i, MeldKind::Chi, "123m", n);
+            (i, &[(s, 1)])
         }
         "nanjing" => {
             // Open small hand with 4 hard flowers, two-sided wait ron (0 soft flowers): 10 + 2*4 = 18
             let mut i = ref_input(r, e, "456p 789s 55p 23m 4m", ron(s));
-            open_meld(&mut i, MeldKind::Chi, "123m", w);
+            open_meld(&mut i, MeldKind::Pong, "666m", w);
+            // Mix seasons and plants to avoid a separate 花杠 payment.
             i.hand.flowers.extend([
                 TileKind::Flower(Flower::Spring),
                 TileKind::Flower(Flower::Summer),
-                TileKind::Flower(Flower::Autumn),
-                TileKind::Flower(Flower::Winter),
+                TileKind::Flower(Flower::Plum),
+                TileKind::Flower(Flower::Orchid),
             ]);
-            i
+            (i, &[(s, 18)])
         }
         "nanchang" => {
             // Ron 2 + 1 + 1 = 4 (0 jing)
-            ref_input(r, e, "123m 456p 789s 234m 55p", ron(s))
+            (
+                ref_input(r, e, "123m 456p 789s 234m 55p", ron(s)),
+                &[(s, 2), (w, 1), (n, 1)],
+            )
         }
         "fuzhou" => {
             // Ron 3 x 3 = 9 (5 sets + pair, 0 flowers, 0 gold)
-            ref_input(r, e, "123m 456m 789p 234s 567s 55p", ron(s))
+            (
+                ref_input(r, e, "123m 456m 789p 234s 567s 55p", ron(s)),
+                &[(s, 3), (w, 3), (n, 3)],
+            )
         }
         "harbin" => {
             // Declared 听 open ron (open set, sequence, triplet/red pair, terminal/red, >=2 suits): 1
             let mut i = ref_input(r, e, "456p 789s 111m 55p", ron(s));
             open_meld(&mut i, MeldKind::Chi, "123m", w);
             i.context.declared.push(DeclarationKind::ChiTing);
-            i
+            (i, &[(s, 1)])
         }
         "singapore" => {
             // 1-tai ron (dragon triplet = 1 tai -> 2^1 = 2)
-            ref_input(r, e, "123m 456p 789s 777z 55p", ron(s))
+            (
+                ref_input(r, e, "123m 456p 789s 777z 55p", ron(s)),
+                &[(s, 2)],
+            )
         }
         "malaysia-3p" => {
             // 5-fan ron: pure dots (3) + all triplets (2) = 5 fan -> 20*5 = 100 share -> 200 + 100 = 300
-            ref_input(r, e, "111p 333p 555p 777p 99p", ron(s))
+            (
+                ref_input(r, e, "111p 333p 555p 777p 99p", ron(s)),
+                &[(s, 200), (w, 100)],
+            )
         }
         "vietnam-160" => {
             // 0-phan ron: 2 + 1 + 1 = 4
-            ref_input(r, e, "123m 456p 789s 234m 55p", ron(s))
+            (
+                ref_input(r, e, "123m 456p 789s 234m 55p", ron(s)),
+                &[(s, 2), (w, 1), (n, 1)],
+            )
         }
         other => panic!("missing reference win fixture for preset {other}"),
     };
@@ -395,6 +446,25 @@ fn verify_reference_win(r: &ResolvedRuleset, expected_gain: i128) {
     for t in &transfers {
         assert_eq!(t.to, Account::Seat(input.context.winner), "{}", r.id);
         assert_ne!(t.from, Account::Seat(input.context.winner), "{}", r.id);
+    }
+    assert_eq!(transfers.len(), payers.len(), "{}: payer count", r.id);
+    for &(payer, share) in payers {
+        let payment = transfers
+            .iter()
+            .find(|t| t.from == Account::Seat(payer))
+            .unwrap_or_else(|| panic!("{}: missing payment from {payer}", r.id));
+        assert_eq!(
+            payment.native,
+            ExactRatio::from_int(share),
+            "{}: native share from {payer}",
+            r.id
+        );
+        assert_eq!(
+            payment.beans,
+            ExactRatio::new(100 * share, expected_gain).unwrap(),
+            "{}: bean share from {payer}",
+            r.id
+        );
     }
     let total_native: ExactRatio = transfers.iter().map(|t| t.native).sum();
     let total_beans: ExactRatio = transfers.iter().map(|t| t.beans).sum();

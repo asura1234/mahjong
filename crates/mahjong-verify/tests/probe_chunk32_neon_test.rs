@@ -193,33 +193,9 @@ fn post_claim_discard_is_invariant_to_hand_suit_order() {
         },
     );
 
-    // Response phase: offered tile is 9条? No, missing_suit is Tiao, offered tile is 8筒.
-    // Hand (13 tiles): 1234567万 + 123筒 + 88筒 + 9万?
-    // Let's make Pong(8筒) leave 11 tiles where two discards both give shanten == 0:
-    // After Pong(8筒), remaining 11 tiles: 12345678万 (8 tiles) + 55筒 (2 tiles) + 2万? No, 11 tiles:
-    // 12345678万 (8) + 55筒 (2) + 9筒 (1):
-    // - Discarding 9筒 leaves 12345678万 + 55筒 (10 tiles, 3 waits: 3万/6万/9万 = 10 copies).
-    // - Discarding 2万 leaves 1345678万 + 559筒? Shanten 1.
-    // Better: remaining 11 tiles = 12345678万 (8) + 555筒 (3):
-    // Wait: 12345678万 + 55筒 + 9万?
-    // Remaining 11 tiles = 2345678万 (7) + 55筒 (2) + 99筒 (2):
-    // Wait: if remaining 11 tiles = 234567万 (6) + 23万 (2) + 55筒 (2) + 9筒 (1) -> no.
-    // Simpler: remaining 11 tiles = 1234567万 (7) + 234筒 (3) + 5筒 (1)? No, that's 3 sets + 2 singles.
-    // Let's use: 12345678万 (8) + 55筒 (2) + 8万? No, 11 tiles = 12345678万 + 55筒 + 9筒:
-    // - Discard 1万 -> 2345678万 + 559筒 (shanten 1)
-    // - Discard 9筒 -> 12345678万 + 55筒 (shanten 0, waits: 3万/6万/9万 = 10 copies)
-    // What if we want TWO discards that BOTH give shanten 0, one in Wan and one in Tong?
-    // Remaining 11 tiles = 12345678万 (8) + 234筒 (3)? No, needs a pair.
-    // Remaining 11 tiles = 111万 + 234万 + 56万 + 23筒 + 5筒?
-    // Try: 1234567万 (7) + 2345筒 (4):
-    // - Discard 1万 -> 234567万 + 2345筒 (10 tiles: 234m 567m 234p + 5p tanki, wait 2p/5p = 6 copies, shanten 0!)
-    // - Discard 7万 -> 123456万 + 2345筒 (shanten 0, wait 2p/5p = 6 copies)
-    // - Discard 5筒 -> 1234567万 + 234筒 (10 tiles: 234p + 1234567m -> waits 1m/4m/7m = 9 copies, shanten 0!)
-    // YES! 1234567万 (7) + 2345筒 (4) = 11 tiles!
-    // Check:
-    // - Discard 1万 -> 234m 567m 234p 5p (waits 2p, 5p: 3+3 = 6 copies, shanten 0)
-    // - Discard 5筒 -> 1234567m 234p (waits 1m, 4m, 7m: 3+4+3 = 10 copies, shanten 0)!
-    // Add two 9筒 for Pong(9筒) -> 13 tiles!
+    // Calling Pong on 9筒 leaves 1234567万 + 2345筒.
+    // Discarding 1万 waits on 2筒 and 5筒 (6 copies).
+    // Discarding 5筒 waits on 1万, 4万 and 7万 (3 each, 9 copies).
     let wan_first = vec![
         TileKind::suited(Suit::Wan, 1),
         TileKind::suited(Suit::Wan, 2),
@@ -326,14 +302,9 @@ fn depth_two_continuation_is_invariant_to_hand_suit_order() {
         },
     );
 
-    // 13-tile 1-shanten hand in Response phase (2 roots: Pass and Pong, or Discard with 2 legal actions).
-    // Use Discard phase with 14 tiles where only 2 discards are legal (so depth 2 runs easily).
-    // After discarding 9条 (missing suit), 13-tile hand is:
-    // 1234567万 + 234筒 + 888筒? No, that's 0-shanten.
-    // Make it 1-shanten: 1234567万 (7) + 235筒 (3) + 888筒 (3) = 13 tiles!
-    // When we draw 4筒: we have 1234567万 + 2345筒 + 888筒 (14 tiles):
-    // - Discard 1万 -> waits 2筒/5筒 (6 copies)
-    // - Discard 5筒 -> waits 1万/4万/7万 (10 copies)
+    // Discarding 9条 and drawing 4筒 leaves 1234567万 + 2345筒 + 888筒.
+    // Discarding 1万 then waits on 2筒 and 5筒 (6 copies).
+    // Discarding 5筒 waits on 1万, 4万 and 7万 (3 each, 9 copies).
     let wan_first = vec![
         TileKind::suited(Suit::Wan, 1),
         TileKind::suited(Suit::Wan, 2),
@@ -488,5 +459,131 @@ fn illegal_zero_score_completion_is_not_credited_as_improving_or_negative_shante
         d13.expected_shanten_x100 >= 0,
         "illegal completions must not produce negative expected_shanten_x100 (got {})",
         d13.expected_shanten_x100
+    );
+}
+
+#[test]
+fn liang_dao_exposes_hand_without_offered_tile_evaluates_waits() {
+    let mut ruleset = sichuan_108_ruleset();
+    ruleset.actions.supported_actions.push(ActionKind::Declare);
+    ruleset.actions.declarations.push(DeclarationConfig {
+        kind: DeclarationKind::LiangDao,
+        deposit_native: NativeAmount(0),
+        requires_closed: false,
+        requires_ready: true,
+        exposes_hand: true,
+        locks_hand: true,
+        refund_deposit_on_ron: false,
+        first_declarer_draw_fee: NativeAmount(0),
+    });
+    let rule_features = ruleset.features();
+    let bot = TreeSearchBot::with_config(
+        ruleset,
+        TreeSearchConfig {
+            max_depth: 1,
+            ..TreeSearchConfig::default()
+        },
+    );
+
+    // 12345678万 + 234559筒; discarding 9筒 (handle 13) leaves 3 waits (3万/6万/9万 = 10/94).
+    // For `exposes_hand: true` declarations like LiangDao, the engine populates `exposed_tiles`
+    // with the 13 remaining concealed hand handles during Phase::Discard with `offered: None`.
+    let kinds = vec![
+        TileKind::suited(Suit::Wan, 1),
+        TileKind::suited(Suit::Wan, 2),
+        TileKind::suited(Suit::Wan, 3),
+        TileKind::suited(Suit::Wan, 4),
+        TileKind::suited(Suit::Wan, 5),
+        TileKind::suited(Suit::Wan, 6),
+        TileKind::suited(Suit::Wan, 7),
+        TileKind::suited(Suit::Wan, 8),
+        TileKind::suited(Suit::Tong, 2),
+        TileKind::suited(Suit::Tong, 3),
+        TileKind::suited(Suit::Tong, 4),
+        TileKind::suited(Suit::Tong, 5),
+        TileKind::suited(Suit::Tong, 5),
+        TileKind::suited(Suit::Tong, 9),
+    ];
+    let hand = make_hand(&kinds);
+    let liang_dao = Action::Declare(Declaration {
+        kind: DeclarationKind::LiangDao,
+        discard: Some(SeatTileId(13)),
+        exposed_tiles: (0..13).map(SeatTileId).collect(),
+    });
+    let input = TreeSearchInput {
+        hand,
+        drawn: Some(SeatTileId(13)),
+        melds: Vec::new(),
+        own: SeatRestrictions {
+            missing_suit: Some(Suit::Tiao),
+            ..Default::default()
+        },
+        scoring_context: base_scoring_context(),
+        rule_features,
+        phase: Phase::Discard,
+        offered: None,
+        legal: vec![Action::Discard(SeatTileId(8)), liang_dao.clone()],
+    };
+
+    let evals = bot.evaluate_actions(&input).expect("evaluation succeeds");
+    let liang_eval = evals
+        .iter()
+        .find(|e| e.action == liang_dao)
+        .expect("liang_dao evaluated");
+
+    assert_eq!(
+        liang_eval.win_prob,
+        ExactRatio::new(10, 94).unwrap(),
+        "exposes_hand LiangDao declaration with offered=None must evaluate waits, not fall back to None"
+    );
+}
+
+#[test]
+fn win_kong_candidate_is_chosen_over_pass() {
+    let ruleset = sichuan_108_ruleset();
+    let rule_features = ruleset.features();
+    let bot = TreeSearchBot::with_config(
+        ruleset,
+        TreeSearchConfig {
+            max_depth: 1,
+            ..TreeSearchConfig::default()
+        },
+    );
+
+    let kinds = vec![
+        TileKind::suited(Suit::Wan, 1),
+        TileKind::suited(Suit::Wan, 2),
+        TileKind::suited(Suit::Wan, 3),
+        TileKind::suited(Suit::Wan, 4),
+        TileKind::suited(Suit::Wan, 5),
+        TileKind::suited(Suit::Wan, 6),
+        TileKind::suited(Suit::Wan, 7),
+        TileKind::suited(Suit::Wan, 8),
+        TileKind::suited(Suit::Tong, 2),
+        TileKind::suited(Suit::Tong, 3),
+        TileKind::suited(Suit::Tong, 4),
+        TileKind::suited(Suit::Tong, 5),
+        TileKind::suited(Suit::Tong, 5),
+    ];
+    let win_candidate = Action::WinKongCandidate(KongCandidate::First);
+    let input = TreeSearchInput {
+        hand: make_hand(&kinds),
+        drawn: None,
+        melds: Vec::new(),
+        own: SeatRestrictions {
+            missing_suit: Some(Suit::Tiao),
+            ..Default::default()
+        },
+        scoring_context: base_scoring_context(),
+        rule_features,
+        phase: Phase::Discard,
+        offered: None,
+        legal: vec![Action::Pass, win_candidate.clone()],
+    };
+
+    assert_eq!(
+        bot.choose(&input),
+        Ok(win_candidate),
+        "TreeSearchBot must accept an immediate legal WinKongCandidate instead of passing"
     );
 }

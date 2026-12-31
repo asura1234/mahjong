@@ -231,3 +231,89 @@ fn all_of_can_choose_a_compatible_pair_regardless_of_child_order() {
         patterns.reverse();
     }
 }
+
+#[test]
+fn nested_honor_properties_allow_the_same_wild_pair_in_either_order() {
+    use mahjong_rules_core::matches_pattern;
+    use HandPattern::*;
+    let wild = TileKind::Joker(JokerSlot::General);
+    let mut tiles = Vec::new();
+    for wind in Wind::ALL {
+        tiles.extend([TileKind::Wind(wind); 3]);
+    }
+    tiles.extend([TileKind::Dragon(Dragon::Red), wild]);
+    let groups = SetsAndPair {
+        sets: 4,
+        require_sequences: false,
+        forbid_sequences: true,
+        pair_ranks: None,
+    };
+    let properties = AllOf(vec![AllHonors, Custom("yao_jiu".into())]);
+    let matches = |p| matches_pattern(&p, &tiles, &[], &[], &[wild]);
+    // Four wind pungs leave the joker to pair with the red dragon.
+    assert!(matches(AllOf(vec![groups.clone(), properties.clone()])));
+    assert!(matches(AllOf(vec![properties, groups])));
+}
+
+#[test]
+fn dealer_only_shape_accepts_a_dealer_draw() {
+    let mut rules = preset_by_id("ningbo-three").unwrap();
+    let clause = rules
+        .rules
+        .iter_mut()
+        .flat_map(|rule| &mut rule.clauses)
+        .find(|c| {
+            matches!(
+                c.effect,
+                Effect::AcceptShape(HandPattern::SetsAndPair { .. })
+            )
+        })
+        .unwrap();
+    clause.when = Predicate::Fact(Fact::IsDealer);
+    let r = rules.resolve(&[]).unwrap();
+    let tiles = [
+        ranks(Wan, "123"),
+        ranks(Tong, "1235"),
+        ranks(Tiao, "123789"),
+    ]
+    .concat();
+    let mut input = draw(&r, tiles, TileKind::suited(Tong, 5), vec![]);
+    assert!(score_win(&r, &input).is_err());
+    input.context.winner = input.context.dealer;
+    input.context.seat_wind = Wind::East;
+    let quote = score_win(&r, &input);
+    assert!(
+        quote.is_ok(),
+        "dealer completed a legal standard hand: {quote:?}"
+    );
+}
+
+#[test]
+fn action_pattern_preserves_a_called_fly_pong_in_a_conjunction() {
+    use mahjong_rules_core::matches_action_pattern;
+    let r = preset("malaysia-3p");
+    let one = TileKind::suited(Tong, 1);
+    let fly = TileKind::Joker(JokerSlot::General);
+    let melds = [Meld {
+        id: MeldId(1),
+        kind: MeldKind::Pong,
+        tiles: vec![one, one, fly],
+        claimed_tile: Some(one),
+        from: Some(SeatId(0)),
+        concealed: false,
+    }];
+    let tiles = ranks(Tong, "34545678922");
+    let matches =
+        |p: &HandPattern| matches_action_pattern(&r, p, &tiles, &melds, &[], &[fly], false);
+    let standard = HandPattern::SetsAndPair {
+        sets: 4,
+        require_sequences: false,
+        forbid_sequences: false,
+        pair_ranks: None,
+    };
+    let terminal = HandPattern::Custom("yao_jiu".into());
+    // The called pong supplies the terminal in every interpretation.
+    assert!(matches(&standard));
+    assert!(matches(&terminal));
+    assert!(matches(&HandPattern::AllOf(vec![standard, terminal])));
+}

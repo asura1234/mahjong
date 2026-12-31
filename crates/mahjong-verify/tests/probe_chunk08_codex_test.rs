@@ -357,3 +357,197 @@ fn resolution_prevents_custom_inventory_physical_id_aliasing() {
         tiles.last()
     );
 }
+
+#[test]
+fn resolution_excludes_last_discard_when_seven_pairs_forbids_it() {
+    let mut base = riichi_wrc_2025();
+    let mut tiles = vec![];
+    for (suit, ranks) in [
+        (Suit::Wan, vec![1, 3, 9]),
+        (Suit::Tong, vec![2, 6]),
+        (Suit::Tiao, vec![4, 8]),
+    ] {
+        for n in ranks {
+            tiles.extend([TileKind::suited(suit, n); 2]);
+        }
+    }
+    let input = WinInput {
+        hand: CompletedHand {
+            winning_tile: tiles.pop().unwrap(),
+            concealed: tiles,
+            melds: vec![],
+            flowers: vec![],
+            animals: vec![],
+        },
+        source: WinSource::Discard {
+            from: SeatId::WEST,
+            discard: EventId(7),
+        },
+        context: ScoringContext {
+            ippatsu_eligible: false,
+            dealer_opening_hand: false,
+            first_uninterrupted_draw: false,
+            nine_gates_true_wait: false,
+            direct_kong_supplier: None,
+            visible_copies_of_winning_tile: 0,
+            wait_count: 0,
+            drawable_tiles_remaining: None,
+            dealer_streak: 0,
+            honba: 0,
+            winner: SeatId::SOUTH,
+            dealer: SeatId::EAST,
+            active_seats: SeatCount::Four.seats().collect(),
+            starting_seat_count: SeatCount::Four,
+            seat_wind: Wind::South,
+            round_wind: Wind::East,
+            missing_suit: None,
+            declared: vec![],
+            is_last_wall_tile: false,
+            is_last_discard: false,
+            first_discard_after_kong: false,
+            chained_kong: false,
+            linked_kong_event: None,
+            dora_indicators: vec![],
+            ura_dora_indicators: vec![],
+            wildcards: vec![],
+            post_win_flips: vec![],
+        },
+    };
+    let quote = |rules: &ResolvedRuleset| {
+        mahjong_rules_core::score_win(rules, &input).map(|q| q.native_gain)
+    };
+    assert!(quote(&base.resolve(&[]).unwrap()).unwrap().0 > 0);
+    let seven_pairs = base
+        .rules
+        .iter_mut()
+        .flat_map(|r| &mut r.clauses)
+        .find(|c| {
+            matches!(
+                c.effect,
+                Effect::AcceptShape(HandPattern::SevenPairs { .. })
+            )
+        })
+        .unwrap();
+    seven_pairs.when = Predicate::Not(Box::new(Predicate::Fact(Fact::LastDiscard)));
+    let Ok(rules) = base.resolve(&[]) else {
+        return;
+    };
+    assert!(quote(&rules).unwrap().0 > 0);
+    let mut last = input;
+    last.context.is_last_discard = true;
+    last.context.drawable_tiles_remaining = Some(0);
+    let result = mahjong_rules_core::score_win(&rules, &last).map(|s| s.native_gain);
+    assert!(
+        result.is_err(),
+        "seven pairs forbidden on the last discard scored {result:?}"
+    );
+}
+
+#[test]
+fn resolution_protects_sichuan_self_draw_terms_from_settlement_override() {
+    let base = sichuan_xuezhan();
+    let original = base.resolve(&[]).unwrap().payments.self_draw;
+    assert_eq!(
+        original,
+        SelfDrawPaymentRule::AllActiveAddBase(NativeAmount(1))
+    );
+    let change = RuleChange::Set(Rule {
+        id: "cha_hua_zhu".into(),
+        clauses: vec![Clause {
+            hook: Hook::Setup,
+            when: Predicate::Always,
+            effect: Effect::ConfigureSelfDrawPayment(SelfDrawPaymentRule::AllActiveAddBase(
+                NativeAmount(100),
+            )),
+        }],
+    });
+    let result = base.resolve(&[change]).map(|r| r.payments.self_draw);
+    assert!(
+        result.is_err(),
+        "unapproved self-draw payment resolved to {result:?}"
+    );
+}
+
+#[test]
+fn resolution_rejects_unpayable_end_turn_restriction_on_expiry() {
+    let base = riichi_wrc_2025();
+    let mut missed = base
+        .rules
+        .iter()
+        .find(|r| r.id.as_str() == "penalty.missed_discard")
+        .unwrap()
+        .clone();
+    missed.clauses[0].hook = Hook::Restrict(ActionKind::EndTurn);
+    missed.clauses.push(Clause {
+        hook: Hook::Attempt(ActionKind::EndTurn),
+        when: Predicate::Fact(Fact::OwnDiscardTurn),
+        effect: Effect::Legal,
+    });
+    let Effect::Punish(plan) = &mut missed.clauses[0].effect else {
+        panic!("missing plan")
+    };
+    plan.penalty.recipients = Recipients::Winners;
+    plan.penalty.amount = AmountFormula::TotalBeans(ExactRatio::from_int(600));
+    let Ok(rules) = base.resolve(&[RuleChange::Set(missed)]) else {
+        return;
+    };
+    let (mut game, _) = Game::start(config(rules)).unwrap();
+    let access = game.bind_seats();
+    let token = access.get(SeatId::EAST).unwrap();
+    let GameStatus::Waiting(keys) = game.status() else {
+        panic!("missing opening turn")
+    };
+    let key = keys.into_iter().find(|k| k.seat == SeatId::EAST).unwrap();
+    let obligation = game.decision(token, key.clone()).unwrap().obligation;
+    let tr = game
+        .submit(token, Command::Expire { key, obligation })
+        .unwrap();
+    assert!(tr
+        .events
+        .iter()
+        .any(|e| matches!(&e.kind, EventKind::Violation(_))));
+    let paid = tr
+        .events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Paid(t) => Some(t.beans),
+            _ => None,
+        })
+        .sum::<ExactRatio>();
+    assert_eq!(
+        paid,
+        ExactRatio::from_int(600),
+        "accepted an unpayable fine and emitted a violation"
+    );
+}
+
+#[test]
+fn resolution_rejects_sanma_reserve_too_small_for_indicator_pairs() {
+    let base = sanma_nuki();
+    let mut table = base
+        .rules
+        .iter()
+        .find(|r| r.id.as_str() == "setup.table")
+        .unwrap()
+        .clone();
+    let dead = table
+        .clauses
+        .iter_mut()
+        .find_map(|c| match &mut c.effect {
+            Effect::SetWallProcedure(wall) => Some(&mut wall.dead_wall),
+            _ => None,
+        })
+        .unwrap();
+    let pairs = u16::from(dead.dora_indicators) + u16::from(dead.kan_dora_indicators);
+    assert!(pairs > 0);
+    dead.reserved_tiles = 4 + 2 * pairs - 2;
+    let reserve = dead.reserved_tiles;
+    let Ok(rules) = base.resolve(&[RuleChange::Set(table)]) else {
+        return;
+    };
+    let result = Game::start(config(rules)).map(|(g, _)| g.status());
+    assert!(
+        matches!(result, Ok(GameStatus::Waiting(_))),
+        "resolution accepted {reserve} reserved tiles for {pairs} pairs, start returned {result:?}"
+    );
+}

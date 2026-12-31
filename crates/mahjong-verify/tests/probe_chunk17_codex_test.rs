@@ -429,3 +429,38 @@ fn huizhou_robbery_charges_each_opponent_for_the_winners_flower() {
         [[0, 3, 0, 0].map(Q::from_int), [1, 1, 0, 1].map(Q::from_int)]
     );
 }
+
+#[test]
+fn jipinghu_passed_face_stays_blocked_when_robbing_before_next_draw() {
+    // East pongs South's discard, skipping West's draw. West has neither
+    // drawn nor called since declining the same 3m now offered as an added kong.
+    let mut t = Table::new(
+        JI,
+        [
+            "3m 99s 1z 456789p 2345s",
+            "33m 9s 111p 456s 789m 4z",
+            "456m 666p 789s 55m 12m",
+            "222p 333p 111s 888s 2z",
+        ],
+        "3m",
+        "",
+    );
+    t.discard(E, TileKind::suited(Wan, 3));
+    assert!(t.decision(W).legal_actions().contains(&Action::Win));
+    t.select(S, |a| matches!(a, Action::Pong(Some(_))));
+    t.resolve(&[]);
+    t.discard(S, TileKind::suited(Tiao, 9));
+    t.select(E, |a| matches!(a, Action::Pong(Some(_))));
+    t.resolve(&[]);
+    t.discard(E, TileKind::Wind(Wind::East));
+    t.resolve(&[]);
+    t.play(S, Action::Draw);
+    t.select(S, |a| matches!(a, Action::Kong(Kong::Added(..))));
+    assert_eq!(t.game.snapshot().phase, Phase::RobKong);
+    let decision = t.decision(W);
+    assert_eq!(
+        decision.offered.as_ref().unwrap().kind,
+        Some(TileKind::suited(Wan, 3))
+    );
+    assert!(!decision.legal_actions().contains(&Action::Win));
+}

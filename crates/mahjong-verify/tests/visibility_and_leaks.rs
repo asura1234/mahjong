@@ -4,16 +4,13 @@ use mahjong_core::{
     input::{build_policy_input, check_pooled_ambiguity},
     Game, ReplayJsonl, SeatAccess,
 };
-use mahjong_rules_core::{expand_inventory, RulesetExt};
-use mahjong_rules_presets::{
-    hubei_hunan::hubei_kawuxing, riichi::riichi_wrc_2025, sichuan_xuezhan,
-};
+use mahjong_rules_core::RulesetExt;
+use mahjong_rules_presets::{hubei_hunan::hubei_kawuxing, sichuan_xuezhan};
 use mahjong_types::*;
 
-const E: SeatId = SeatId::EAST;
-const S: SeatId = SeatId::SOUTH;
-const W: SeatId = SeatId::WEST;
-const N: SeatId = SeatId::NORTH;
+#[path = "../src/lib.rs"]
+mod fixture;
+use fixture::{furiten_pair, handle, m, p, ring, t, waiting_on_five, Table, E, N, S, W};
 
 // Include the bot manifest in the compilation dependency graph. Catch renamed
 // dependencies (package = "mahjong-core") as well as direct workspace entries.
@@ -40,22 +37,6 @@ const _: () = {
     }
 };
 
-fn m(rank: u8) -> TileKind {
-    TileKind::suited(Suit::Wan, rank)
-}
-fn p(rank: u8) -> TileKind {
-    TileKind::suited(Suit::Tong, rank)
-}
-fn t(rank: u8) -> TileKind {
-    TileKind::suited(Suit::Tiao, rank)
-}
-
-fn waiting_on_five(suit: fn(u8) -> TileKind) -> Vec<TileKind> {
-    let mut hand = vec![m(3), m(4), suit(2), suit(2)];
-    hand.extend((1..=9).map(suit));
-    hand
-}
-
 fn rules() -> ResolvedRuleset {
     let mut r = sichuan_xuezhan().resolve(&[]).unwrap();
     // Start with the specified post-opening hands for the isolated turn fixtures.
@@ -64,89 +45,11 @@ fn rules() -> ResolvedRuleset {
     r
 }
 
-type Ring = Vec<(PhysicalTileId, TileKind)>;
-
-// Deal in four-tile packets, then singles. Reserve requested copies before
-// filling the remaining slots so hidden swaps can swap just two physical IDs.
-fn ring(r: &ResolvedRuleset, hands: [Vec<TileKind>; 4], draws: &[TileKind]) -> Ring {
-    let n = r.seat_count().as_usize();
-    let mut stock = expand_inventory(&r.setup.tile_inventory);
-    let mut slots = vec![None; stock.len()];
-    let mut reserve = |i: usize, k: TileKind| {
-        let index = stock
-            .iter()
-            .position(|x| x.1 == k)
-            .unwrap_or_else(|| panic!("missing {k:?}"));
-        assert!(slots[i].replace(stock.remove(index)).is_none());
-    };
-    for (seat, hand) in hands.into_iter().enumerate() {
-        for (j, k) in hand.into_iter().enumerate() {
-            assert!(seat < n);
-            let slot = match j {
-                0..=11 => (j / 4 * n + seat) * 4 + j % 4,
-                12 => 12 * n + seat,
-                13 if seat == 0 => 13 * n,
-                _ => panic!("too many tiles"),
-            };
-            reserve(slot, k);
-        }
-    }
-    for (i, &k) in draws.iter().enumerate() {
-        reserve(13 * n + 1 + i, k);
-    }
-    DeterministicRng::from_seed(ShuffleSeed(71), 0).shuffle(&mut stock);
-    slots
-        .into_iter()
-        .map(|x| x.unwrap_or_else(|| stock.pop().unwrap()))
-        .collect()
-}
-
-struct Table {
-    game: Game,
-    seats: SeatMap<SeatAccess>,
-}
-
 impl Table {
-    fn bind(mut game: Game) -> Self {
-        let seats = game.bind_seats();
-        Self { game, seats }
-    }
-    fn start(mut ruleset: ResolvedRuleset, wall: Ring) -> Self {
-        let n = ruleset.seat_count();
-        let spec = &mut ruleset.setup.wall_procedure.dice;
-        spec.break_policy = WallBreakPolicy::SequentialFromIndex;
-        let dice =
-            vec![DiceRoll::new(vec![3; spec.num_dice as usize]); spec.rolls_per_hand as usize];
-        let config = GameConfig {
-            dealer_streak: 0,
-            honba: 0,
-            id: "visibility".into(),
-            ruleset,
-            dealer: E,
-            seed: ShuffleSeed(71),
-            sorting: n.seats().map(|s| (s, SortPlan::Manual)).collect(),
-            seats: n
-                .seats()
-                .map(|seat| StartingSeat {
-                    seat,
-                    id: seat.to_string(),
-                    starting_score: NativeScore(0),
-                    is_bot_placeholder: true,
-                })
-                .collect(),
-        };
-        Self::bind(Game::start_with_fixed_dice(config, wall, dice).unwrap().0)
-    }
     fn deal(hands: [Vec<TileKind>; 4], draws: &[TileKind]) -> Self {
         let r = rules();
         let wall = ring(&r, hands, draws);
-        Self::start(r, wall)
-    }
-    fn access(&self, s: SeatId) -> &SeatAccess {
-        self.seats.get(s).unwrap()
-    }
-    fn view(&self, s: SeatId) -> SeatView {
-        self.game.view(self.access(s)).unwrap()
+        Self::start(r, wall, NativeScore::ZERO)
     }
     fn verify_projections(&self) {
         let record = self.game.full_record();
@@ -165,56 +68,6 @@ impl Table {
             }
         }
     }
-    fn decisions(&self) -> Vec<Decision> {
-        match self.game.status() {
-            GameStatus::Waiting(keys) => keys
-                .into_iter()
-                .map(|k| self.game.decision(self.access(k.seat), k).unwrap())
-                .collect(),
-            GameStatus::Finished(_) => vec![],
-        }
-    }
-    fn decision(&self, s: SeatId) -> Decision {
-        self.decisions()
-            .into_iter()
-            .find(|d| d.key.seat == s)
-            .unwrap()
-    }
-    fn submit(&mut self, s: SeatId, cmd: Command) -> Result<Transition, EngineError> {
-        self.game.submit(self.seats.get(s).unwrap(), cmd)
-    }
-    fn play(&mut self, s: SeatId, a: Action) -> Transition {
-        let d = self.decision(s);
-        assert!(
-            d.legal_actions().contains(&a),
-            "{s}: {a:?} is not legal during {:?}",
-            d.view().phase
-        );
-        let tr = self
-            .submit(
-                s,
-                Command::Attempt {
-                    key: d.key,
-                    action: a,
-                },
-            )
-            .unwrap();
-        self.game.verify_tile_conservation().unwrap();
-        self.game.verify_ledger_conservation().unwrap();
-        tr
-    }
-    fn discard(&mut self, s: SeatId, k: TileKind) {
-        self.play(s, Action::Discard(handle(&self.view(s).hand, k)));
-    }
-    fn pass(&mut self) {
-        for d in self.decisions() {
-            self.play(d.key.seat, Action::Pass);
-        }
-    }
-    fn draw_and_discard(&mut self, s: SeatId, k: TileKind) {
-        self.play(s, Action::Draw);
-        self.discard(s, k);
-    }
     fn pong(&self, s: SeatId) -> Action {
         self.decision(s)
             .legal_actions()
@@ -224,9 +77,7 @@ impl Table {
             .clone()
     }
 }
-fn handle(hand: &[TileRef], k: TileKind) -> SeatTileId {
-    hand.iter().find(|v| v.kind == k).unwrap().handle
-}
+
 fn bytes(value: &impl serde::Serialize) -> Vec<u8> {
     serde_json::to_vec(value).unwrap()
 }
@@ -251,8 +102,8 @@ fn hidden_count(r: ResolvedRuleset, target: TileKind) {
     );
     let mut changed = wall.clone();
     changed.swap(8, 13 * n + 3); // West's first slot and the third future draw.
-    let mut a = Table::start(r.clone(), wall);
-    let mut b = Table::start(r, changed);
+    let mut a = Table::start(r.clone(), wall, NativeScore::ZERO);
+    let mut b = Table::start(r, changed, NativeScore::ZERO);
     for (table, count) in [(&mut a, 1), (&mut b, 0)] {
         assert_eq!(
             table
@@ -597,7 +448,7 @@ fn retry_repeats_exact_delta_and_fork_rejects_parent_cursor() {
 fn retired_north_is_not_a_missing_fourth_seat() {
     let hubei = hubei_kawuxing().resolve(&[]).unwrap();
     let wall = ring(&hubei, Default::default(), &[]);
-    let three = Table::start(hubei, wall);
+    let three = Table::start(hubei, wall, NativeScore::ZERO);
     let sichuan = sichuan_xuezhan().resolve(&[]).unwrap();
     let exchange = [p(4), p(5), p(6)];
     let wall = ring(
@@ -610,7 +461,7 @@ fn retired_north_is_not_a_missing_fourth_seat() {
         ],
         &[],
     );
-    let mut four = Table::start(sichuan, wall);
+    let mut four = Table::start(sichuan, wall, NativeScore::ZERO);
     for seat in [E, S, W, N] {
         let hand = four.view(seat).hand;
         four.play(seat, Action::Exchange(exchange.map(|k| handle(&hand, k))));
@@ -671,7 +522,7 @@ fn self_draw_ends_sampling_and_does_not_carry_into_the_next_deal() {
         [vec![t(1)], waiting_on_five(p), vec![], vec![]],
         &[m(5)],
     );
-    let mut g = Table::start(r, wall);
+    let mut g = Table::start(r, wall, NativeScore::ZERO);
     g.discard(E, t(1));
     g.pass();
     g.play(S, Action::Draw);
@@ -813,7 +664,7 @@ fn river_position(rivers: [TileKind; 3]) -> Table {
         [hand, vec![], vec![], vec![]],
         &[rivers[0], rivers[1], rivers[2], p(9)],
     );
-    let mut g = Table::start(r, wall);
+    let mut g = Table::start(r, wall, NativeScore::ZERO);
     for seat in [E, S, W, N] {
         g.play(
             seat,
@@ -908,42 +759,7 @@ fn pooled_ambiguity_covers_furiten_missed_win_and_incomplete_coverage() {
 
 #[test]
 fn pooled_policy_hides_active_furiten_restrictions_and_attempt_ordering() {
-    let r = riichi_wrc_2025().resolve(&[]).unwrap();
-    let mut base_hand = vec![m(3), m(4), p(2), p(2)];
-    base_hand.extend((1..=9).map(p));
-    let mut east_a = base_hand.clone();
-    east_a.push(m(5));
-    let mut east_b = base_hand;
-    east_b.push(t(1));
-    let draws = [t(2), t(3), t(4), t(5), m(5)];
-
-    let wall_a = ring(&r, [east_a, vec![t(1)], vec![], vec![]], &draws);
-    let wall_b = ring(&r, [east_b, vec![m(5)], vec![], vec![]], &draws);
-    let mut a = Table::start(r.clone(), wall_a);
-    let mut b = Table::start(r, wall_b);
-
-    a.discard(E, m(5));
-    a.pass();
-    a.draw_and_discard(S, t(1));
-    a.pass();
-
-    b.discard(E, t(1));
-    b.pass();
-    b.draw_and_discard(S, m(5));
-    b.pass();
-
-    for g in [&mut a, &mut b] {
-        g.draw_and_discard(W, t(3));
-        g.pass();
-        g.draw_and_discard(N, t(4));
-        g.pass();
-        g.draw_and_discard(E, t(5));
-        g.pass();
-        g.draw_and_discard(S, m(5));
-    }
-
-    let dec_a = a.decision(E);
-    let dec_b = b.decision(E);
+    let (dec_a, dec_b) = furiten_pair(NativeScore::ZERO);
     assert!(dec_a.view().own.in_furiten);
     assert!(!dec_b.view().own.in_furiten);
 
@@ -954,8 +770,8 @@ fn pooled_policy_hides_active_furiten_restrictions_and_attempt_ordering() {
     assert_eq!(direct_a.attempts, direct_b.attempts);
     assert_eq!(bytes(&direct_a), bytes(&direct_b));
 
-    let guarded_a = build_policy_input(&dec_a, DiscardMode::Pooled, ArrangementMode::Hidden, true);
-    let guarded_b = build_policy_input(&dec_b, DiscardMode::Pooled, ArrangementMode::Hidden, true);
+    let guarded_a = build_policy_input(&dec_a, DiscardMode::Pooled, ArrangementMode::Hidden);
+    let guarded_b = build_policy_input(&dec_b, DiscardMode::Pooled, ArrangementMode::Hidden);
     assert_eq!(guarded_a.discards, guarded_b.discards);
     assert_eq!(guarded_a.own, guarded_b.own);
     assert_eq!(guarded_a.attempts, guarded_b.attempts);

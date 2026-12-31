@@ -303,3 +303,109 @@ fn restored_game_limit_counts_buffered_setup_replies() {
         assert_eq!(runner.game().snapshot(), before);
     }
 }
+
+#[test]
+fn restoring_one_buffered_reply_leaves_the_second_decision_available() {
+    let limits = RunLimits {
+        max_decisions_per_game: 2,
+        ..RunLimits::default()
+    };
+    let mut live = bind(game(), limits.clone());
+    let first = live.dispatch(keys(&live)[0].clone(), NOW).unwrap();
+    play(&mut live, first);
+    let mut resumed = bind(Game::restore(live.game().snapshot()).unwrap(), limits);
+    let second = live.dispatch(keys(&live)[0].clone(), NOW).unwrap();
+    let replayed = resumed.dispatch(second.key.clone(), NOW).unwrap();
+    let action = SeatBot::draw_discard(DrawDiscardBot::new())
+        .choose_request(&second.request)
+        .unwrap();
+    live.reply(second.id, action.clone(), NOW).unwrap();
+    assert_eq!(resumed.reply(replayed.id, action, NOW).map(|_| ()), Ok(()));
+    assert_eq!(resumed.game().snapshot(), live.game().snapshot());
+}
+
+fn first_claim_window(limits: RunLimits) -> (Runner, u32) {
+    let mut runner = bind(game(), limits);
+    let mut decisions = 0;
+    while runner.game().snapshot().phase != Phase::DiscardClaims {
+        let d = runner.dispatch(keys(&runner)[0].clone(), NOW).unwrap();
+        play(&mut runner, d);
+        decisions += 1;
+    }
+    (runner, decisions)
+}
+
+#[test]
+fn claim_expirations_preserve_the_same_game_budget_on_poll_reply_and_restore() {
+    let (start, used) = first_claim_window(RunLimits::default());
+    let limits = RunLimits {
+        max_decisions_per_game: used + keys(&start).len() as u32,
+        ..RunLimits::default()
+    };
+    let late = limits.response_limit + Duration::from_millis(1);
+    let mut live = bind(
+        Game::restore(start.game().snapshot()).unwrap(),
+        limits.clone(),
+    );
+    let mut polled = bind(
+        Game::restore(start.game().snapshot()).unwrap(),
+        limits.clone(),
+    );
+    for key in keys(&start) {
+        let d = live.dispatch(key.clone(), NOW).unwrap();
+        polled.dispatch(key, NOW).unwrap();
+        live.reply(d.id, Action::Pass, late).unwrap();
+    }
+    polled.check_progress(late).unwrap();
+    let closed = live.game().snapshot();
+    assert_eq!(polled.game().snapshot(), closed);
+    let mut resumed = bind(Game::restore(closed).unwrap(), limits);
+    let results = [&mut live, &mut polled, &mut resumed].map(|r| {
+        let d = r.dispatch(keys(r)[0].clone(), late).unwrap();
+        let action = SeatBot::draw_discard(DrawDiscardBot::new())
+            .choose_request(&d.request)
+            .unwrap();
+        r.reply(d.id, action, late).map(|_| ())
+    });
+    assert_eq!(
+        results,
+        [
+            Err(RunError::NoProgress),
+            Err(RunError::NoProgress),
+            Err(RunError::NoProgress)
+        ]
+    );
+}
+
+#[test]
+fn supervised_silent_claim_expires_before_the_later_watchdog() {
+    use mahjong_runner::{FaultInjectingBot, FaultMode, MonotonicClock};
+
+    let (mut runner, _) = first_claim_window(RunLimits {
+        response_limit: Duration::from_millis(10),
+        bot_timeout: Duration::from_millis(100),
+        ..RunLimits::default()
+    });
+    let first = keys(&runner)[0].clone();
+    let bots = runner
+        .game()
+        .ruleset()
+        .seat_count()
+        .seats()
+        .map(|seat| {
+            let bot = FaultInjectingBot::new(
+                DrawDiscardBot::new(),
+                FaultMode::Sleep(Duration::from_millis(400)),
+                0,
+            );
+            (seat, SeatBot::draw_discard(bot))
+        })
+        .collect();
+    let result = runner.run_bot_game_supervised(bots, &MonotonicClock::new(), false);
+    assert!(
+        runner.game().snapshot().events.iter().any(|e| {
+            e.cause.as_ref() == Some(&first) && matches!(e.kind, EventKind::Expired(_))
+        }),
+        "silent claim still pending after the response deadline: {result:?}"
+    );
+}

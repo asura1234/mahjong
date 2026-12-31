@@ -168,6 +168,16 @@ fn jipinghu_pass_keeps_the_other_wait_live() {
 #[test]
 fn wrc_passing_a_yakuless_completion_blocks_tanyao_ron() {
     let mut t = Table::deal("riichi-wrc-2025", [&[m(1)], &[m(4)], &two_sided(), &[]]);
+    // Let West draw before the 1m offer so Renhō cannot provide a yaku.
+    for seat in [E, S, W, N] {
+        if seat != E {
+            t.act(seat, Action::Draw);
+        }
+        let drawn = t.decision(seat).view().drawn.unwrap();
+        t.act(seat, Action::Discard(drawn));
+        t.pass_rest();
+    }
+    t.act(E, Action::Draw);
     t.discard(E, m(1));
     assert!(
         !t.decision(W).legal_actions().contains(&Action::Win),
@@ -357,4 +367,56 @@ fn dazhong_pong_adds_four_flips_for_a_sole_winner() {
         .collect();
     assert_eq!(winners, [W]);
     assert_eq!(t.0.snapshot().wall.post_win_flips.len(), 9);
+}
+
+#[test]
+fn changsha_tree_search_accepts_a_winning_public_kong_candidate() {
+    use mahjong_bots::{Bot, TreeSearchBot};
+
+    // West keeps 123p 456p 789p and a single 2p. The fixed tail is 8m, 2p.
+    let hand = [
+        m(5),
+        m(5),
+        m(5),
+        p(1),
+        p(2),
+        p(3),
+        p(4),
+        p(5),
+        p(6),
+        p(7),
+        p(8),
+        p(9),
+        p(2),
+    ];
+    let mut t = Table::deal("changsha", [&[m(5), s(9)], &[], &hand, &[]]);
+    t.pass_rest();
+    t.discard(E, m(5));
+    let d = t.decision(W);
+    let kong = d
+        .legal_actions()
+        .iter()
+        .find(|a| matches!(a, Action::Kong(Kong::Open(_))))
+        .unwrap();
+    t.act(W, kong.clone());
+    t.pass_rest();
+    t.act(
+        W,
+        Action::ChooseKongReplacement(KongReplacementChoice::ExposeTwo),
+    );
+    let input = t.decision(W).tree_search_input();
+    let win = Action::WinKongCandidate(KongCandidate::Second);
+    assert!(input.legal.contains(&win), "{:?}", input.legal);
+    let bot = TreeSearchBot::new(t.0.ruleset().clone());
+    let choice = bot.choose(&input).unwrap();
+    t.act(W, win.clone());
+    assert!(t.0.full_record().events.iter().any(|event| matches!(
+        event.kind,
+        EventKind::Won {
+            seat: W,
+            source: WinSource::SelfDraw { .. },
+            ..
+        }
+    )));
+    assert_eq!(choice, win);
 }

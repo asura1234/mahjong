@@ -133,3 +133,46 @@ fn canonical_features_retain_guards_but_ignore_rule_order_and_names() {
     penalty.when = Predicate::Not(Box::new(penalty.when.clone()));
     assert_ne!(expected, renamed.features());
 }
+
+#[test]
+fn rule_features_preserve_precedence_when_wildcard_scopes_overlap() {
+    let red = TileKind::Dragon(Dragon::Red);
+    let white = TileKind::Dragon(Dragon::White);
+    let wildcard = |id: &str, wildcards, constraint| {
+        RuleChange::Set(Rule {
+            id: id.into(),
+            clauses: vec![Clause {
+                hook: Hook::Setup,
+                when: Predicate::Always,
+                effect: Effect::ConfigureWildcard(WildcardConfig {
+                    wildcards,
+                    constraint,
+                    dynamic_indicator: None,
+                    max_per_hand: None,
+                    no_wildcard_bonus_fan: None,
+                }),
+            }],
+        })
+    };
+    let mut changes = [
+        wildcard("red", vec![red], WildcardConstraint::AnyPlayable),
+        wildcard("dragons", vec![red, white], WildcardConstraint::SuitedOnly),
+    ];
+    let preset = riichi_wrc_2025();
+    let red_first = preset.resolve(&changes).unwrap();
+    changes.reverse();
+    let dragons_first = preset.resolve(&changes).unwrap();
+
+    // Four completed runs and a lone East require the red dragon to stand for East.
+    let mut tiles: Vec<_> = (1..=9).map(|r| TileKind::suited(Suit::Wan, r)).collect();
+    tiles.extend((1..=3).map(|r| TileKind::suited(Suit::Tong, r)));
+    tiles.push(TileKind::Wind(Wind::East));
+    let completes =
+        |rules| !mahjong_rules_core::find_decompositions(rules, &tiles, red, &[], &[]).is_empty();
+    assert!(completes(&red_first));
+    assert!(!completes(&dragons_first));
+    let a = red_first.features();
+    let b = dragons_first.features();
+    assert_ne!(a.canonical_hash, b.canonical_hash);
+    assert_ne!(a, b);
+}

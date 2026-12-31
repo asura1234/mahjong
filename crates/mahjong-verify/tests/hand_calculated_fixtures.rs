@@ -632,19 +632,21 @@ fn riichi_ron_on_declaration_refunds_the_stick_before_payment() {
         paid[1].reason,
         PaymentReason::DepositRefund(DeclarationKind::Riichi)
     );
-    for (t, from, to) in [
-        (&paid[0], Seat(E), DepositPool),
-        (&paid[1], DepositPool, Seat(E)),
-        (&paid[2], Seat(E), Seat(S)),
+    // WRC §11.5.4: East's riichi does not interrupt South's pre-draw renho.
+    // The stick is refunded before East pays the nondealer mangan.
+    for (t, from, to, points, beans) in [
+        (&paid[0], Seat(E), DepositPool, 1000, 100),
+        (&paid[1], DepositPool, Seat(E), 1000, 100),
+        (&paid[2], Seat(E), Seat(S), 8000, 800),
     ] {
         assert_eq!(
             (t.from, t.to, t.native, t.beans),
-            (from, to, Q::from_int(1000), Q::from_int(100))
+            (from, to, Q::from_int(points), Q::from_int(beans))
         );
     }
     assert_eq!(t.game.snapshot().deposit_pool, NativeAmount(0));
-    assert_eq!(t.seat(E).score, NativeScore(24000));
-    assert_eq!(t.seat(S).score, NativeScore(26000));
+    assert_eq!(t.seat(E).score, NativeScore(17000));
+    assert_eq!(t.seat(S).score, NativeScore(33000));
 }
 
 #[test]

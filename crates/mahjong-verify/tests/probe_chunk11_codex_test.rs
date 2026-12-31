@@ -324,3 +324,39 @@ mod scoring_contract {
         assert_eq!(paid_by_seat(&r, &i), [1, 0, 2, 1]);
     }
 }
+
+mod last_discard_without_count {
+    use super::*;
+
+    fn exhausted(mut i: WinInput) -> WinInput {
+        i.context.is_last_wall_tile = true;
+        i.context.is_last_discard = true;
+        let mut value = serde_json::to_value(i).unwrap();
+        value["context"]
+            .as_object_mut()
+            .unwrap()
+            .remove("drawable_tiles_remaining")
+            .unwrap();
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn vietnam_final_discard_still_charges_only_the_supplier() {
+        let r = rules("vietnam-160");
+        let i = exhausted(input(S, "12m 456m 789p 234s 66p 3m", ron(W)));
+        let score = r.score_win(&i).unwrap();
+        let payments: Vec<_> = compute_win_transfers(&r, &i, &score)
+            .into_iter()
+            .map(|t| (t.from, t.native))
+            .collect();
+        assert_eq!(payments, vec![(Account::Seat(W), ExactRatio::from_int(4))]);
+    }
+
+    #[test]
+    fn wuhan_final_discard_still_forbids_ron() {
+        let r = rules("wuhan-hongzhong-gang");
+        let mut i = input(S, "123m 456p 78s 55m 9s", ron(W));
+        open_set(&mut i, MeldKind::Pong, "444s");
+        assert_eq!(r.score_win(&exhausted(i)), Err(ScoreError::IneligibleWin));
+    }
+}

@@ -395,3 +395,42 @@ fn harbin_bao_stays_private_until_the_ready_discard_survives() {
         assert_eq!(restored.view(access.get(p).unwrap()).unwrap(), t.view(p));
     }
 }
+
+#[test]
+fn liang_dao_export_hides_private_deal_order() {
+    let cases = [
+        [1, 1, 1, 2, 2, 2, 3, 3, 3, 4, 4, 4, 5, 9],
+        [5, 4, 4, 4, 3, 3, 3, 2, 2, 2, 1, 1, 1, 9],
+    ]
+    .map(|east| {
+        let mut t = Table::new(hubei_kawuxing(), &east, &[], SortPlan::OpeningOnly);
+        let before = t.view(W);
+        let drawn = t.view(E).drawn;
+        t.play(E, |a| {
+            matches!(a, Action::Declare(d)
+                if d.kind == DeclarationKind::LiangDao && d.discard == drawn)
+        });
+        let layout = t.view(W).others.get(E).unwrap().clone();
+        let mut bytes = Vec::new();
+        ReplayJsonl::write_seat(&mut bytes, &t.0.full_record(), W).unwrap();
+        let export = ReplayJsonl::read_seat(&mut bytes.as_slice())
+            .unwrap()
+            .unwrap();
+        let reveal = export
+            .events
+            .into_iter()
+            .find_map(|event| match event {
+                VisibleEvent::Public(PublicFact::HandRevealed { seat: E, tiles }) => Some(tiles),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(reveal.len(), 13);
+        (before, layout, reveal)
+    });
+    assert_eq!(cases[0].0, cases[1].0);
+    assert_eq!(cases[0].1, cases[1].1);
+    assert_eq!(
+        cases[0].2, cases[1].2,
+        "same visible layout, different private deal order"
+    );
+}

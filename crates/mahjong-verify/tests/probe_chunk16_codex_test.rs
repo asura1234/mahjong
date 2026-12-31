@@ -485,3 +485,54 @@ fn japanese_pong_forbids_same_face_swap() {
     let action = Action::Discard(t.handle(S, TileKind::suited(Tong, 3)));
     assert!(!t.decision(S).legal_actions().contains(&action));
 }
+
+#[test]
+fn japanese_renho_alone_wins_on_the_dealers_first_discard() {
+    // WRC §11.5.4. The closed wait on 5s rules out pinfu. South has yet to draw.
+    let mut t = Table::fixed(WRC, &["5s", "123m 45622p 78946s", "", ""]);
+    t.discard(E, TileKind::suited(Tiao, 5));
+    let key = t.decision(S).key;
+    assert_eq!(
+        t.game
+            .classify(t.access.get(S).unwrap(), &key, &Action::Win)
+            .unwrap(),
+        Ruling::Legal
+    );
+    t.play(S, Action::Win);
+    t.play(W, Action::Pass);
+    t.play(N, Action::Pass);
+    assert_eq!(t.seat(S).score, NativeScore(25000 + 8000));
+}
+
+#[test]
+fn japanese_big_winds_and_four_quads_split_ron_with_the_last_meld_supplier() {
+    // WRC §§9.1.1 and 11.2.1. North fed the fourth visible set, West the winning pair.
+    let r = rules(WRC);
+    let payments = [
+        ("55p", MeldKind::Pong, ["111z", "222z", "333z", "444z"]),
+        (
+            "99m",
+            MeldKind::OpenKong,
+            ["2222m", "4444p", "8888s", "3333p"],
+        ),
+    ]
+    .map(|(pair, kind, sets)| {
+        let mut i = input(S, pair, ron(W));
+        for faces in sets {
+            open_set(&mut i, kind, faces);
+        }
+        let (score, transfers) = mahjong_rules_core::quote_with_marker(&r, &i, None).unwrap();
+        assert_eq!(score.native_gain, NativeAmount(32000));
+        let mut paid: Vec<_> = transfers.iter().map(|t| (t.from, t.to, t.native)).collect();
+        paid.sort_by_key(|t| t.0);
+        paid
+    });
+    let split = [W, N].map(|p| {
+        (
+            Account::Seat(p),
+            Account::Seat(S),
+            ExactRatio::from_int(16000),
+        )
+    });
+    assert_eq!(payments, [split.to_vec(), split.to_vec()]);
+}

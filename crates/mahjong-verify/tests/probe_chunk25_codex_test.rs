@@ -578,3 +578,151 @@ fn liang_dao_pass_expires_on_next_draw() {
         "second 5p still barred after East drew and discarded 3p"
     );
 }
+
+fn riichi_with_guarded_deadline(edit: impl FnOnce(&mut Rule)) -> Table {
+    let base = preset_by_id("riichi-wrc-2025").unwrap();
+    let mut rule = base
+        .rules
+        .iter()
+        .find(|r| r.id.as_str() == "penalty.missed_discard")
+        .unwrap()
+        .clone();
+    edit(&mut rule);
+    let ruleset = resolve_ruleset(&base, &[RuleChange::Set(rule)]).unwrap();
+    let n = ruleset.seat_count();
+    let (mut game, _) = Game::start(GameConfig {
+        id: GameId::new("guarded-deadline"),
+        ruleset,
+        dealer: E,
+        seed: ShuffleSeed(3),
+        seats: n
+            .seats()
+            .map(|seat| StartingSeat {
+                seat,
+                id: format!("seat-{}", seat.0),
+                starting_score: NativeScore::ZERO,
+                is_bot_placeholder: false,
+            })
+            .collect(),
+        dealer_streak: 0,
+        honba: 0,
+        sorting: n.seats().map(|seat| (seat, SortPlan::Automatic)).collect(),
+    })
+    .unwrap();
+    let access = game.bind_seats();
+    Table(game, access)
+}
+
+#[test]
+fn explicitly_unsupported_end_turn_cannot_charge_the_expiry_fine() {
+    let mut t = riichi_with_guarded_deadline(|rule| {
+        rule.clauses.push(Clause {
+            hook: Hook::Attempt(ActionKind::EndTurn),
+            when: Predicate::Fact(Fact::OwnDiscardTurn),
+            effect: Effect::Impossible(BlockReason::UnsupportedAction),
+        });
+    });
+    let d = t.decision(E);
+    let result = t.0.submit(
+        t.1.get(E).unwrap(),
+        Command::Attempt {
+            key: d.key,
+            action: Action::EndTurn,
+        },
+    );
+    assert_eq!(
+        result.map(|transition| transition
+            .events
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::Paid(payment) => Some(payment.beans),
+                _ => None,
+            })
+            .sum::<ExactRatio>()),
+        Err(EngineError::Impossible(BlockReason::UnsupportedAction))
+    );
+}
+
+#[test]
+fn dealer_expiry_applies_the_dealer_guarded_penalty() {
+    let mut t = riichi_with_guarded_deadline(|rule| {
+        rule.clauses[0].when = Predicate::All(vec![
+            Predicate::Fact(Fact::OwnDiscardTurn),
+            Predicate::Fact(Fact::IsDealer),
+        ]);
+    });
+    let d = t.decision(E);
+    let result = t.0.submit(
+        t.1.get(E).unwrap(),
+        Command::Expire {
+            key: d.key,
+            obligation: d.obligation,
+        },
+    );
+    assert_eq!(
+        result.map(|transition| transition
+            .events
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::Paid(payment) => Some(payment.beans),
+                _ => None,
+            })
+            .sum::<ExactRatio>()),
+        Ok(ExactRatio::from_int(600))
+    );
+    assert_eq!(t.decision(E).obligation, d.obligation);
+}
+
+#[test]
+fn jipinghu_passed_face_restriction_rejects_ron_without_a_fine() {
+    let west = [
+        m(1),
+        m(2),
+        m(3),
+        s(1),
+        s(2),
+        s(3),
+        s(7),
+        s(8),
+        s(9),
+        p(4),
+        p(5),
+        m(9),
+        m(9),
+    ];
+    let mut t = Table::new("guangdong-jipinghu", &[&[p(3)], &[p(3)], &west], &[]);
+    t.discard(E, p(3));
+    assert!(t.decision(W).legal_actions().contains(&Action::Win));
+    t.pass();
+    t.act(S, Action::Draw);
+    t.discard(S, p(3));
+    for k in t.keys().into_iter().filter(|k| k.seat != W) {
+        t.act(k.seat, Action::Pass);
+    }
+    let d = t.decision(W);
+    assert!(d.view().own.missed_win_pass);
+    assert!(!d.legal_actions().contains(&Action::Win));
+    let result = t.0.submit(
+        t.1.get(W).unwrap(),
+        Command::Attempt {
+            key: d.key,
+            action: Action::Win,
+        },
+    );
+    let paid = result.map(|transition| {
+        transition
+            .events
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::Paid(payment) => Some(payment.beans),
+                _ => None,
+            })
+            .sum::<ExactRatio>()
+    });
+    assert_eq!(
+        paid,
+        Err(EngineError::Impossible(BlockReason::RestrictedBy(
+            "missed_win".into()
+        )))
+    );
+}

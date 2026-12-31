@@ -657,3 +657,32 @@ fn botzone_segment_deal_survives_metadata_rename() {
     assert_eq!(dealer_draw(&b), expected);
     assert_eq!(a.wall.wall_order, b.wall.wall_order);
 }
+
+#[test]
+fn hk_seventh_flower_drawn_as_an_opening_replacement_allows_immediate_win() {
+    // South is dealt six flowers. The sixth replacement from the tail is flower seven.
+    let slots: Vec<_> = [4, 5, 6, 7, 20, 21, 138, 75]
+        .into_iter()
+        .zip(Flower::STANDARD_EIGHT.map(TileKind::Flower))
+        .collect();
+    let (mut g, opening) = fixed_game(HK, &slots);
+    let draws: Vec<_> = opening
+        .events
+        .iter()
+        .filter_map(|e| match &e.kind {
+            EventKind::Drawn(d) if d.seat == S => Some(d.kind),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(draws[5], slots[6].1);
+    assert_eq!(
+        draws.len(),
+        6,
+        "South must be offered FlowerWin before replacing flower seven"
+    );
+    let win = play(&mut g, S, |a| *a == Action::FlowerWin);
+    assert!(win.events.iter().any(|e| matches!(
+        &e.kind,
+        EventKind::Won { seat: S, score, .. } if score.native_gain == NativeAmount(24)
+    )));
+}
