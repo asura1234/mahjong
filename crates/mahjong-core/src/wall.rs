@@ -699,12 +699,9 @@ fn validate_procedure_and_tiles(
     if expected_tiles == 0 || expected_tiles != tiles.len() {
         return Err(EngineError::InvalidConfig);
     }
-    let dead = &procedure.dead_wall;
-    let pairs = usize::from(dead.dora_indicators) + usize::from(dead.kan_dora_indicators);
-    let reserve = usize::from(dead.reserved_tiles);
-    if reserve > tiles.len()
-        || (pairs > 0 && reserve < 4 + pairs * 2)
-        || dead.ura_dora_indicators > dead.dora_indicators
+    if !procedure
+        .dead_wall
+        .has_valid_indicator_capacity(tiles.len())
     {
         return Err(EngineError::InvalidConfig);
     }

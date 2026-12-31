@@ -40,17 +40,9 @@ pub fn validate_wall_geometry(
     wall: &WallProcedure,
 ) -> Result<(), RuleError> {
     let expected_tiles = inventory_len(inventory);
-    // Match the wall layout in mahjong-core: four replacements, then
-    // one stack per indicator with its ura partner underneath.
-    let dead = &wall.dead_wall;
-    let pairs = usize::from(dead.dora_indicators) + usize::from(dead.kan_dora_indicators);
-    let reserve = usize::from(dead.reserved_tiles);
     if expected_tiles > u16::MAX as usize
         || wall.seat_stacks.contains(&0)
-        || reserve > expected_tiles
-        || pairs > u8::MAX as usize
-        || (pairs > 0 && reserve < 4 + 2 * pairs)
-        || dead.ura_dora_indicators > dead.dora_indicators
+        || !wall.dead_wall.has_valid_indicator_capacity(expected_tiles)
         || (wall.dice.rolls_per_hand > 0 && (wall.dice.sides == 0 || wall.dice.num_dice == 0))
     {
         return Err(RuleError::InvalidParameter(

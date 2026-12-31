@@ -135,6 +135,19 @@ pub struct DeadWallSpec {
     pub reveal_first_indicator: bool,
 }
 
+impl DeadWallSpec {
+    /// Indicator stacks follow four replacement tiles. Each dora or kan-dora
+    /// reserves its whole stack, even when the ura partner stays hidden.
+    pub fn has_valid_indicator_capacity(&self, wall_tiles: usize) -> bool {
+        let pairs = usize::from(self.dora_indicators) + usize::from(self.kan_dora_indicators);
+        let reserve = usize::from(self.reserved_tiles);
+        reserve <= wall_tiles
+            && pairs <= usize::from(u8::MAX)
+            && (pairs == 0 || reserve >= 4 + 2 * pairs)
+            && self.ura_dora_indicators <= self.dora_indicators
+    }
+}
+
 /// Post-win tile flip mechanic (e.g. 贵阳捉鸡, 湖南转转抓鸟, 惠州买马).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum PostWinFlipRule {
@@ -405,6 +418,24 @@ mod tests {
         assert_eq!(decode(saved.clone()), DealOrder::SharedHead);
         saved["replacement_origin"] = "WallTail".into();
         assert_eq!(decode(saved), DealOrder::SharedHead);
+    }
+
+    #[test]
+    fn indicator_stacks_fit_the_reserve_and_the_reveal_counter() {
+        assert!(DeadWallSpec::default().has_valid_indicator_capacity(0));
+        let mut dead = WallProcedure::riichi_wrc_136().dead_wall;
+        assert!(dead.has_valid_indicator_capacity(14));
+        assert!(!dead.has_valid_indicator_capacity(13));
+        dead.reserved_tiles = 13;
+        assert!(!dead.has_valid_indicator_capacity(136));
+        dead.reserved_tiles = 14;
+        dead.ura_dora_indicators = 2;
+        assert!(!dead.has_valid_indicator_capacity(136));
+        dead.dora_indicators = 251;
+        dead.reserved_tiles = 516;
+        assert!(dead.has_valid_indicator_capacity(516));
+        dead.kan_dora_indicators = 5;
+        assert!(!dead.has_valid_indicator_capacity(516));
     }
 
     #[test]
