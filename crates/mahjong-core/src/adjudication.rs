@@ -7,8 +7,8 @@ use crate::{
 };
 use mahjong_rules_core::{
     classify_attempt_with_patterns, find_decompositions_with_wildcards, is_closed_hand,
-    is_valid_meld_chi, shanten_with_wildcards, winning_tiles_with_wildcards, wuhan_neighbor,
-    SetGroup,
+    is_valid_meld_chi, quote_with_marker, shanten_with_wildcards, winning_tiles_with_wildcards,
+    wuhan_neighbor, SetGroup,
 };
 use mahjong_types::*;
 use std::collections::BTreeSet;
@@ -49,6 +49,11 @@ pub(crate) fn classify_action(game: &Game, e: &Entry, a: &Action) -> ResultOf<Ru
     if e.legal.contains(a) {
         return Ok(Ruling::Legal);
     }
+    if *a == Action::Win {
+        if let Some(reason) = &e.blocked_win {
+            return Ok(Ruling::Impossible(reason.clone()));
+        }
+    }
     if let Some((_, plan)) = e.mistakes.iter().find(|(b, _)| a == b) {
         return Ok(Ruling::Punishable(plan.clone()));
     }
@@ -80,10 +85,12 @@ pub(crate) fn classify_action(game: &Game, e: &Entry, a: &Action) -> ResultOf<Ru
     {
         return Err(EngineError::InvalidArgument);
     }
-    if let Ruling::Impossible(reason @ BlockReason::RestrictedBy(_)) =
-        game.rule_ruling(e.key.seat, a, false)
-    {
-        return Ok(Ruling::Impossible(reason));
+    if let Ruling::Impossible(reason) = game.rule_ruling(e.key.seat, a, false) {
+        if matches!(reason, BlockReason::RestrictedBy(_))
+            || *a == Action::EndTurn && game.has_attempt(ActionKind::EndTurn)
+        {
+            return Ok(Ruling::Impossible(reason));
+        }
     }
     Ok(Ruling::Impossible(BlockReason::WrongPhase))
 }
@@ -133,7 +140,20 @@ impl Game {
                 .win_input(p, true)
                 .is_some_and(|input| self.score(&input).is_ok())
     }
-    fn rule_ruling(&self, p: SeatId, a: &Action, valid: bool) -> Ruling {
+    fn has_attempt(&self, action: ActionKind) -> bool {
+        self.rules
+            .rules
+            .iter()
+            .flat_map(|r| &r.clauses)
+            .any(|c| c.hook == Hook::Attempt(action))
+    }
+
+    fn action_facts<'a>(
+        &'a self,
+        p: SeatId,
+        a: &'a Action,
+        valid: bool,
+    ) -> impl Fn(&Fact) -> bool + 'a {
         use Fact::*;
         let seat = self.seat(p);
         let r = &seat.restrictions;
@@ -149,11 +169,11 @@ impl Game {
             && seat
                 .drawn
                 .is_some_and(|h| seat.hand.iter().any(|t| t.1 == h && t.2.is_flower()));
-        let held_or_winning = |matches: fn(TileKind) -> bool| {
+        let held_or_winning = move |matches: fn(TileKind) -> bool| {
             seat.hand.iter().any(|t| matches(t.2))
                 || *a == Action::Win && selected.is_some_and(matches)
         };
-        let wild = || {
+        let wild = move || {
             if *a == Action::OpeningWin
                 && self.rules.setup.tile_inventory == TileInventorySpec::Malaysian3p84
             {
@@ -173,7 +193,7 @@ impl Game {
                 .count() as u8
         };
         let phase = self.s.phase;
-        let eval = |f: &Fact| match f {
+        move |f: &Fact| match f {
             OwnDrawTurn => phase == Phase::Draw,
             OwnDiscardTurn => phase == Phase::Discard,
             OpeningPhase => phase == Phase::Setup,
@@ -252,8 +272,14 @@ impl Game {
                 }
                 "deferred_seven_flower_win" => self.s.deferred_seven.contains(&p),
                 "can_qiang_jin" => self
-                    .gold_win_input(p)
-                    .is_some_and(|input| self.score(&input).is_ok()),
+                    .qiang_jin_input(p)
+                    .and_then(|input| self.score(&input).ok())
+                    .is_some_and(|score| {
+                        score
+                            .patterns
+                            .iter()
+                            .any(|a| a.pattern.as_str() == "qiang_jin")
+                    }),
                 "tile_is_jin" | "selected_lai_zi" | "selected_wildcard" => {
                     selected.is_some_and(|t| self.s.wildcards.contains(&t))
                 }
@@ -263,10 +289,15 @@ impl Game {
                 _ => false,
             },
             _ => false,
-        };
-        classify_attempt_with_patterns(&self.rules, kind(a), eval, |pattern| {
-            self.matches_action_pattern(p, pattern, matches!(a, Action::Win))
-        })
+        }
+    }
+    fn rule_ruling(&self, p: SeatId, a: &Action, valid: bool) -> Ruling {
+        classify_attempt_with_patterns(
+            &self.rules,
+            kind(a),
+            self.action_facts(p, a, valid),
+            |pattern| self.matches_action_pattern(p, pattern, matches!(a, Action::Win)),
+        )
     }
 
     pub(crate) fn matches_action_pattern(
@@ -290,6 +321,7 @@ impl Game {
         )
     }
     pub(crate) fn expiry_plan(&self, p: SeatId) -> Option<ViolationPlan> {
+        let facts = self.action_facts(p, &Action::EndTurn, false);
         self.rules
             .rules
             .iter()
@@ -299,7 +331,7 @@ impl Game {
                     if c.hook == Hook::ObligationExpired
                         && mahjong_rules_core::eval_predicate_with_patterns(
                             &c.when,
-                            &|f| matches!(f, Fact::OwnDiscardTurn),
+                            &facts,
                             &|pattern| self.matches_action_pattern(p, pattern, false),
                         ) =>
                 {
@@ -391,17 +423,23 @@ impl Game {
         }
         // A declared restriction may disallow an otherwise valid combination.
         // The final self-draw-only circuit has no discard or call.
+        let scored_win = legal.contains(&Action::Win);
         legal.retain(|a| {
             if matches!(a, Action::Arrange(_) | Action::Pass | Action::FlowerWin) {
                 return true;
             }
-            let has_hook = self
-                .rules
-                .rules
-                .iter()
-                .flat_map(|r| &r.clauses)
-                .any(|c| c.hook == Hook::Attempt(kind(a)));
-            !has_hook || self.rule_ruling(p, a, true) == Ruling::Legal
+            if !self.has_attempt(kind(a)) {
+                return true;
+            }
+            match self.rule_ruling(p, a, true) {
+                Ruling::Legal => return true,
+                Ruling::Impossible(reason) if *a == Action::Win => e.blocked_win = Some(reason),
+                Ruling::Punishable(plan) if *a == Action::Win => {
+                    e.mistakes.push((Action::Win, plan))
+                }
+                _ => (),
+            }
+            false
         });
         if self.s.phase == Phase::Discard {
             self.restrict_discards(p, legal);
@@ -432,6 +470,7 @@ impl Game {
         ] {
             if !self.supports(kind(&a))
                 || legal.iter().any(|b| kind(b) == kind(&a))
+                || (a == Action::Win && scored_win)
                 || (a == Action::EndTurn && (claim || self.s.expired))
                 || (self.s.phase == Phase::RobKong && a != Action::Win)
                 || (self.s.phase == Phase::DiscardClaims
@@ -442,7 +481,9 @@ impl Game {
             }
             let plan = match self.rule_ruling(p, &a, false) {
                 Ruling::Punishable(plan) => Some(plan),
-                Ruling::Impossible(BlockReason::UnsupportedAction) if a == Action::EndTurn => {
+                Ruling::Impossible(BlockReason::UnsupportedAction)
+                    if a == Action::EndTurn && !self.has_attempt(ActionKind::EndTurn) =>
+                {
                     self.expiry_plan(p)
                 }
                 _ => None,
@@ -513,25 +554,59 @@ impl Game {
             .filter(|t| Some(t.1) != skip)
             .map(|t| t.2)
             .collect::<Vec<_>>();
-        if shanten_with_wildcards(
-            &self.rules,
-            &tiles,
-            &seat.melds,
-            seat.restrictions.missing_suit,
-            &self.s.wildcards,
-        ) > 0
-        {
+        self.shape_waits(p, &tiles, &seat.melds)
+    }
+    fn shape_waits(&self, p: SeatId, tiles: &[TileKind], melds: &[Meld]) -> Vec<TileKind> {
+        let missing = self.seat(p).restrictions.missing_suit;
+        if shanten_with_wildcards(&self.rules, tiles, melds, missing, &self.s.wildcards) > 0 {
             return vec![];
         }
         winning_tiles_with_wildcards(
             &self.rules,
-            &tiles,
-            &seat.melds,
+            tiles,
+            melds,
             &self.flowers(p),
-            seat.restrictions.missing_suit,
+            missing,
             None,
             &self.s.wildcards,
         )
+    }
+
+    fn declaration_ready(
+        &self,
+        p: SeatId,
+        kind: DeclarationKind,
+        concealed: Vec<TileKind>,
+        melds: &[Meld],
+    ) -> bool {
+        let waits = self.shape_waits(p, &concealed, melds);
+        if self.rules.id.as_str() != "harbin" {
+            return !waits.is_empty();
+        }
+        // 听 must have a natural scoring wait before the seat learns 宝.
+        if concealed.len() <= 1 || waits.is_empty() {
+            return false;
+        }
+        let mut context = self.context(p);
+        context.declared.push(kind);
+        let mut input = WinInput {
+            hand: CompletedHand {
+                concealed,
+                winning_tile: waits[0],
+                melds: melds.to_vec(),
+                flowers: self.flowers(p),
+                animals: vec![],
+            },
+            source: WinSource::SelfDraw {
+                draw: EventId(0),
+                cause: DrawCause::Ordinary,
+            },
+            context,
+        };
+        waits.into_iter().any(|tile| {
+            input.hand.winning_tile = tile;
+            quote_with_marker(&self.rules, &input, None).is_ok()
+        })
     }
     pub(crate) fn refresh_furiten(&mut self, p: SeatId) {
         if self.rules.actions.priority.furiten_blocks_discard_win {
@@ -594,18 +669,21 @@ impl Game {
                 {
                     out.push(Action::Discard(h));
                     if r.declared.is_empty() {
-                        let mut ready = None;
                         for d in &self.rules.actions.declarations {
                             if d.requires_closed && !is_closed_hand(&seat.melds)
                                 || d.kind == DeclarationKind::ChiTing
                                     && self.s.after_call != Some(MeldKind::Chi)
                                 || d.kind == DeclarationKind::PongTing
                                     && self.s.after_call != Some(MeldKind::Pong)
-                                || d.requires_ready
-                                    && !*ready
-                                        .get_or_insert_with(|| !self.waits(p, Some(h)).is_empty())
                             {
                                 continue;
+                            }
+                            if d.requires_ready {
+                                let rest =
+                                    seat.hand.iter().filter(|t| t.1 != h).map(|t| t.2).collect();
+                                if !self.declaration_ready(p, d.kind, rest, &seat.melds) {
+                                    continue;
+                                }
                             }
                             if d.kind == DeclarationKind::Riichi {
                                 out.push(Action::Riichi(h));
@@ -879,17 +957,7 @@ impl Game {
                         .filter(|t| !handles.contains(&t.1) && t.1 != discard)
                         .map(|t| t.2)
                         .collect::<Vec<_>>();
-                    if !winning_tiles_with_wildcards(
-                        &self.rules,
-                        &rest,
-                        &melds,
-                        &self.flowers(p),
-                        r.missing_suit,
-                        None,
-                        &self.s.wildcards,
-                    )
-                    .is_empty()
-                    {
+                    if self.declaration_ready(p, kind, rest, &melds) {
                         out.push(Action::Declare(Declaration {
                             kind,
                             discard: Some(discard),

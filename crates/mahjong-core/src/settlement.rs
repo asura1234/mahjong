@@ -311,19 +311,12 @@ impl Game {
         }
         Ok(())
     }
-    pub(crate) fn gold_win_input(&self, p: SeatId) -> Option<WinInput> {
-        let marker = self.s.wall.reserved(0)?;
-        let held = self.seat(p).hand.iter().filter(|t| t.2 == marker.1).count();
-        let (k, skip) = if held == 3 {
-            let &(_, h, k) = self.seat(p).hand.iter().find(|t| t.2 != marker.1)?;
-            (k, Some(h))
-        } else {
-            if p == self.dealer {
-                return None;
-            }
-            (marker.1, None)
-        };
-        Some(self.scoring_input(p, WinSource::Other(WinOrigin::OpeningWin), k, skip))
+    pub(crate) fn qiang_jin_input(&self, p: SeatId) -> Option<WinInput> {
+        if p == self.dealer {
+            return None;
+        }
+        let marker = *self.s.public_indicators.first()?;
+        Some(self.scoring_input(p, WinSource::Other(WinOrigin::OpeningWin), marker, None))
     }
     pub(crate) fn red_opening(&self) -> bool {
         self.rules.payments.settlement_rules.iter().any(|r| {
@@ -355,7 +348,19 @@ impl Game {
     }
     pub(crate) fn pay_opening(&mut self, p: SeatId) -> ResultOf<()> {
         if self.rules.id.as_str() == "fuzhou" {
-            let input = self.gold_win_input(p).ok_or(EngineError::InvalidRecord)?;
+            let hand = &self.seat(p).hand;
+            let is_gold = |k| self.s.wildcards.contains(&k);
+            let input = if hand.iter().filter(|t| is_gold(t.2)).count() == 3 {
+                // 三金倒 uses the original deal. Split off a non-gold tile
+                // so the marker never enters this quote as a fourth copy.
+                let &(_, h, k) = hand
+                    .iter()
+                    .find(|t| !is_gold(t.2))
+                    .ok_or(EngineError::InvalidRecord)?;
+                self.scoring_input(p, WinSource::Other(WinOrigin::OpeningWin), k, Some(h))
+            } else {
+                self.qiang_jin_input(p).ok_or(EngineError::InvalidRecord)?
+            };
             self.book_wins(vec![input])?;
             return self.after_wins(p, &[p]);
         }

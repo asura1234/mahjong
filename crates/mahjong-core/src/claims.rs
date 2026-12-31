@@ -10,6 +10,8 @@ pub(crate) struct Entry {
     pub obligation: ObligationId,
     pub legal: Vec<Action>,
     pub mistakes: Vec<(Action, ViolationPlan)>,
+    // A scoring win denied by a rule is distinct from a false win.
+    pub blocked_win: Option<BlockReason>,
     pub reply: Option<(Action, bool)>,
 }
 #[derive(Default, Clone)]
@@ -60,6 +62,7 @@ impl Game {
             obligation,
             legal: vec![],
             mistakes: vec![],
+            blocked_win: None,
             reply: None,
         };
         self.enumerate(&mut e);
