@@ -328,23 +328,11 @@ struct TableWild {
     cfg: Option<usize>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct WildSupply {
     held: Vec<TableWild>,
     deck: Vec<TableWild>,
     limits: Vec<usize>,
-    quad_usable: Counts,
-}
-
-impl Default for WildSupply {
-    fn default() -> Self {
-        Self {
-            held: Vec::new(),
-            deck: Vec::new(),
-            limits: Vec::new(),
-            quad_usable: [0; 34],
-        }
-    }
 }
 
 fn table_stock(
@@ -459,28 +447,8 @@ fn table_stock(
             *count = count.saturating_add(n);
         }
     }
-    if need_quad {
-        // Four naturals can use at most two jokers to make two pungs.
-        let mut used = vec![0; configs.len()];
-        for (i, usable) in wilds.quad_usable.iter_mut().enumerate() {
-            used.fill(0);
-            for tw in wilds.held.iter().chain(&wilds.deck) {
-                if !tw.wild.permits(i, false) {
-                    continue;
-                }
-                if let Some(k) = tw.cfg {
-                    if used[k] >= wilds.limits[k] {
-                        continue;
-                    }
-                    used[k] += 1;
-                }
-                *usable += 1;
-                if *usable == 2 {
-                    break;
-                }
-            }
-        }
-    }
+    // Keep the configuration of each held copy aligned with Bag::wild.
+    wilds.held.sort_by_key(|tw| tw.wild);
     for (joker, held) in held_jokers.iter() {
         if held == 4 {
             if joker_stock.get(joker) <= 4 {
@@ -552,15 +520,15 @@ fn distance(
             {
                 return Some(99);
             }
-            let mut search = Distance {
-                run: !*forbid_sequences,
-                pung: !*require_sequences,
-                pair_ranks: pair_ranks.as_deref(),
+            standard_distance(
+                b,
+                *sets - locked.len() as u8,
+                !*forbid_sequences,
+                !*require_sequences,
+                pair_ranks.as_deref(),
                 wilds,
-                best: 0,
-            };
-            let left = *sets - locked.len() as u8;
-            search.missing(b.n, left, true, &b.wild, 0..34) - 1
+                table.has_wildcards,
+            )
         }
         HandPattern::SevenPairs { allow_duplicates } if locked.is_empty() => {
             let pairs: u8 =
@@ -1079,6 +1047,14 @@ fn honor_distance(
         }
         let used = rest.wild.len().min(missing);
         rest.wild.truncate(rest.wild.len() - used);
+        let mut rest_wilds;
+        let wilds = if used > 0 && wilds.held.len() >= used {
+            rest_wilds = wilds.clone();
+            rest_wilds.held.truncate(rest_wilds.held.len() - used);
+            &rest_wilds
+        } else {
+            wilds
+        };
         let cost = (missing - used) as i8;
         best = best.min(
             cost + distance(&standard(sets - 1), &rest, locked, wilds, table)
@@ -1091,6 +1067,154 @@ fn honor_distance(
     best
 }
 
+fn standard_distance(
+    b: &Bag,
+    left: u8,
+    run: bool,
+    pung: bool,
+    pair_ranks: Option<&[u8]>,
+    wilds: &WildSupply,
+    has_wildcards: bool,
+) -> i8 {
+    let score = |quad_usable, held: &[Wild]| {
+        Distance {
+            run,
+            pung,
+            pair_ranks,
+            best: 0,
+            quad_usable,
+        }
+        .missing(b.n, left, true, held, 0..34)
+            - 1
+    };
+    let quads: Vec<_> = (0..34)
+        .filter(|&i| b.n[i] == 4 && (!run || i >= 27))
+        .collect();
+    if quads.is_empty() || !pung || !has_wildcards {
+        return score([0; 34], &b.wild);
+    }
+
+    let mut best = 99;
+    wilds.for_retained(&quads, |retained| {
+        let held: Vec<_> = retained.iter().map(|tw| tw.wild).collect();
+        for cap in wilds.quad_caps(&quads, retained) {
+            let mut usable = [0; 34];
+            for (&q, n) in quads.iter().zip(cap) {
+                usable[q] = n;
+            }
+            best = best.min(score(usable, &held));
+        }
+    });
+    best
+}
+
+impl WildSupply {
+    // Dropping a held joker can only help if a draw for a quad competes
+    // for its allowance. Try each multiplicity of those jokers once.
+    fn for_retained(&self, quads: &[usize], mut visit: impl FnMut(&[TableWild])) {
+        fn choose(
+            groups: &[(TableWild, usize)],
+            held: &mut Vec<TableWild>,
+            visit: &mut impl FnMut(&[TableWild]),
+        ) {
+            let Some((&(tw, count), rest)) = groups.split_first() else {
+                return visit(held);
+            };
+            let fixed = held.len();
+            for keep in 0..=count {
+                held.resize(fixed + keep, tw);
+                choose(rest, held, visit);
+            }
+            held.truncate(fixed);
+        }
+
+        let mut demand = vec![0; self.limits.len()];
+        let draws = self
+            .deck
+            .iter()
+            .filter(|tw| quads.iter().any(|&q| tw.wild.permits(q, false)));
+        for k in self.held.iter().chain(draws).filter_map(|tw| tw.cfg) {
+            demand[k] += 1;
+        }
+        let mut held = Vec::new();
+        let mut groups: Vec<(TableWild, usize)> = Vec::new();
+        for &tw in &self.held {
+            if tw.cfg.is_none_or(|k| demand[k] <= self.limits[k]) {
+                held.push(tw);
+            } else if let Some((_, count)) = groups.iter_mut().find(|(w, _)| *w == tw) {
+                *count += 1;
+            } else {
+                groups.push((tw, 1));
+            }
+        }
+        choose(&groups, &mut held, &mut visit);
+    }
+
+    // Reserve all retained copies before splitting the hand into domains.
+    // Only deck choices spend additional allowance during assignment.
+    fn quad_caps(&self, quads: &[usize], retained: &[TableWild]) -> Vec<Vec<u8>> {
+        let mut remaining = self.limits.clone();
+        let mut pool = self.deck.clone();
+        for &tw in retained {
+            if let Some(k) = tw.cfg {
+                remaining[k] -= 1;
+            }
+            pool.push(TableWild { cfg: None, ..tw });
+        }
+        let mut caps = Vec::new();
+        assign_quads(
+            quads,
+            0,
+            &mut pool,
+            &mut remaining,
+            &mut vec![0; quads.len()],
+            &mut caps,
+        );
+        caps
+    }
+}
+
+fn assign_quads(
+    quads: &[usize],
+    i: usize,
+    pool: &mut [TableWild],
+    remaining: &mut [usize],
+    cap: &mut [u8],
+    caps: &mut Vec<Vec<u8>>,
+) {
+    // More capacity only adds options to Distance::walk. Discard a prefix
+    // if even two jokers on every remaining quad cannot improve a known cap.
+    let covers = |a: &[u8], b: &[u8]| a.iter().zip(b).all(|(x, y)| x >= y);
+    if caps
+        .iter()
+        .any(|c| covers(&c[..i], &cap[..i]) && c[i..].iter().all(|&n| n == 2))
+    {
+        return;
+    }
+    let Some(&face) = quads.get(i) else {
+        caps.retain(|c| !covers(cap, c));
+        caps.push(cap.to_vec());
+        return;
+    };
+    if cap[i] < 2 {
+        for_matching_wild(pool, face, |rest, cfg| {
+            if let Some(k) = cfg {
+                if remaining[k] == 0 {
+                    return;
+                }
+                remaining[k] -= 1;
+            }
+            cap[i] += 1;
+            assign_quads(quads, i, rest, remaining, cap, caps);
+            cap[i] -= 1;
+            if let Some(k) = cfg {
+                remaining[k] += 1;
+            }
+        });
+    }
+    assign_quads(quads, i + 1, pool, remaining, cap, caps);
+}
+
 // Maximize the number of tiles retained in a legal target. Each branch uses
 // the lowest remaining face exactly once, as part of a set, partial set, pair
 // or singleton. Skipped singletons can still start otherwise empty sets.
@@ -1099,7 +1223,7 @@ struct Distance<'a> {
     pung: bool,
     pair_ranks: Option<&'a [u8]>,
     best: u8,
-    wilds: &'a WildSupply,
+    quad_usable: Counts,
 }
 impl Distance<'_> {
     // A set never straddles two suits or a suit and honors. Split the
@@ -1184,7 +1308,7 @@ impl Distance<'_> {
                 if copies == 4 {
                     // With one joker the four naturals can form a pair and
                     // a pung (even for SetsOnly). Two jokers permit two pungs.
-                    let usable = self.wilds.quad_usable[i];
+                    let usable = self.quad_usable[i];
                     if pair && usable >= 1 {
                         self.walk(n, i + 1, sets - 1, false, kept + 4, singles);
                     }
@@ -2038,26 +2162,151 @@ mod tests {
         }
     }
 
+    fn standard_with_honor_jokers() -> ResolvedRuleset {
+        let mut rules = no_gen_with_shared_jokers([5, 6], WildcardConstraint::HonorOnly);
+        rules.winning.accepted_shapes = vec![standard(4)];
+        rules
+    }
+
+    #[test]
+    fn standard_wind_quads_cannot_borrow_the_held_dragon_allowance() {
+        let rules = standard_with_honor_jokers();
+        let red = TileKind::Dragon(Dragon::Red);
+        let mut hand = [27, 27, 27, 27, 28, 28, 28, 28, 29, 29, 29]
+            .map(face)
+            .to_vec();
+        hand.extend([red, joker(5), red]);
+        let score = |n| shanten(&rules, &hand[..n], &[], None);
+        assert_eq!((score(13), score(14)), (2, 1));
+    }
+
+    #[test]
+    fn standard_east_quad_can_draw_the_wind_joker_with_a_free_allowance() {
+        let rules = standard_with_honor_jokers();
+        let hand = [27, 27, 27, 27, 0, 1, 2, 3, 4, 5, 6, 7, 8].map(face);
+        assert_eq!(
+            winning_tiles(&rules, &hand, &[], &[], None, None),
+            [joker(6)]
+        );
+        assert_eq!(shanten(&rules, &hand, &[], None), 0);
+    }
+
     #[test]
     fn standard_quads_count_each_shared_allowance_once_per_face() {
-        let supply = |slots, constraint, held: &[TileKind]| {
-            let mut rules = no_gen_with_shared_jokers(slots, constraint);
-            rules.winning.accepted_shapes = vec![standard(4)];
-            let mut hand = vec![face(27); 4];
-            hand.extend_from_slice(held);
-            table_stock(&rules, &hand, &[], None, &[], true)
-                .1
-                .quad_usable
-        };
+        let mut rules = no_gen_with_shared_jokers([0, 1], WildcardConstraint::AnyPlayable);
+        rules.winning.accepted_shapes = vec![standard(4)];
         for held in [&[][..], &[joker(0)], &[joker(1)]] {
-            assert_eq!(
-                supply([0, 1], WildcardConstraint::AnyPlayable, held),
-                [1; 34]
-            );
+            let (_, wilds) = table_stock(&rules, held, &[], None, &[], true);
+            for i in 0..34 {
+                assert_eq!(wilds.quad_caps(&[i], &wilds.held), [[1]]);
+            }
         }
-        let honors = supply([5, 6], WildcardConstraint::HonorOnly, &[]);
-        assert_eq!((honors[27], honors[31]), (1, 1));
-        assert_eq!(honors[0], 0);
+        let (_, honors) = table_stock(&standard_with_honor_jokers(), &[], &[], None, &[], true);
+        assert_eq!(honors.quad_caps(&[27], &[]), [[1]]);
+        assert_eq!(honors.quad_caps(&[31], &[]), [[1]]);
+        assert_eq!(honors.quad_caps(&[0], &[]), [[0]]);
+    }
+
+    #[test]
+    fn standard_wind_quads_share_drawable_copies_and_limits() {
+        let mut rules = no_gen_with_shared_jokers([0, 1], WildcardConstraint::AnyPlayable);
+        rules.winning.accepted_shapes = vec![standard(4)];
+        let hand = [27, 27, 27, 27, 28, 28, 28, 28].map(face);
+        let caps = |rules: &ResolvedRuleset| {
+            let (_, wilds) = table_stock(rules, &hand, &[], None, &[], true);
+            let mut caps = wilds.quad_caps(&[27, 28], &[]);
+            caps.sort();
+            caps
+        };
+        rules.setup.wildcards[0].wildcards = vec![joker(0)];
+        assert_eq!(caps(&rules), [[0, 1], [1, 0]]);
+        // A second physical copy under the same limit adds no capacity.
+        rules.setup.wildcards[0].wildcards.push(joker(1));
+        assert_eq!(caps(&rules), [[0, 1], [1, 0]]);
+        rules.setup.wildcards[0].wildcards.pop();
+        rules.setup.wildcards.push(WildcardConfig {
+            wildcards: vec![joker(1)],
+            ..rules.setup.wildcards[0].clone()
+        });
+        assert_eq!(caps(&rules), [[0, 2], [1, 1], [2, 0]]);
+    }
+
+    // (retained jokers, usable copies for East) for each feasible choice.
+    fn east_choices(rules: &ResolvedRuleset, hand: &[TileKind]) -> Vec<(usize, u8)> {
+        let (_, wilds) = table_stock(rules, hand, &[], None, &[], true);
+        let mut choices = Vec::new();
+        wilds.for_retained(&[27], |held| {
+            for cap in wilds.quad_caps(&[27], held) {
+                choices.push((held.len(), cap[0]));
+            }
+        });
+        choices.sort_unstable();
+        choices
+    }
+
+    #[test]
+    fn discarding_the_dragon_joker_frees_the_only_winning_wind_draw() {
+        let mut rules = standard_with_honor_jokers();
+        // No natural dragon can pair with the held joker on this wall.
+        let mut stock: Vec<_> = (27..31).map(|i| (face(i), 4)).collect();
+        stock.extend([(joker(5), 1), (joker(6), 1)]);
+        rules.setup.tile_inventory = TileInventorySpec::Custom(stock);
+        let mut hand = [27, 27, 27, 27, 28, 28, 28, 29, 29, 29, 30, 30, 30]
+            .map(face)
+            .to_vec();
+        assert_eq!(
+            winning_tiles(&rules, &hand, &[], &[], None, None),
+            [joker(6)]
+        );
+        assert_eq!(shanten(&rules, &hand, &[], None), 0);
+        hand.push(joker(5));
+        for i in [0, 4, 7, 10] {
+            let mut kept = hand.clone();
+            kept.remove(i);
+            assert!(winning_tiles(&rules, &kept, &[], &[], None, None).is_empty());
+            assert!(shanten(&rules, &kept, &[], None) > 0);
+        }
+        assert_eq!(east_choices(&rules, &hand), [(0, 1), (1, 0)]);
+        assert_eq!(shanten(&rules, &hand, &[], None), 0);
+    }
+
+    #[test]
+    fn identical_dragon_jokers_can_be_exchanged_individually_for_winds() {
+        let mut rules = standard_with_honor_jokers();
+        rules.setup.wildcards[0].max_per_hand = Some(2);
+        rules.setup.tile_inventory =
+            TileInventorySpec::Custom(vec![(face(27), 4), (joker(5), 2), (joker(6), 2)]);
+        let mut hand = vec![face(27); 4];
+        hand.extend([joker(5); 2]);
+        assert_eq!(east_choices(&rules, &hand), [(0, 2), (1, 1), (2, 0)]);
+    }
+
+    #[test]
+    fn a_joker_spent_on_an_honor_run_cannot_also_extend_east() {
+        let mut rules = standard_with_honor_jokers();
+        let hand = [27, 27, 27, 27, 31, 32, 0].map(face);
+        let dynamic = [face(0)];
+        rules.setup.tile_inventory = TileInventorySpec::Custom(vec![
+            (face(27), 4),
+            (face(31), 4),
+            (face(32), 4),
+            (face(0), 1),
+            (joker(5), 1),
+        ]);
+        let b = bag(&hand, &rules.setup.wildcards, &dynamic).unwrap();
+        let (table, wilds) = table_stock(&rules, &hand, &[], None, &dynamic, true);
+        // Reserve the dragon run. East now needs a separate pair.
+        assert_eq!(honor_distance(&b, &[], 2, 4, &wilds, &table), 1);
+
+        // The dragon joker fills the run, leaving the dynamic joker for East
+        // regardless of the order in which they arrived.
+        for pair in [[joker(5), face(0)], [face(0), joker(5)]] {
+            let mut complete = hand[..6].to_vec();
+            complete.extend(pair);
+            let b = bag(&complete, &rules.setup.wildcards, &dynamic).unwrap();
+            let (table, wilds) = table_stock(&rules, &complete, &[], None, &dynamic, true);
+            assert_eq!(honor_distance(&b, &[], 2, 4, &wilds, &table), -1);
+        }
     }
 
     fn no_gen_with_red_and_green(green_limit: u8) -> ResolvedRuleset {

@@ -787,3 +787,52 @@ fn either_joker_in_a_shared_allowance_can_extend_a_locked_kong_from_hand() {
         check_wait(&r, hand, &calls, joker(4));
     }
 }
+
+#[test]
+fn standard_quad_cannot_use_a_wind_joker_while_retaining_its_dragon_sibling() {
+    use mahjong_types::{Effect, WildcardConstraint};
+
+    let joker = |slot| TileKind::Joker(JokerSlot::Specific(slot));
+    let mut preset = preset_by_id("vietnam-160").unwrap();
+    // Only slots 5 and 6 can represent honors, and they share a limit of one.
+    preset.rules.retain(|rule| rule.id.as_str() != "hi_winds");
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        if let Effect::ConfigureWildcard(w) = &mut clause.effect {
+            if w.wildcards == [joker(0)] {
+                w.constraint = WildcardConstraint::SuitedOnly;
+            } else if w.wildcards == [joker(5)] {
+                w.wildcards.push(joker(6));
+            }
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let red = TileKind::Dragon(Dragon::Red);
+    let mut hand = vec![TileKind::Wind(Wind::East); 4];
+    hand.extend([TileKind::Wind(Wind::South); 4]);
+    hand.extend([TileKind::Wind(Wind::West); 3]);
+    hand.extend([red, joker(5)]);
+    assert!(winning_tiles(&r, &hand, &[], &[], None, None).is_empty());
+
+    // Discarding the dragon joker leaves both wind quads. Breaking just
+    // one quad keeps the dragon joker and rules out drawing the wind joker.
+    let draws: std::collections::BTreeSet<_> =
+        mahjong_rules_core::expand_inventory(&r.setup.tile_inventory)
+            .into_iter()
+            .map(|(_, t)| t)
+            .filter(|&t| !t.is_bonus() && t != hand[0] && t != hand[4] && t != joker(5))
+            .collect();
+    for i in [0, 4, 8, 11, 12] {
+        let mut after = hand.clone();
+        for &draw in &draws {
+            after[i] = draw;
+            assert!(winning_tiles(&r, &after, &[], &[], None, None).is_empty());
+        }
+    }
+    let mut ready = hand.clone();
+    ready[0] = red;
+    ready[4] = red;
+    check_wait(&r, ready, &[], TileKind::Dragon(Dragon::Green));
+    let before = shanten(&r, &hand, &[], None);
+    hand.push(red);
+    assert_eq!((before, shanten(&r, &hand, &[], None)), (2, 1));
+}
