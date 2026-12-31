@@ -75,6 +75,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "mahjong-verify"
+version = "0.1.0"
+dependencies = [
+ "mahjong-bots",
+ "mahjong-core",
+ "mahjong-rules-core",
+ "mahjong-rules-presets",
+ "mahjong-runner",
+ "mahjong-types",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
