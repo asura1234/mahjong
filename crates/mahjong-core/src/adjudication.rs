@@ -222,8 +222,8 @@ impl Game {
             }
             WildcardCountEq(n) => wild() == *n,
             WildcardCountGte(n) => wild() >= *n,
+            CanSelfDrawWin => self.can_self_draw_win(p),
             IsReady
-            | CanSelfDrawWin
             | CanWinOnOffered
             | HasPairForOffered
             | HasTripletForOffered
@@ -583,7 +583,7 @@ impl Game {
         if self.rules.id.as_str() != "harbin" {
             return !waits.is_empty();
         }
-        // 听 must have a natural scoring wait before the seat learns 宝.
+        // A ready declaration needs a natural scoring wait before the treasure is revealed.
         if concealed.len() <= 1 || waits.is_empty() {
             return false;
         }
@@ -619,6 +619,20 @@ impl Game {
             self.seat_mut(p).restrictions.in_furiten = blocked;
         }
     }
+    fn must_replace_bonus(&self, p: SeatId) -> bool {
+        self.seat(p)
+            .hand
+            .iter()
+            .any(|t| self.bonus(t.2).is_some_and(|b| b.auto_replace))
+    }
+    fn can_self_draw_win(&self, p: SeatId) -> bool {
+        self.s.phase == Phase::Discard
+            && self.supports(ActionKind::Win)
+            && !self.must_replace_bonus(p)
+            && self
+                .win_input(p, false)
+                .is_some_and(|input| self.score(&input).is_ok())
+    }
     fn turn_choices(&self, p: SeatId, out: &mut Vec<Action>) {
         let seat = self.seat(p);
         let r = &seat.restrictions;
@@ -626,10 +640,7 @@ impl Game {
             .missing_suit
             .filter(|s| seat.hand.iter().any(|t| t.2.suit() == Some(*s)));
         let replacement = self.can_replace(p);
-        let mandatory = seat
-            .hand
-            .iter()
-            .any(|t| self.bonus(t.2).is_some_and(|b| b.auto_replace));
+        let mandatory = self.must_replace_bonus(p);
         for &(_, h, k) in &seat.hand {
             if let Some(b) = self.bonus(k) {
                 if b.auto_replace {
@@ -647,14 +658,10 @@ impl Game {
         if self.can_flower_win(p) {
             out.push(Action::FlowerWin);
         }
+        if self.can_self_draw_win(p) {
+            out.push(Action::Win);
+        }
         if !mandatory {
-            if self.supports(ActionKind::Win)
-                && self
-                    .win_input(p, false)
-                    .is_some_and(|i| self.score(&i).is_ok())
-            {
-                out.push(Action::Win);
-            }
             let mut seen = BTreeSet::new();
             for &(_, h, k) in &seat.hand {
                 if (!r.riichi_locked || seat.drawn == Some(h))
