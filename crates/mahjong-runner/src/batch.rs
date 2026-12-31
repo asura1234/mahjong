@@ -39,7 +39,7 @@ pub enum MatchupConfig {
 
 impl MatchupConfig {
     /// Format this matchup for a concrete table [`SeatCount`].
-    pub fn label(self, seat_count: SeatCount) -> String {
+    fn label(self, seat_count: SeatCount) -> String {
         let seats = seat_count.as_u8();
         match self {
             Self::FourDrawDiscard => format!("{seats}x DrawDiscard"),
@@ -65,7 +65,7 @@ pub struct BatchMatchup {
 }
 
 impl BatchMatchup {
-    pub const fn new(config: MatchupConfig, seat_count: SeatCount) -> Self {
+    const fn new(config: MatchupConfig, seat_count: SeatCount) -> Self {
         Self { config, seat_count }
     }
 }
@@ -266,13 +266,40 @@ pub fn run_batch_with_limits(
         base_seed,
         verify_every_step,
         limits,
+        BatchMode::Parallel,
         Arc::new(move |r| build_matchup_seats(r, config)),
     )
+}
+
+/// Run `num_games` deterministic bot-vs-bot games on one supervised worker.
+pub fn run_batch_sequential(
+    ruleset: &ResolvedRuleset,
+    config: MatchupConfig,
+    num_games: usize,
+    base_seed: u64,
+    verify_every_step: bool,
+) -> Result<BatchStats, RunError> {
+    run_batch_supervised_with_factory(
+        ruleset,
+        config,
+        num_games,
+        base_seed,
+        verify_every_step,
+        RunLimits::default(),
+        BatchMode::Sequential,
+        Arc::new(move |r| build_matchup_seats(r, config)),
+    )
+}
+
+enum BatchMode {
+    Sequential,
+    Parallel,
 }
 
 type SeatFactory =
     Arc<dyn Fn(&ResolvedRuleset) -> (SeatMap<Controller>, SeatMap<SeatBot>) + Send + Sync>;
 
+#[allow(clippy::too_many_arguments)]
 fn run_batch_supervised_with_factory(
     ruleset: &ResolvedRuleset,
     config: MatchupConfig,
@@ -280,6 +307,7 @@ fn run_batch_supervised_with_factory(
     base_seed: u64,
     verify_every_step: bool,
     limits: RunLimits,
+    mode: BatchMode,
     seat_factory: SeatFactory,
 ) -> Result<BatchStats, RunError> {
     validate_batch_size(num_games)?;
@@ -292,10 +320,13 @@ fn run_batch_supervised_with_factory(
         return Ok(WorkerAccum::new(seat_count).into_stats(matchup, 0.0));
     }
 
-    let workers = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(num_games);
+    let workers = match mode {
+        BatchMode::Sequential => 1,
+        BatchMode::Parallel => std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(num_games),
+    };
 
     let start = Instant::now();
     let chunk_size = num_games.div_ceil(workers);
@@ -323,10 +354,10 @@ fn run_batch_supervised_with_factory(
         let worker_cancel = Arc::clone(&cancel);
         let worker_tx = tx.clone();
         let worker_factory = Arc::clone(&seat_factory);
-        let worker_preset = preset_id.clone();
         let worker_matchup = matchup_label.clone();
 
         std::thread::spawn(move || {
+            let mut active_game = None;
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 let clock = MonotonicClock::new();
                 let (controllers, bots) = worker_factory(&worker_ruleset);
@@ -337,11 +368,11 @@ fn run_batch_supervised_with_factory(
                         break;
                     }
                     hb.beat(start, game_idx);
+                    let game =
+                        active_game.insert(BatchGame::new(&worker_ruleset, base_seed, game_idx));
                     let summary = run_single_game(
                         &worker_ruleset,
-                        &worker_matchup,
-                        game_idx,
-                        base_seed,
+                        game,
                         verify_every_step,
                         &controllers,
                         &bots,
@@ -349,21 +380,35 @@ fn run_batch_supervised_with_factory(
                         &worker_limits,
                         |_| hb.beat(start, game_idx),
                     )?;
-                    accum.record(worker_ruleset.seat_count(), summary);
+                    accum.record(seat_count, summary);
+                    active_game = None;
                 }
 
                 Ok(accum)
             }));
 
             hb.finished.store(true, Ordering::Relaxed);
-            let result = match outcome {
-                Ok(res) => res,
-                Err(_) => Err(RunError::BatchWorkerPanicked {
-                    preset: worker_preset,
-                    matchup: worker_matchup,
-                    worker_idx,
-                }),
-            };
+            let result = outcome
+                .unwrap_or_else(|payload| {
+                    Err(RunError::BatchWorkerPanicked {
+                        preset: worker_ruleset.id.0.clone(),
+                        matchup: worker_matchup.clone(),
+                        worker_idx,
+                        message: panic_message(payload.as_ref()),
+                    })
+                })
+                .map_err(|err| match active_game {
+                    Some(game) => RunError::BatchGameFailed {
+                        preset: worker_ruleset.id.0,
+                        matchup: worker_matchup,
+                        game_idx: game.index,
+                        game_id: game.id,
+                        seed: game.seed,
+                        dealer: game.dealer,
+                        source: Box::new(err),
+                    },
+                    None => err,
+                });
             let _ = worker_tx.send((worker_idx, result));
         });
     }
@@ -393,15 +438,14 @@ fn run_batch_supervised_with_factory(
                         if idle > limits.bot_timeout {
                             cancel.store(true, Ordering::Relaxed);
                             let game_idx = hb.current_game_idx.load(Ordering::Relaxed);
-                            let dealer = SeatId((game_idx % seat_count.as_usize()) as u8);
-                            let seed = ShuffleSeed(base_seed.wrapping_add(game_idx as u64));
+                            let game = BatchGame::new(ruleset, base_seed, game_idx);
                             return Err(RunError::BatchWorkerStalled {
                                 preset: preset_id,
                                 matchup: matchup_label,
                                 worker_idx,
                                 game_idx,
-                                seed,
-                                dealer,
+                                seed: game.seed,
+                                dealer: game.dealer,
                                 elapsed: idle,
                                 limit: limits.bot_timeout,
                             });
@@ -425,6 +469,7 @@ fn run_batch_supervised_with_factory(
                     preset: preset_id,
                     matchup: matchup_label,
                     worker_idx,
+                    message: "unknown panic".into(),
                 });
             }
         }
@@ -433,49 +478,38 @@ fn run_batch_supervised_with_factory(
     Ok(total.into_stats(matchup, start.elapsed().as_secs_f64()))
 }
 
-/// Run `num_games` deterministic bot-vs-bot games sequentially.
-pub fn run_batch_sequential(
-    ruleset: &ResolvedRuleset,
-    config: MatchupConfig,
-    num_games: usize,
-    base_seed: u64,
-    verify_every_step: bool,
-) -> Result<BatchStats, RunError> {
-    validate_batch_size(num_games)?;
-    let seat_count = ruleset.seat_count();
-    let matchup = BatchMatchup::new(config, seat_count);
-    let matchup_label = matchup.to_string();
-    let limits = RunLimits::default();
-    let clock = MonotonicClock::new();
-    let (controllers, bots) = build_matchup_seats(ruleset, config);
-    let start = Instant::now();
-
-    let mut accum = WorkerAccum::new(seat_count);
-    for game_idx in 0..num_games {
-        let summary = run_single_game(
-            ruleset,
-            &matchup_label,
-            game_idx,
-            base_seed,
-            verify_every_step,
-            &controllers,
-            &bots,
-            &clock,
-            &limits,
-            |_| {},
-        )?;
-        accum.record(seat_count, summary);
+fn panic_message(payload: &dyn std::any::Any) -> String {
+    if let Some(message) = payload.downcast_ref::<&str>() {
+        (*message).to_owned()
+    } else if let Some(message) = payload.downcast_ref::<String>() {
+        message.clone()
+    } else {
+        "unknown panic".into()
     }
+}
 
-    Ok(accum.into_stats(matchup, start.elapsed().as_secs_f64()))
+struct BatchGame {
+    index: usize,
+    id: GameId,
+    seed: ShuffleSeed,
+    dealer: SeatId,
+}
+
+impl BatchGame {
+    fn new(ruleset: &ResolvedRuleset, base_seed: u64, index: usize) -> Self {
+        Self {
+            index,
+            id: GameId::new(format!("batch-{}-{base_seed}-{index}", ruleset.id.0)),
+            seed: ShuffleSeed(base_seed.wrapping_add(index as u64)),
+            dealer: SeatId((index % ruleset.seat_count().as_usize()) as u8),
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run_single_game<FBeat>(
     ruleset: &ResolvedRuleset,
-    matchup_label: &str,
-    game_idx: usize,
-    base_seed: u64,
+    game: &BatchGame,
     verify_every_step: bool,
     controllers: &SeatMap<Controller>,
     bots: &SeatMap<SeatBot>,
@@ -487,20 +521,6 @@ where
     FBeat: FnMut(u64),
 {
     let seat_count = ruleset.seat_count();
-    let dealer = SeatId((game_idx % seat_count.as_usize()) as u8);
-    let seed = ShuffleSeed(base_seed.wrapping_add(game_idx as u64));
-    let game_id = GameId::new(format!("batch-{}-{}-{}", ruleset.id.0, base_seed, game_idx));
-
-    let wrap_err = |err: RunError| RunError::BatchGameFailed {
-        preset: ruleset.id.0.clone(),
-        matchup: matchup_label.to_string(),
-        game_idx,
-        game_id: game_id.clone(),
-        seed,
-        dealer,
-        source: Box::new(err),
-    };
-
     let seats = seat_count
         .seats()
         .map(|seat| StartingSeat {
@@ -518,25 +538,22 @@ where
     let game_config = GameConfig {
         dealer_streak: 0,
         honba: 0,
-        id: game_id.clone(),
+        id: game.id.clone(),
         ruleset: ruleset.clone(),
         seats,
         sorting,
-        dealer,
-        seed,
+        dealer: game.dealer,
+        seed: game.seed,
     };
 
-    let (game, _initial_transition) = Game::start(game_config).map_err(|e| wrap_err(e.into()))?;
+    let (game, _initial_transition) = Game::start(game_config)?;
     let mut runner = Runner::new(
         game,
         RunMode::Evaluation,
         controllers.clone(),
         limits.clone(),
-    )
-    .map_err(wrap_err)?;
-    runner
-        .run_bot_game_with_heartbeat(bots, clock, verify_every_step, on_decision)
-        .map_err(wrap_err)
+    )?;
+    runner.run_bot_game_with_heartbeat(bots, clock, verify_every_step, on_decision)
 }
 
 fn build_matchup_seats(
@@ -573,7 +590,8 @@ mod tests {
     use mahjong_rules_presets::sichuan_xuezhan;
 
     use super::*;
-    use crate::controller::{FaultInjectingBot, FaultMode};
+    use crate::controller::{Bot, BotError, FaultInjectingBot, FaultMode};
+    use mahjong_types::{Action, DrawDiscardInput};
 
     #[test]
     fn parallel_batch_matches_sequential_identically() {
@@ -635,27 +653,120 @@ mod tests {
             (controllers, bots)
         });
 
-        let started = Instant::now();
+        for mode in [BatchMode::Sequential, BatchMode::Parallel] {
+            let started = Instant::now();
+            let err = run_batch_supervised_with_factory(
+                &ruleset,
+                MatchupConfig::FourDrawDiscard,
+                2,
+                100,
+                false,
+                limits.clone(),
+                mode,
+                Arc::clone(&factory),
+            )
+            .expect_err("stalled worker must trigger BatchWorkerStalled");
+            let elapsed = started.elapsed();
+
+            assert!(
+                matches!(err, RunError::BatchWorkerStalled { .. }),
+                "expected BatchWorkerStalled, got {err:?}"
+            );
+            assert!(
+                elapsed < Duration::from_millis(250),
+                "watchdog took {elapsed:?}, expected prompt preemption < 250ms"
+            );
+        }
+    }
+
+    #[test]
+    fn game_panic_reports_the_active_deal_and_payload() {
+        struct PanicOnSecondGame(AtomicBool);
+
+        impl Bot<DrawDiscardInput> for PanicOnSecondGame {
+            fn choose(&self, input: &DrawDiscardInput) -> Result<Action, BotError> {
+                let action = DrawDiscardBot::new().choose(input)?;
+                if matches!(action, Action::ChooseMissingSuit(_))
+                    && self.0.swap(true, Ordering::Relaxed)
+                {
+                    std::panic::panic_any(String::from("second setup decision"));
+                }
+                Ok(action)
+            }
+        }
+
+        let ruleset = mahjong_rules_core::resolve_ruleset(&sichuan_xuezhan(), &[]).unwrap();
         let err = run_batch_supervised_with_factory(
             &ruleset,
             MatchupConfig::FourDrawDiscard,
-            2,
-            100,
+            3,
+            777,
             false,
-            limits,
-            factory,
+            RunLimits::default(),
+            BatchMode::Sequential,
+            Arc::new(|r| {
+                let (controllers, mut bots) =
+                    build_matchup_seats(r, MatchupConfig::FourDrawDiscard);
+                bots.insert(
+                    SeatId::EAST,
+                    SeatBot::draw_discard(PanicOnSecondGame(AtomicBool::new(false))),
+                );
+                (controllers, bots)
+            }),
         )
-        .expect_err("stalled worker must trigger BatchWorkerStalled");
-        let elapsed = started.elapsed();
+        .unwrap_err();
+        assert!(err.to_string().contains("second setup decision"));
+        let RunError::BatchGameFailed {
+            game_idx,
+            game_id,
+            seed,
+            dealer,
+            source,
+            ..
+        } = err
+        else {
+            panic!("missing game context: {err}");
+        };
+        assert_eq!(game_idx, 1);
+        assert_eq!(game_id, GameId::new("batch-sichuan-xuezhan-777-1"));
+        assert_eq!(seed, ShuffleSeed(778));
+        assert_eq!(dealer, SeatId::SOUTH);
+        assert!(matches!(
+            *source,
+            RunError::BatchWorkerPanicked { worker_idx: 0, .. }
+        ));
+    }
 
-        assert!(
-            matches!(err, RunError::BatchWorkerStalled { .. }),
-            "expected BatchWorkerStalled, got {err:?}"
-        );
-        assert!(
-            elapsed < Duration::from_millis(250),
-            "watchdog took {elapsed:?}, expected prompt preemption < 250ms"
-        );
+    #[test]
+    fn setup_panics_do_not_implicate_a_game() {
+        let ruleset = mahjong_rules_core::resolve_ruleset(&sichuan_xuezhan(), &[]).unwrap();
+        for (text, expected) in [(true, "seat setup"), (false, "unknown panic")] {
+            let err = run_batch_supervised_with_factory(
+                &ruleset,
+                MatchupConfig::FourDrawDiscard,
+                1,
+                777,
+                false,
+                RunLimits::default(),
+                BatchMode::Sequential,
+                Arc::new(move |_| {
+                    if text {
+                        panic!("seat setup");
+                    }
+                    std::panic::panic_any(42_u8)
+                }),
+            )
+            .unwrap_err();
+            assert_eq!(
+                err,
+                RunError::BatchWorkerPanicked {
+                    preset: ruleset.id.0.clone(),
+                    matchup: "4x DrawDiscard".into(),
+                    worker_idx: 0,
+                    message: expected.into(),
+                }
+            );
+        }
     }
 
     #[test]

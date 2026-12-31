@@ -11,9 +11,7 @@ pub mod controller;
 pub mod runner;
 pub mod watchdog;
 
-pub use batch::{
-    run_batch, run_batch_with_limits, BatchMatchup, BatchStats, MatchupConfig, MAX_BATCH_GAMES,
-};
+pub use batch::{run_batch, run_batch_with_limits, BatchStats, MatchupConfig, MAX_BATCH_GAMES};
 pub use controller::{
     Bot, BotError, Controller, DrawDiscardBot, FaultInjectingBot, FaultMode, ScriptedBot, SeatBot,
     TreeSearchBot, TreeSearchConfig,

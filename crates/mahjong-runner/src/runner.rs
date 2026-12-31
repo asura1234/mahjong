@@ -154,11 +154,12 @@ pub enum RunError {
         elapsed: Duration,
         limit: Duration,
     },
-    #[error("batch worker {worker_idx} panicked (preset={preset}, matchup={matchup})")]
+    #[error("batch worker {worker_idx} panicked (preset={preset}, matchup={matchup}): {message}")]
     BatchWorkerPanicked {
         preset: String,
         matchup: String,
         worker_idx: usize,
+        message: String,
     },
     #[error("bot failed: {0}")]
     BotFailed(#[from] BotError),
