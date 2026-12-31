@@ -712,6 +712,23 @@ impl Game {
     pub(crate) fn score(&self, input: &WinInput) -> Result<WinScore, ScoreError> {
         quote_with_marker(&self.rules, input, self.marker(input.context.winner)).map(|v| v.0)
     }
+    fn drew_before(&self, p: SeatId, before: EventId) -> bool {
+        // A fork retains sibling events in the log. Follow the parent cursor
+        // so a draw on an abandoned continuation cannot affect this hand.
+        let mut end = before.0 as usize - 1;
+        while end > 0 {
+            end -= 1;
+            match &self.events[end].kind {
+                EventKind::BranchStarted(parent) => end = parent.sequence.0 as usize,
+                EventKind::Drawn(d) if d.seat == p && d.cause == DrawCause::Ordinary => {
+                    return true
+                }
+                _ => (),
+            }
+        }
+        false
+    }
+
     pub(crate) fn scoring_input(
         &self,
         p: SeatId,
@@ -721,17 +738,22 @@ impl Game {
     ) -> WinInput {
         let hand = self.completed(p, k, skip);
         let mut context = self.context(p);
-        let seat = self.seat(p);
         if !self.s.interrupted {
             match source {
-                WinSource::SelfDraw { .. } if seat.discards.is_empty() => {
-                    context.dealer_opening_hand = p == self.dealer && self.s.last_discard.is_none();
-                    context.first_uninterrupted_draw = p != self.dealer;
+                WinSource::SelfDraw { .. } if p == self.dealer => {
+                    context.dealer_opening_hand = self.s.last_discard.is_none();
                 }
-                WinSource::Discard { from, .. }
-                    if from == self.dealer && self.seat(from).discards.len() == 1 =>
-                {
-                    context.dealer_opening_hand = true
+                WinSource::SelfDraw {
+                    draw,
+                    cause: DrawCause::Ordinary,
+                } => {
+                    context.first_uninterrupted_draw = !self.drew_before(p, draw);
+                }
+                WinSource::Discard { from, discard } => {
+                    context.dealer_opening_hand =
+                        from == self.dealer && self.seat(from).discards.len() == 1;
+                    context.first_uninterrupted_draw =
+                        p != self.dealer && !self.drew_before(p, discard);
                 }
                 _ => {}
             }
