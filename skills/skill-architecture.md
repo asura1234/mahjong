@@ -43,6 +43,14 @@ Ownership and SHA-256 digests are recorded in `~/.config/mahjong-skills/manifest
 - Symlinked provider directories or skill roots are skipped safely without writing through them.
 - `./run remove-skills` deletes only skill directories recorded in the manifest whose on-disk contents still match the recorded digest, and prunes only directories created by the installer.
 
+## Rebase and review workflows
+
+- `rebase-origin-main` resolves the remote default or an explicit base, triages conflicts, checks submodule state and pushes the feature branch with `--force-with-lease`.
+- `review-pr` checks committed changes against the locked goal and records findings by reviewer and round.
+- `address-review-comments` verifies findings from structured reviews, GitHub or free-form comments, records decisions by root cause and applies authorized fixes.
+
+For chunked review, pass the same `--scope` file list or JSON manifest to both review skills. It selects whole committed files and limits where reviewers may write tests. Changing either set starts a separate review history.
+
 ## Directory layout
 
 ```text
@@ -59,11 +67,19 @@ skills/
 │   │   ├── pr_format_check.py
 │   │   ├── pr_goal_context.py
 │   │   ├── pr_host.py
-│   │   └── pr_host_common.py
-│   ├── docs/                         # Symlinks to canonical templates (resolved on install)
+│   │   ├── pr_host_common.py
+│   │   ├── review_artifact*.py       # Parse, validate and render review.md
+│   │   ├── review_round_common.py    # Isolate reviewers and locate prior triage
+│   │   ├── review_scope.py           # Normalize and hash files and test permissions
+│   │   └── tests/
+│   ├── docs/                         # Template symlinks resolve on install
+│   │   ├── guides/                   # Review and response guidance, artifact formats
+│   │   ├── mahjong-communication-guide.md
 │   │   ├── commit-message-template.md
 │   │   ├── pr-template.md
 │   │   └── pull-request-template.md
+│   ├── orchestration/
+│   │   └── parallel-writes.md        # Coordinate file ownership across tasks
 │   └── scripts/
 │       ├── conventional_commits.py   # Symlink to scripts/conventional_commits.py
 │       ├── repository_context.py
@@ -81,6 +97,18 @@ skills/
 │       ├── pr_goal_context.py
 │       └── tests/
 │           └── pr_format_check_test.py
+├── rebase-origin-main/
+│   ├── SKILL.md
+│   └── scripts/                      # Base resolution and shared Git helpers
+├── review-pr/
+│   ├── SKILL.md
+│   ├── guide.md
+│   └── scripts/                      # Full and incremental review rounds
+├── address-review-comments/
+│   ├── SKILL.md
+│   ├── guide.md
+│   ├── references/
+│   └── scripts/                      # Input preparation, GitHub reviews and provenance
 ├── split-pr/
 │   ├── SKILL.md
 │   ├── guide.md
