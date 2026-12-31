@@ -81,15 +81,8 @@ pub fn shanten_with_wildcards(
             }
         }
     }
-    let estimate_for = |bag: &Bag| {
-        ruleset
-            .winning
-            .accepted_shapes
-            .iter()
-            .filter_map(|p| distance(p, bag, &locked, &quad_wild))
-            .min()
-            .unwrap_or(99)
-    };
+    let estimate_for =
+        |bag: &Bag| best_estimate(&ruleset.winning.accepted_shapes, bag, &locked, &quad_wild);
     let estimate = estimate_for(&b);
     if estimate > 0 {
         return estimate;
@@ -177,6 +170,18 @@ pub fn shanten_with_wildcards(
     1
 }
 
+// Top-level alternatives are equivalent to separate accepted shapes. Keep
+// their individual estimates even when another shape has no estimator.
+fn best_estimate(ps: &[HandPattern], b: &Bag, locked: &[SetGroup], quad_wild: &[Wild]) -> i8 {
+    ps.iter()
+        .filter_map(|p| match p {
+            HandPattern::AnyOf(options) => Some(best_estimate(options, b, locked, quad_wild)),
+            _ => distance(p, b, locked, quad_wild),
+        })
+        .min()
+        .unwrap_or(99)
+}
+
 // None means there is no estimate for this predicate. A known impossible
 // target (for example a closed shape after a call) still has distance 99.
 fn distance(p: &HandPattern, b: &Bag, locked: &[SetGroup], quad_wild: &[Wild]) -> Option<i8> {
@@ -242,10 +247,11 @@ fn distance(p: &HandPattern, b: &Bag, locked: &[SetGroup], quad_wild: &[Wild]) -
             let pair = ORPHANS.iter().any(|&i| b.n[i] > 1);
             (13 - distinct - i8::from(pair) - wild).max(-1)
         }
-        HandPattern::AnyOf(ps) => ps
-            .iter()
-            .filter_map(|p| distance(p, b, locked, quad_wild))
-            .min()?,
+        // A missing alternative could beat every known distance. Leave
+        // the enclosing conjunction to use its other required bounds.
+        HandPattern::AnyOf(ps) => ps.iter().try_fold(99, |best, p| {
+            Some(best.min(distance(p, b, locked, quad_wild)?))
+        })?,
         HandPattern::AllOf(ps) => return conjunction_distance(ps, b, locked, quad_wild),
         HandPattern::Custom(id) if id.as_str() == "jiang_jiang_hu" => {
             return conjunction_distance(std::slice::from_ref(p), b, locked, quad_wild)
@@ -561,5 +567,22 @@ impl Distance<'_> {
         }
         self.walk(n, i, sets, head, kept, singles + 1);
         n[i] += 1;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unknown_alternative_cannot_force_an_honors_bound_or_hide_a_standard_wait() {
+        use HandPattern::*;
+        let tiles = [1, 2, 3, 4, 5, 6, 7, 8, 9, 5, 6, 7, 8].map(|n| TileKind::suited(Suit::Wan, n));
+        let hand = bag(&tiles, &[], &[]).unwrap();
+        let unknown = Custom("gen".into());
+        let alternatives = AnyOf(vec![AllHonors, unknown.clone()]);
+        assert_eq!(distance(&alternatives, &hand, &[], &[]), None);
+        let shapes = [AnyOf(vec![unknown, standard(4)])];
+        assert_eq!(best_estimate(&shapes, &hand, &[], &[]), 0);
     }
 }
