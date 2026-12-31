@@ -40,6 +40,8 @@ struct Interpretation<'a> {
     r: &'a ResolvedRuleset,
     input: &'a WinInput,
     marker: Option<TileKind>,
+    rob_added: bool,
+    rob_concealed: bool,
     d: &'a Decomposition,
     wait: WaitRole,
     all: &'a [TileKind],
@@ -131,9 +133,9 @@ impl Interpretation<'_> {
             Fact::OpenHand => !self.closed,
             Fact::SelfDraw => self.draw(),
             Fact::DiscardWin => matches!(self.input.source, WinSource::Discard { .. }),
-            Fact::RobAddedKongWin | Fact::RobKongResponse => {
-                matches!(self.input.source, WinSource::RobKong { .. })
-            }
+            Fact::RobAddedKongWin => self.rob_added,
+            Fact::RobConcealedKongWin => self.rob_concealed,
+            Fact::RobKongResponse => matches!(self.input.source, WinSource::RobKong { .. }),
             Fact::DrawCauseKongReplacement => self.kong_draw(),
             Fact::DrawCauseFlowerReplacement => matches!(
                 self.input.source,
@@ -414,6 +416,17 @@ pub fn quote_with_marker(
     input: &WinInput,
     marker: Option<TileKind>,
 ) -> Result<(WinScore, Vec<Transfer>), ScoreError> {
+    quote_with_marker_and_rob(r, input, marker, None)
+}
+
+/// Quote with the engine's table marker and the kind of kong being robbed.
+/// Without an offer kind, a RobKong source can match each enabled kind.
+pub fn quote_with_marker_and_rob(
+    r: &ResolvedRuleset,
+    input: &WinInput,
+    marker: Option<TileKind>,
+    robbed_kong: Option<MeldKind>,
+) -> Result<(WinScore, Vec<Transfer>), ScoreError> {
     use ScoreError::*;
     let h = &input.hand;
     let c = &input.context;
@@ -440,15 +453,18 @@ pub fn quote_with_marker(
         return Err(IneligibleWin);
     }
     let priority = &r.actions.priority;
+    let rob = matches!(input.source, WinSource::RobKong { .. });
+    let rob_added = rob
+        && priority.allow_rob_added_kong
+        && robbed_kong.is_none_or(|kind| kind == MeldKind::AddedKong);
+    let rob_concealed = rob
+        && priority.allow_rob_concealed_kong
+        && robbed_kong.is_none_or(|kind| kind == MeldKind::ConcealedKong);
     match input.source {
         WinSource::Discard { .. } if priority.forbid_ordinary_discard_win => {
             return Err(IneligibleWin)
         }
-        WinSource::RobKong { .. }
-            if !priority.allow_rob_added_kong && !priority.allow_rob_concealed_kong =>
-        {
-            return Err(IneligibleWin)
-        }
+        WinSource::RobKong { .. } if !rob_added && !rob_concealed => return Err(IneligibleWin),
         WinSource::Other(WinOrigin::OpeningWin) if !r.winning.allow_opening_win => {
             return Err(IneligibleWin)
         }
@@ -569,6 +585,8 @@ pub fn quote_with_marker(
                 r,
                 input,
                 marker,
+                rob_added,
+                rob_concealed,
                 d,
                 wait,
                 all: interpreted,
@@ -652,5 +670,118 @@ pub fn wuhan_neighbor(k: TileKind, forward: bool) -> Option<TileKind> {
         if honors[i] != TileKind::Dragon(Dragon::Red) {
             return Some(honors[i]);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::RulesetExt;
+
+    fn robbery_rules(guard: Fact, allow_rob_added_kong: bool) -> ResolvedRuleset {
+        Ruleset {
+            id: "robbery".into(),
+            version: "1".into(),
+            name: "Robbery".into(),
+            edition_status: EditionStatus::Provisional,
+            allowed_changes: ChangePolicy::Locked,
+            rules: vec![Rule {
+                id: "win".into(),
+                clauses: vec![
+                    Clause {
+                        hook: Hook::Setup,
+                        when: Predicate::Always,
+                        effect: Effect::SetSeatCount(SeatCount::Four),
+                    },
+                    Clause {
+                        hook: Hook::Setup,
+                        when: Predicate::Always,
+                        effect: Effect::ConfigurePriority(ClaimPriorityConfig {
+                            allow_rob_added_kong,
+                            allow_rob_concealed_kong: true,
+                            ..Default::default()
+                        }),
+                    },
+                    Clause {
+                        hook: Hook::CheckWin,
+                        when: Predicate::Fact(guard),
+                        effect: Effect::AcceptShape(standard(4)),
+                    },
+                ],
+            }],
+        }
+        .resolve(&[])
+        .unwrap()
+    }
+
+    #[test]
+    fn concealed_only_guard_rejects_an_added_kong_even_when_both_can_be_robbed() {
+        // The supplier can hold all four 3-wan. The offered copy completes 123.
+        let input = WinInput {
+            hand: CompletedHand {
+                concealed: [1, 2, 4, 5, 6, 7, 8, 9, 9, 9, 9, 5, 5]
+                    .map(|rank| TileKind::suited(Suit::Wan, rank))
+                    .into(),
+                winning_tile: TileKind::suited(Suit::Wan, 3),
+                melds: vec![],
+                flowers: vec![],
+                animals: vec![],
+            },
+            source: WinSource::RobKong {
+                offer: EventId(1),
+                from: SeatId::WEST,
+            },
+            context: ScoringContext {
+                winner: SeatId::SOUTH,
+                dealer: SeatId::EAST,
+                active_seats: SeatCount::Four.seats().collect(),
+                starting_seat_count: SeatCount::Four,
+                seat_wind: Wind::South,
+                round_wind: Wind::East,
+                missing_suit: None,
+                declared: vec![],
+                is_last_wall_tile: false,
+                is_last_discard: false,
+                first_discard_after_kong: false,
+                chained_kong: false,
+                linked_kong_event: None,
+                ippatsu_eligible: false,
+                dealer_opening_hand: false,
+                first_uninterrupted_draw: false,
+                direct_kong_supplier: None,
+                visible_copies_of_winning_tile: 0,
+                wait_count: 1,
+                nine_gates_true_wait: false,
+                drawable_tiles_remaining: None,
+                dealer_streak: 0,
+                honba: 0,
+                dora_indicators: vec![],
+                ura_dora_indicators: vec![],
+                wildcards: vec![],
+                post_win_flips: vec![],
+            },
+        };
+        let quote = |r: &ResolvedRuleset, kind| {
+            crate::quote_with_marker_and_rob(r, &input, None, kind).map(|(s, _)| s.native_gain)
+        };
+        let added = Some(MeldKind::AddedKong);
+        let concealed = Some(MeldKind::ConcealedKong);
+        let rejected = Err(ScoreError::IneligibleWin);
+        let accepted = Ok(NativeAmount(1));
+        let rules = robbery_rules(Fact::RobConcealedKongWin, true);
+        assert_eq!(quote(&rules, added), rejected);
+        assert_eq!(quote(&rules, concealed), accepted);
+
+        let rules = robbery_rules(Fact::RobAddedKongWin, true);
+        assert_eq!(quote(&rules, added), accepted);
+        assert_eq!(quote(&rules, concealed), rejected);
+        assert_eq!(
+            quote(&robbery_rules(Fact::RobAddedKongWin, false), None),
+            rejected
+        );
+
+        let rules = robbery_rules(Fact::RobKongResponse, false);
+        assert_eq!(quote(&rules, added), rejected);
+        assert_eq!(quote(&rules, concealed), accepted);
     }
 }
