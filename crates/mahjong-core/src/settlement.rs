@@ -3,7 +3,7 @@ use crate::{
     claims::Window,
     game::{Game, ResultOf, Tile},
 };
-use mahjong_rules_core::{horse_hits, quote_with_marker, score_win};
+use mahjong_rules_core::{horse_hits, quote_with_marker_and_rob, score_win};
 use mahjong_types::*;
 use std::collections::{BTreeMap, BTreeSet};
 use Account::{DepositPool, Seat};
@@ -709,8 +709,21 @@ impl Game {
         }
         self.s.public_indicators.first().copied()
     }
+    fn quote(&self, input: &WinInput) -> Result<(WinScore, Vec<Transfer>), ScoreError> {
+        let robbed_kong = match (self.s.phase, self.s.window.offer.map(|o| o.source)) {
+            (Phase::RobKong, Some(ClaimSource::AddedKong)) => Some(MeldKind::AddedKong),
+            (Phase::RobKong, Some(ClaimSource::ConcealedKong)) => Some(MeldKind::ConcealedKong),
+            _ => None,
+        };
+        quote_with_marker_and_rob(
+            &self.rules,
+            input,
+            self.marker(input.context.winner),
+            robbed_kong,
+        )
+    }
     pub(crate) fn score(&self, input: &WinInput) -> Result<WinScore, ScoreError> {
-        quote_with_marker(&self.rules, input, self.marker(input.context.winner)).map(|v| v.0)
+        self.quote(input).map(|v| v.0)
     }
     fn drew_before(&self, p: SeatId, before: EventId) -> bool {
         // A fork retains sibling events in the log. Follow the parent cursor
@@ -966,7 +979,8 @@ impl Game {
                     self.s.wall.reveal_ura_dora().iter().map(|t| t.1).collect();
             }
             input.context.post_win_flips = flips.clone();
-            let (score, transfers) = quote_with_marker(&self.rules, &input, self.marker(p))
+            let (score, transfers) = self
+                .quote(&input)
                 .map_err(|_| EngineError::InvalidArgument)?;
             if let Some(count) = self
                 .rules
@@ -1397,4 +1411,36 @@ fn tally(ts: &[Transfer]) -> ResultOf<NativeAmount> {
         return Err(EngineError::InvalidRecord);
     }
     Ok(NativeAmount(sum.num()))
+}
+
+#[test]
+fn concealed_only_win_rejects_a_promotion_when_both_kongs_can_be_robbed() {
+    let mut preset = mahjong_rules_presets::preset_by_id("ningbo-three").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|rule| &mut rule.clauses) {
+        match &mut clause.effect {
+            Effect::ConfigurePriority(priority) => {
+                priority.allow_rob_added_kong = true;
+                priority.allow_rob_concealed_kong = true;
+            }
+            Effect::AcceptShape(HandPattern::SetsAndPair { .. }) => {
+                clause.when = Predicate::Fact(Fact::RobConcealedKongWin);
+            }
+            _ => {}
+        }
+    }
+    let mut game = crate::claims::test_game(preset);
+    let wan = |rank| TileKind::suited(Suit::Wan, rank);
+    let offered = (PhysicalTileId(8), wan(3));
+    let mut score = |source, meld| {
+        game.offer(SeatId::WEST, offered, source, meld).unwrap();
+        let mut input = game.win_input(SeatId::SOUTH, false).unwrap();
+        // The offered three completes 123, leaving all four copies with the supplier.
+        input.hand.concealed = [1, 2, 4, 5, 6, 7, 8, 9, 9, 9, 9, 5, 5].map(wan).into();
+        game.score(&input).map(|s| s.native_gain)
+    };
+    assert_eq!(
+        score(ClaimSource::AddedKong, Some(MeldId(1))),
+        Err(ScoreError::IneligibleWin)
+    );
+    assert!(score(ClaimSource::ConcealedKong, None).unwrap() > NativeAmount::ZERO);
 }
