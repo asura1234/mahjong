@@ -291,7 +291,7 @@ Keep each user's evidence, tool calls, replies and cancellations isolated, even 
 
 ## Settings and localization
 
-- Persist [game settings](../product/requirements.md#game-settings) per local profile. Snapshot the effective rules, experimental flags and three opponent levels at game start. Version custom rule combinations separately for scoring and history. Restore the snapshot on resume even if preferences changed.
+- Persist [game settings](../product/requirements.md#game-settings) per local profile. Snapshot the effective rules, experimental flags and the level of each of the two or three assigned opponents at game start. Version custom rule combinations separately for scoring and history. Restore the snapshot on resume even if preferences changed.
 - Use shared message catalogs for English (`en`), Japanese (`ja`), Simplified Chinese (`zh-Hans`), Traditional Chinese (`zh-Hant`) and Korean (`ko`). Keep tile, action and rule IDs language-independent. Changing language updates screens and the locale sent with new teacher requests without resetting the hand or rewriting saved chat.
 - Apply the player's [tile face preference](../product/requirements.md#tile-faces) in the shared presentation layer after the engine determines visibility. Map the same visible tile IDs to artwork across the table, puzzles, replay and teacher diagrams. Keep the preference out of rulesets and model inputs.
 - Switch tile styles mid-hand and replay the same actions. Verify identical tile order, concealed backs, legal moves, bot observations and scores. Check that corner labels remain readable on small discards.

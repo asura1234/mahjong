@@ -6,6 +6,8 @@
 
 ## Information boundary
 
+**Automatic 理牌 is always on** for both `TreeSearchBot` and `DrawDiscardBot`. The [runner](game-engine.md#runner-and-bot-interface) sorts their opening hands and inserts retained tiles within the existing suit blocks, preserving their order. The first suit can differ across hands. Neither bot chooses strategic edits. Keep the same drawn copy, search results and deterministic tie order regardless of layout. 摸啥打啥 can discard directly from the draw slot.
+
 The [shared Rust engine](architecture.md#shared-rust-engine) owns the actual deal, legal actions, response priority, turn order, scoring and settlement. Give the bot a smaller input than the trained player receives. Construct it at each decision and discard it afterward.
 
 | Input | What the bot uses |
