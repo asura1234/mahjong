@@ -1,0 +1,101 @@
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+from provision_policy_test import Base
+
+
+class RustCommandChecks(Base):
+    def setUp(self):
+        super().setUp()
+        self.bin = self.tool("cargo", "echo cargo 1.83.0\n")
+        self.tool("rustc", "echo rustc 1.83.0\n")
+        self.other = self.root / "alternate"
+        self.other.mkdir()
+        compiler = self.other / "rustc"
+        compiler.write_text("#!/bin/sh\necho rustc 1.82.0\n")
+        compiler.chmod(0o755)
+
+    def provision_step(self, argv, cwd=".", bins=None, **env):
+        self.write(
+            ".mahjong/repo.toml",
+            f'[worktree]\nsmoke=[{{cwd="{cwd}",argv={json.dumps(argv)}}}]\n',
+        )
+        # The isolated fixture has an unborn HEAD. Keep all profile reads real.
+        git = self.runner.git
+
+        def fixture_git(repo, *args):
+            if args == ("rev-parse", "HEAD"):
+                return "a" * 40
+            return git(repo, *args)
+
+        with patch.object(self.runner, "git", fixture_git), patch.dict(os.environ, env):
+            return self.runner.provision(
+                self.repo, build_slot=self.slot, tool_bins=bins or [self.bin]
+            )
+
+    def test_extensionless_toml_enforces_numeric_channel(self):
+        self.write("rust-toolchain", '[toolchain]\nchannel = "1.82.0"\n')
+        with self.assertRaises(ValueError):
+            self.provision_step(["rustc", "--version"])
+
+    def test_extensionless_pin_wins_when_both_files_exist(self):
+        self.write("rust-toolchain", "1.82.0\n")
+        self.write("rust-toolchain.toml", '[toolchain]\nchannel = "1.83.0"\n')
+        with self.assertRaises(ValueError):
+            self.provision_step(["rustc", "--version"])
+
+    def test_explicit_compiler_path_must_match_pin(self):
+        self.write("rust-toolchain", "1.83.0\n")
+        with self.assertRaises(ValueError):
+            self.provision_step([str(self.other / "rustc"), "--version"])
+
+    def test_cargo_compiler_override_must_match_pin(self):
+        self.write("rust-toolchain", "1.83.0\n")
+        self.tool(
+            "cargo",
+            'if [ "$1" = --version ]; then echo cargo 1.83.0; else "$RUSTC" --version; fi\n',
+        )
+        with self.assertRaises(ValueError):
+            self.provision_step(["cargo", "build", "--locked"], RUSTC=str(self.other / "rustc"))
+
+    def test_directory_alias_uses_pin_at_resolved_cwd(self):
+        self.write("native/rust-toolchain", "1.82.0\n")
+        (self.repo / "alias").symlink_to("native", target_is_directory=True)
+        with self.assertRaises(ValueError):
+            self.provision_step(["rustc", "--version"], cwd="alias")
+
+    def test_outside_directory_rejected_before_version_probes(self):
+        (self.repo / "alias").symlink_to(self.other, target_is_directory=True)
+        self.tool("cargo", "pwd > version-probe-location\necho cargo 1.83.0\n")
+        with self.assertRaises(ValueError):
+            self.provision_step(["cargo", "--version"], cwd="alias")
+        self.assertFalse((self.other / "version-probe-location").exists())
+
+    def test_rust_bin_selection_preserves_node_pin(self):
+        self.write("rust-toolchain", "1.82.0\n")
+        self.write(".node-version", "22\n")
+        self.tool("node", "echo v22.0.0\n")
+        node = self.other / "node"
+        node.write_text("#!/bin/sh\necho v20.0.0\n")
+        node.chmod(0o755)
+        self.tool(
+            "cargo",
+            'if [ "$1" = --version ]; then echo cargo 1.82.0; else node --version > node-used; fi\n',
+        )
+        try:
+            self.provision_step(["cargo", "build", "--locked"], bins=[self.bin, self.other])
+        except ValueError:
+            self.assertFalse((self.repo / "node-used").exists())
+        else:
+            self.assertEqual((self.repo / "node-used").read_text().strip(), "v22.0.0")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX signal handling")
+    def test_termination_during_check_does_not_retry_and_run_smoke(self):
+        self.tool(
+            "cargo",
+            'if [ ! -e interrupted ]; then : > interrupted; kill -TERM "$PPID"; fi\necho cargo 1.83.0\n',
+        )
+        with self.assertRaisesRegex(ValueError, "interrupted by signal"):
+            self.provision_step(["rustc", "--version"])

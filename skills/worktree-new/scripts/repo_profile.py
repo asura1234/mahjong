@@ -340,11 +340,16 @@ def inventory(repo: Path, paths: list[str]) -> tuple[list[dict], list[dict]]:
         kind, pin = None, None
         if path.name in {"rust-toolchain", "rust-toolchain.toml"}:
             kind = "rust"
-            pin = (
-                tomllib.loads(text).get("toolchain", {}).get("channel")
-                if path.suffix == ".toml"
-                else text.strip()
-            )
+            try:
+                table = tomllib.loads(text).get("toolchain")
+            except tomllib.TOMLDecodeError:
+                if path.suffix == ".toml":
+                    raise
+                table = None
+            if isinstance(table, dict):
+                pin = table.get("channel")
+            elif path.name == "rust-toolchain":
+                pin = text.strip()
         elif path.name in {".node-version", ".nvmrc"}:
             kind, pin = "node", text.strip().removeprefix("v")
         elif path.name == "CMakeLists.txt":

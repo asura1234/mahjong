@@ -1,3 +1,4 @@
+import json
 import os
 from unittest.mock import patch
 
@@ -56,12 +57,115 @@ class RustToolchainTests(Base):
         self.verify(env, tool_bins=[bindir])
         self.assertEqual(env["PATH"].split(os.pathsep)[0], str(bindir.resolve()))
 
-    def test_nearest_toml_channel_overrides_legacy_and_parent_pins(self):
-        self.write("rust-toolchain.toml", '[toolchain]\nchannel="1.80"\n')
-        self.write("native/rust-toolchain", "1.81\n")
-        self.write("native/rust-toolchain.toml", '[toolchain]\nchannel="stable"\n')
+    def test_extensionless_pin_wins_at_equal_depth(self):
+        self.write("rust-toolchain", "1.83\n")
+        self.write("rust-toolchain.toml", '[toolchain]\nchannel="1.81"\n')
+        self.verify({"PATH": str(self.tools())})
+
+    def test_nearest_pin_wins_before_filename_preference(self):
+        self.write("rust-toolchain", "1.81\n")
+        self.write("native/rust-toolchain.toml", '[toolchain]\nchannel="1.83"\n')
         self.write("native/src/lib.rs", "")
         self.verify({"PATH": str(self.tools())}, cwd="native/src")
+
+    def test_scan_extracts_extensionless_toml_channel(self):
+        self.write("rust-toolchain", '[toolchain]\nchannel="1.83"\nprofile="minimal"\n')
+        profile = self.profile.scan(self.repo, use_cache=False)
+        self.assertEqual(
+            profile["toolchains"],
+            [{"kind": "rust", "path": "rust-toolchain", "pin": "1.83"}],
+        )
+
+    def test_failed_version_probes_preserve_diagnostics_in_evidence(self):
+        self.write(
+            ".mahjong/repo.toml",
+            '[worktree]\nsmoke=[{cwd="native",argv=["cargo","build"]}]\n',
+        )
+        self.write("native/rust-toolchain", "stable\n")
+        self.commit()
+        for binary in ("cargo", "rustc"):
+            with self.subTest(binary=binary):
+                bindir = self.tools()
+                self.tool(binary, "echo 'SDK unavailable' >&2\nexit 13\n")
+                with self.assertRaisesRegex(ValueError, "cargo/rustc.*--tool-bin"):
+                    self.runner.provision(
+                        self.repo, build_slot=self.slot, tool_bins=[bindir]
+                    )
+                evidence = json.loads(
+                    (self.repo / "temp/.mahjong/worktree-ready.json").read_text()
+                )
+                self.assertEqual(evidence["status"], "failed")
+                self.assertIn(f"{binary} --version", evidence["error"])
+                self.assertIn(str((self.repo / "native").resolve()), evidence["error"])
+                self.assertIn("exited 13", evidence["error"])
+                self.assertIn("SDK unavailable", evidence["error"])
+                self.assertFalse(self.slot.exists())
+
+    def test_explicit_cargo_uses_sibling_unless_overridden(self):
+        self.write("native/rust-toolchain", "1.83\n")
+        cargo = self.write("native/bin/cargo", "#!/bin/sh\necho cargo 1.83.0\n")
+        cargo.chmod(0o755)
+        sibling = self.write("native/bin/rustc", "#!/bin/sh\necho rustc 1.80.0\n")
+        sibling.chmod(0o755)
+        env = {"PATH": str(self.tools())}
+        step = {"cwd": "native", "argv": ["bin/cargo", "build"]}
+        with self.assertRaisesRegex(ValueError, "found 1.80.0"):
+            self.verify(env, **step)
+        sibling.write_text("#!/bin/sh\necho rustc 1.83.0\n")
+        self.verify(env, **step)
+        self.assertEqual(env["RUSTC"], str(sibling.resolve()))
+        compiler = self.write("native/compiler", "#!/bin/sh\necho rustc 1.83.0\n")
+        compiler.chmod(0o755)
+        sibling.write_text("#!/bin/sh\nexit 1\n")
+        env["RUSTC"] = "./compiler"
+        self.verify(env, **step)
+        self.assertEqual(env["RUSTC"], str(compiler.resolve()))
+        cargo.write_text("#!/bin/sh\necho 'cargo unavailable'\nexit 7\n")
+        with self.assertRaisesRegex(
+            ValueError, "bin/cargo --version.*exited 7.*cargo unavailable"
+        ):
+            self.verify(env, **step)
+
+    def test_explicit_rustc_can_run_without_cargo(self):
+        self.write("rust-toolchain", "1.83\n")
+        compiler = self.write(
+            "rustc", '#!/bin/sh\necho "$1" > probed\necho rustc 1.83.0\n'
+        )
+        compiler.chmod(0o755)
+        env = {"PATH": str(self.root / "empty")}
+        self.verify(env, argv=["./rustc", "--version"])
+        self.assertEqual((self.repo / "probed").read_text().strip(), "--version")
+
+    def test_bare_rustc_must_match_even_with_valid_cargo_override(self):
+        self.write("rust-toolchain", "1.83\n")
+        override = self.tools().rename(self.root / "override") / "rustc"
+        self.tools()
+        bindir = self.tool("rustc", "echo rustc 1.81.0\n")
+        env = {"PATH": str(bindir), "RUSTC": str(override)}
+        with self.assertRaisesRegex(ValueError, "found 1.81.0"):
+            self.verify(env, argv=["rustc", "--version"])
+
+    def test_rust_path_conflict_names_both_pins(self):
+        self.write("rust-toolchain", "1.83\n")
+        self.write(".node-version", "22\n")
+        self.tools()
+        shadow = self.tool("node", "echo v20.0.0\n").rename(self.root / "shadow")
+        original = self.tool("node", "echo v22.0.0\n")
+        env = {"PATH": str(original)}
+        with self.assertRaisesRegex(ValueError, "Rust 1.83.*Node 22.*20.0.0"):
+            self.verify(env, tool_bins=[shadow])
+        self.assertEqual(env["PATH"], str(original))
+
+    def test_interrupted_probe_does_not_retry(self):
+        self.write(".node-version", "22\n")
+        profile = self.profile.scan(self.repo, use_cache=False)
+        for verify in (self.runner.verify_node, self.runner.verify_rust):
+            with self.subTest(verify=verify.__name__), patch.object(
+                self.runner.subprocess, "run", side_effect=InterruptedError
+            ) as run:
+                with self.assertRaises(InterruptedError):
+                    verify(self.repo, profile, {"PATH": ""}, tool_bins=[self.root])
+                self.assertEqual(run.call_count, 1)
 
     def test_provision_checks_only_rust_commands(self):
         self.rust()

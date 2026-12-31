@@ -109,28 +109,40 @@ def node_workspace_owner(packages, path):
     return max(owners, key=lambda p: len(Path(p["path"]).parts), default=None)
 
 
-def governing_node_pin(tools, cwd):
+def governing_pin(tools, cwd, kind, preferred_name):
     directory = Path(cwd)
     candidates = [
         t
         for t in tools
-        if t["kind"] == "node" and directory.is_relative_to(Path(t["path"]).parent)
+        if t["kind"] == kind and directory.is_relative_to(Path(t["path"]).parent)
     ]
     return max(
         candidates,
         key=lambda t: (
             len(Path(t["path"]).parts),
-            Path(t["path"]).name == ".node-version",
+            Path(t["path"]).name == preferred_name,
         ),
         default=None,
     )
 
 
-def numeric_node_pin(pin):
+def governing_node_pin(tools, cwd):
+    return governing_pin(tools, cwd, "node", ".node-version")
+
+
+def governing_rust_pin(tools, cwd):
+    # rustup prefers the extensionless file when both exist in one directory.
+    return governing_pin(tools, cwd, "rust", "rust-toolchain")
+
+
+def numeric_pin(pin):
     return (
         isinstance(pin, str)
         and re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,2}", pin) is not None
     )
+
+
+numeric_node_pin = numeric_pin
 
 
 def visible_directory_links(repo, private_paths):
