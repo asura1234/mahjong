@@ -485,3 +485,62 @@ fn silent_first_responder_cannot_expire_another_seats_immediate_claim() {
         );
     }
 }
+
+#[test]
+fn disconnected_worker_preserves_the_next_queued_claim() {
+    use mahjong_runner::MonotonicClock;
+    use mahjong_types::DrawDiscardInput;
+
+    struct SlowCrash;
+    impl Bot<DrawDiscardInput> for SlowCrash {
+        fn choose(&self, _: &DrawDiscardInput) -> Result<Action, BotError> {
+            // West misses East's discard, then exits while South's discard is pending.
+            std::thread::sleep(Duration::from_millis(300));
+            panic!("worker failed during the previous claim");
+        }
+    }
+
+    let (mut runner, _) = first_claim_window(RunLimits {
+        response_limit: Duration::from_millis(200),
+        bot_timeout: Duration::from_secs(2),
+        ..RunLimits::default()
+    });
+    let first = keys(&runner)
+        .into_iter()
+        .find(|key| key.seat == SeatId::WEST)
+        .unwrap();
+    let bots = runner
+        .game()
+        .ruleset()
+        .seat_count()
+        .seats()
+        .map(|seat| {
+            let bot = if seat == SeatId::WEST {
+                SeatBot::draw_discard(SlowCrash)
+            } else {
+                SeatBot::draw_discard(DrawDiscardBot::new())
+            };
+            (seat, bot)
+        })
+        .collect();
+
+    let result = runner.run_bot_game_supervised(bots, &MonotonicClock::new(), false);
+    let snapshot = runner.game().snapshot();
+    let expired: Vec<_> = snapshot
+        .events
+        .iter()
+        .filter(|event| matches!(event.kind, EventKind::Expired(_)))
+        .filter_map(|event| event.cause.as_ref())
+        .filter(|key| key.seat == SeatId::WEST)
+        .collect();
+    assert_eq!(
+        expired,
+        [&first],
+        "disconnect consumed another claim: {result:?}"
+    );
+    assert_eq!(snapshot.phase, Phase::DiscardClaims);
+    assert!(keys(&runner)
+        .iter()
+        .any(|key| key.seat == SeatId::WEST && key.window != first.window));
+    assert!(result.is_err());
+}

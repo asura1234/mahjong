@@ -198,6 +198,7 @@ enum Deadline {
 }
 
 struct WorkerReply {
+    seat: SeatId,
     id: DispatchId,
     finished: Instant,
     action: Option<Result<Action, BotError>>,
@@ -748,18 +749,19 @@ impl Runner {
     ) -> Result<GameRunSummary, RunError> {
         self.validate_bot_only_seats(|s| bots.contains_key(s), bots.len())?;
         let (replies, inbox) = mpsc::channel();
-        let workers = bots.map_values(|_, bot| {
+        let workers = bots.map_values(|seat, bot| {
             let kind = bot.request_kind();
             let (tx, rx) = mpsc::channel::<(DispatchId, Request)>();
             let replies = replies.clone();
             std::thread::spawn(move || {
                 for (id, request) in rx {
-                    // Other workers keep the inbox open, so report a panic for this ID.
+                    // Other workers keep the inbox open, so report this seat's exit.
                     let action = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         bot.choose_request(&request)
                     }));
                     let failed = action.is_err();
                     let reply = WorkerReply {
+                        seat,
                         id,
                         finished: Instant::now(),
                         action: action.ok(),
@@ -774,6 +776,7 @@ impl Runner {
         drop(replies);
 
         let mut pending = Vec::new();
+        let mut disconnected = HashSet::new();
         let result = self.run_bot_game_with(
             verify_every_step,
             |runner, keys| {
@@ -785,7 +788,10 @@ impl Runner {
                         pending.push(id);
                         let decision = &runner.active_dispatches[&id];
                         let (at, _) = decision.deadline.ok_or(RunError::InvalidSeats)?;
-                        if clock.now() < at && worker.send((id, dispatch.request)).is_err() {
+                        if disconnected.contains(&decision.seat)
+                            || (clock.now() < at && worker.send((id, dispatch.request)).is_err())
+                        {
+                            disconnected.insert(decision.seat);
                             return runner.handle_deadline(id, Deadline::Watchdog, clock.now());
                         }
                         if !is_optional_claim_phase(decision.phase) {
@@ -794,7 +800,8 @@ impl Runner {
                     }
                 }
 
-                let (id, transition) = runner.wait_for_worker(&pending, &inbox, clock)?;
+                let (id, transition) =
+                    runner.wait_for_worker(&pending, &inbox, &mut disconnected, clock)?;
                 pending.retain(|&other| other != id);
                 Ok(transition)
             },
@@ -811,6 +818,7 @@ impl Runner {
         &mut self,
         pending: &[DispatchId],
         inbox: &mpsc::Receiver<WorkerReply>,
+        disconnected: &mut HashSet<SeatId>,
         clock: &dyn Clock,
     ) -> Result<(DispatchId, Transition), RunError> {
         let (at, first, deadline) = pending
@@ -826,8 +834,7 @@ impl Runner {
             let waiting_since = Instant::now();
             let now = clock.now();
             let reply = match inbox.recv_timeout(at.saturating_sub(now)) {
-                Ok(reply) if pending.contains(&reply.id) => reply,
-                Ok(_) => continue, // A late result from an earlier window.
+                Ok(reply) => reply,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     return Ok((first, self.handle_deadline(first, deadline, clock.now())?));
                 }
@@ -844,14 +851,32 @@ impl Runner {
             } else {
                 clock.now()
             };
+            // A late action belongs only to its dispatch, but a panic also strands
+            // any newer decision queued for the same worker.
+            if reply.action.is_none() {
+                disconnected.insert(reply.seat);
+            }
+            let id = if pending.contains(&reply.id) {
+                reply.id
+            } else if reply.action.is_none() {
+                let Some(&id) = pending
+                    .iter()
+                    .find(|id| self.active_dispatches[id].seat == reply.seat)
+                else {
+                    continue;
+                };
+                id
+            } else {
+                continue;
+            };
             if received >= at {
                 return Ok((first, self.handle_deadline(first, deadline, received)?));
             }
             let transition = match reply.action {
-                Some(action) => self.reply(reply.id, action?, received)?,
-                None => self.handle_deadline(reply.id, Deadline::Watchdog, received)?,
+                Some(action) => self.reply(id, action?, received)?,
+                None => self.handle_deadline(id, Deadline::Watchdog, received)?,
             };
-            return Ok((reply.id, transition));
+            return Ok((id, transition));
         }
     }
 }
@@ -870,7 +895,7 @@ mod tests {
 
     use super::*;
     use crate::controller::{DrawDiscardBot, FaultInjectingBot, FaultMode, SeatBot};
-    use crate::watchdog::{MonotonicClock, RunLimits};
+    use crate::watchdog::{FakeClock, MonotonicClock, RunLimits};
 
     fn test_runner(limits: RunLimits) -> Runner {
         let ruleset = resolve_ruleset(&sichuan_xuezhan(), &[]).expect("valid sichuan ruleset");
@@ -1031,6 +1056,108 @@ mod tests {
             .as_ref()
             .is_some_and(|key| key.seat == first.seat)
             && matches!(e.kind, EventKind::Attempted(Action::Draw))));
+    }
+
+    #[test]
+    fn panic_after_expiry_preserves_the_seats_queued_claim_or_draw() {
+        for (seat, phase) in [
+            (SeatId::WEST, Phase::DiscardClaims),
+            (SeatId::SOUTH, Phase::Draw),
+        ] {
+            let (mut runner, keys) = first_claim_window(RunLimits::default());
+            let mut expired = None;
+            for key in keys {
+                let d = runner.dispatch(key, Duration::ZERO).unwrap();
+                if d.key.seat == seat {
+                    runner.expire(d.id).unwrap();
+                    expired = Some(d.id);
+                } else {
+                    runner.reply(d.id, Action::Pass, Duration::ZERO).unwrap();
+                }
+            }
+            let clock = FakeClock::new(runner.limits.response_limit);
+            let bot = SeatBot::draw_discard(DrawDiscardBot::new());
+            let queued = loop {
+                let GameStatus::Waiting(keys) = runner.game().status() else {
+                    panic!("expected another decision for {seat:?}");
+                };
+                if let Some(key) = keys.iter().find(|key| key.seat == seat) {
+                    break runner.dispatch(key.clone(), clock.now()).unwrap();
+                }
+                let d = runner.dispatch(keys[0].clone(), clock.now()).unwrap();
+                let action = bot.choose_request(&d.request).unwrap();
+                runner.reply(d.id, action, clock.now()).unwrap();
+            };
+            let before = runner.game().snapshot();
+            assert_eq!(before.phase, phase);
+
+            // Deliver the panic only after the next request has been queued.
+            let (tx, inbox) = mpsc::channel();
+            tx.send(WorkerReply {
+                seat,
+                id: expired.unwrap(),
+                finished: Instant::now(),
+                action: None,
+            })
+            .unwrap();
+            let mut disconnected = HashSet::new();
+            let result = runner.wait_for_worker(&[queued.id], &inbox, &mut disconnected, &clock);
+            let Err(RunError::BotDecisionTimeout(info)) = result else {
+                panic!("expected worker failure, got {result:?}");
+            };
+            assert_eq!(info.dispatch_id, queued.id);
+            assert_eq!(info.decision_key, queued.key);
+            assert!(disconnected.contains(&seat));
+            assert_eq!(runner.game().snapshot(), before);
+        }
+    }
+
+    #[test]
+    fn late_worker_panic_expires_only_the_due_claim_before_the_next_turn() {
+        struct LatePanic(FakeClock);
+
+        impl crate::controller::Bot<DrawDiscardInput> for LatePanic {
+            fn choose(&self, _: &DrawDiscardInput) -> Result<Action, BotError> {
+                self.0.advance(Duration::from_secs(1));
+                panic!("claim worker exited");
+            }
+        }
+
+        let (mut runner, keys) = first_claim_window(RunLimits::default());
+        let clock = FakeClock::default();
+        // Leave South as the only respondent, so its failure arrives after the
+        // response deadline but before the runner has dispatched South's draw.
+        for key in keys.into_iter().filter(|key| key.seat != SeatId::SOUTH) {
+            let d = runner.dispatch(key, clock.now()).unwrap();
+            runner.reply(d.id, Action::Pass, clock.now()).unwrap();
+        }
+        let bots = runner.seats.clone().map_values(|seat, _| {
+            if seat == SeatId::SOUTH {
+                SeatBot::draw_discard(LatePanic(clock.clone()))
+            } else {
+                SeatBot::draw_discard(DrawDiscardBot::new())
+            }
+        });
+        let result = runner.run_bot_game_supervised(bots, &clock, false);
+        let Err(RunError::BotDecisionTimeout(info)) = result else {
+            panic!("expected worker failure, got {result:?}");
+        };
+        assert_eq!(info.seat, SeatId::SOUTH);
+        assert_eq!(info.phase, Phase::Draw);
+        assert_eq!(
+            runner.game().status(),
+            GameStatus::Waiting(vec![info.decision_key])
+        );
+        assert_eq!(
+            runner
+                .game()
+                .snapshot()
+                .events
+                .iter()
+                .filter(|event| matches!(event.kind, EventKind::Expired(_)))
+                .count(),
+            1
+        );
     }
 
     #[test]
