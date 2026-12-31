@@ -346,7 +346,7 @@ impl Interpretation<'_> {
                 LateDiscardLiability {
                     max_drawable_tiles,
                     supplier_shares,
-                } if c.drawable_tiles_remaining? <= *max_drawable_tiles => {
+                } if self.remaining_tiles()? <= *max_drawable_tiles => {
                     Some((from?, *supplier_shares, 0))
                 }
                 _ => None,

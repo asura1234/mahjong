@@ -108,6 +108,11 @@ impl Interpretation<'_> {
                     .declared
                     .contains(&DeclarationKind::DoubleRiichi))
     }
+    fn remaining_tiles(&self) -> Option<u16> {
+        let c = &self.input.context;
+        c.drawable_tiles_remaining
+            .or((c.is_last_wall_tile || c.is_last_discard).then_some(0))
+    }
     fn fact(&self, f: &Fact) -> bool {
         let c = &self.input.context;
         let h = &self.input.hand;
@@ -137,7 +142,8 @@ impl Interpretation<'_> {
                     ..
                 }
             ),
-            Fact::WallRemainingLte(n) => c.drawable_tiles_remaining.is_some_and(|left| left <= *n),
+            Fact::WallRemainingEq(n) => self.remaining_tiles() == Some(*n),
+            Fact::WallRemainingLte(n) => self.remaining_tiles().is_some_and(|left| left <= *n),
             Fact::LastWallTile => c.is_last_wall_tile,
             Fact::LastDiscard => c.is_last_discard,
             Fact::FirstDiscardAfterKong => c.first_discard_after_kong,
@@ -205,18 +211,20 @@ impl Interpretation<'_> {
         }
     }
     fn guard(&self, p: &Predicate) -> bool {
-        match p {
-            Predicate::Always => true,
-            Predicate::Otherwise => false,
-            Predicate::Fact(f) => self.fact(f),
-            Predicate::Not(inner) => !self.guard(inner),
-            Predicate::Matches(h) => self.shape(h),
-            Predicate::All(ps) => ps.iter().all(|q| self.guard(q)),
-            Predicate::Any(ps) => ps.iter().any(|q| self.guard(q)),
-        }
+        crate::eval_predicate_with_patterns(p, &|f| self.fact(f), &|h| self.shape(h))
     }
-    fn awards(&self) -> Option<Vec<PatternAward>> {
+    fn awards(&self, shape: &HandPattern) -> Option<Vec<PatternAward>> {
         let clauses: Vec<_> = self.r.rules.iter().flat_map(|rule| &rule.clauses).collect();
+        let mut guards = clauses
+            .iter()
+            .filter_map(|c| match &c.effect {
+                Effect::AcceptShape(p) if p == shape => Some(&c.when),
+                _ => None,
+            })
+            .peekable();
+        if guards.peek().is_some() && !guards.any(|p| self.guard(p)) {
+            return None;
+        }
         if clauses
             .iter()
             .any(|c| matches!(c.effect, Effect::DenyWin(_)) && self.guard(&c.when))
@@ -493,7 +501,7 @@ pub fn quote_with_marker(
         Some(&input.source),
     );
     if let Some(treasure) = treasure_draw(r, input, marker) {
-        ds.push(treasure);
+        ds.push((treasure, None));
     }
     if matches!(input.source, WinSource::Other(WinOrigin::OpeningWin)) && ds.is_empty() {
         let wildcards_used = tiles
@@ -502,20 +510,23 @@ pub fn quote_with_marker(
                 r.setup.wildcards.iter().any(|w| w.wildcards.contains(t)) || c.wildcards.contains(t)
             })
             .count() as u8;
-        ds.push(Decomposition {
-            pattern: HandPattern::Custom("opening".into()),
-            locked,
-            represented_tiles: None,
-            sets: vec![],
-            pair: None,
-            wildcards_used,
-        });
+        ds.push((
+            Decomposition {
+                pattern: HandPattern::Custom("opening".into()),
+                locked,
+                represented_tiles: None,
+                sets: vec![],
+                pair: None,
+                wildcards_used,
+            },
+            None,
+        ));
     }
     if ds.is_empty() {
         return Err(InvalidHand);
     }
     let mut best = None;
-    for d in &ds {
+    for (d, shape) in &ds {
         if matches!(d.pattern, HandPattern::FlowerHand { .. })
             != (flower_ron || matches!(input.source, WinSource::Other(WinOrigin::FlowerWin)))
         {
@@ -566,7 +577,19 @@ pub fn quote_with_marker(
             {
                 continue;
             }
-            let Some(patterns) = a.awards() else { continue };
+            let Some(patterns) = a.awards(shape.unwrap_or(&d.pattern)) else {
+                continue;
+            };
+            // A nondealer's extra opening tile is the Fuzhou marker. It
+            // must complete 抢金 and cannot count as a third held 金.
+            if matches!(input.source, WinSource::Other(WinOrigin::OpeningWin))
+                && c.winner != c.dealer
+                && h.concealed.len() == usize::from(r.setup.starting_hand_size)
+                && a.has_pattern("qiang_jin")
+                && !patterns.iter().any(|p| p.pattern.as_str() == "qiang_jin")
+            {
+                continue;
+            }
             let Some(transfers) = a.price(&patterns) else {
                 continue;
             };

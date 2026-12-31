@@ -342,19 +342,13 @@ fn called_fly(m: &Meld) -> Vec<SetGroup> {
     }
 }
 
-fn with_fly_calls(
-    r: &ResolvedRuleset,
-    tiles: &[TileKind],
-    melds: &[Meld],
-    flowers: &[TileKind],
-    dynamic: &[TileKind],
-    idx: usize,
-    source: Option<&WinSource>,
-) -> Vec<Decomposition> {
+fn fly_calls(melds: &[Meld]) -> Option<impl Iterator<Item = (Vec<Meld>, u8)> + '_> {
+    let idx = melds
+        .iter()
+        .position(|m| ordinary(m) && m.tiles.contains(&TileKind::Joker(JokerSlot::General)))?;
     let count = melds[idx].tiles.iter().filter(|v| v.is_joker()).count() as u8;
-    let mut expanded = melds.to_owned();
-    let mut out = vec![];
-    for g in called_fly(&melds[idx]) {
+    Some(called_fly(&melds[idx]).into_iter().map(move |g| {
+        let mut expanded = melds.to_owned();
         expanded[idx].tiles = match g {
             SetGroup::Triplet(t) => vec![t; 3],
             SetGroup::Sequence(t) => vec![
@@ -362,16 +356,10 @@ fn with_fly_calls(
                 t.next_in_cycle().unwrap(),
                 t.next_in_cycle().unwrap().next_in_cycle().unwrap(),
             ],
-            _ => continue,
+            SetGroup::Kong(_) => unreachable!("Fly calls are pongs or runs"),
         };
-        for mut d in solve(r, tiles, &expanded, flowers, dynamic, source) {
-            d.wildcards_used += count;
-            if d.wildcards_used <= 4 {
-                out.push(d)
-            }
-        }
-    }
-    out
+        (expanded, count)
+    }))
 }
 
 // Enumerate both natural and substituted placements. Greedily spending a natural
@@ -561,36 +549,6 @@ struct Hand<'a> {
     fly: bool,
 }
 impl Hand<'_> {
-    // Evaluate all clauses accepting this shape as alternatives. A structural
-    // query without a win source does not impose scoring circumstances.
-    fn shape_allowed(&self, r: &ResolvedRuleset, p: &HandPattern, source: &WinSource) -> bool {
-        let mut guards = r
-            .rules
-            .iter()
-            .flat_map(|r| &r.clauses)
-            .filter(|c| matches!(&c.effect, Effect::AcceptShape(shape) if shape == p))
-            .peekable();
-        guards.peek().is_none()
-            || guards.any(|c| {
-                crate::eval_predicate_with_patterns(
-                    &c.when,
-                    &|f| match f {
-                        Fact::SelfDraw => matches!(source, WinSource::SelfDraw { .. }),
-                        Fact::DiscardWin => matches!(source, WinSource::Discard { .. }),
-                        Fact::RobAddedKongWin | Fact::RobConcealedKongWin => {
-                            matches!(source, WinSource::RobKong { .. })
-                        }
-                        Fact::ClosedHand => is_closed_hand(self.melds),
-                        Fact::OpenHand => !is_closed_hand(self.melds),
-                        Fact::WildcardCountEq(n) => self.bag.wild.len() == *n as usize,
-                        Fact::WildcardCountGte(n) => self.bag.wild.len() >= *n as usize,
-                        _ => false,
-                    },
-                    &|q| !self.solutions(q).is_empty(),
-                )
-            })
-    }
-
     fn solutions(&self, p: &HandPattern) -> Vec<Decomposition> {
         use HandPattern::*;
         let b = &self.bag;
@@ -787,8 +745,22 @@ impl Hand<'_> {
     // Start with structural candidates, then evaluate all remaining tests
     // on the faces chosen by that same candidate. Keep locked melds separate.
     fn conjunction(&self, ps: &[HandPattern], d: Decomposition) -> Vec<Decomposition> {
+        // Flatten before selecting a candidate. A property-only child may
+        // bind its first satisfying joker assignment without forming groups.
+        fn flatten<'a>(ps: &'a [HandPattern], out: &mut Vec<&'a HandPattern>) {
+            for p in ps {
+                if let HandPattern::AllOf(inner) = p {
+                    flatten(inner, out);
+                } else {
+                    out.push(p);
+                }
+            }
+        }
+        let mut conjuncts = vec![];
+        flatten(ps, &mut conjuncts);
+        let ps = conjuncts.as_slice();
         let mut candidates = vec![];
-        for p in ps {
+        for &p in ps {
             if matches!(p, HandPattern::Not(_)) {
                 continue;
             }
@@ -846,7 +818,7 @@ impl Hand<'_> {
 
     fn bind_properties(
         &self,
-        ps: &[HandPattern],
+        ps: &[&HandPattern],
         b: &Bag,
         mut d: Decomposition,
     ) -> Vec<Decomposition> {
@@ -1020,9 +992,16 @@ pub fn matches_action_pattern(
     offered: bool,
 ) -> bool {
     let fly = r.setup.tile_inventory == TileInventorySpec::Malaysian3p84;
+    if fly {
+        if let Some(mut calls) = fly_calls(melds) {
+            return calls.any(|(expanded, _)| {
+                matches_action_pattern(r, pattern, tiles, &expanded, flowers, dynamic, offered)
+            });
+        }
+    }
     let (Some(bag), Some(locked)) = (
         winning_bag(r, tiles, dynamic, offered),
-        declared(melds, fly),
+        declared(melds, false),
     ) else {
         return false;
     };
@@ -1038,20 +1017,28 @@ pub fn matches_action_pattern(
     .is_empty()
 }
 
-pub(crate) fn solve(
-    r: &ResolvedRuleset,
+// A composite shape can return a child decomposition. Keep the accepting
+// shape for scoring so its guards run on the actual winning interpretation.
+pub(crate) fn solve<'r>(
+    r: &'r ResolvedRuleset,
     tiles: &[TileKind],
     melds: &[Meld],
     flowers: &[TileKind],
     dynamic: &[TileKind],
     source: Option<&WinSource>,
-) -> Vec<Decomposition> {
+) -> Vec<(Decomposition, Option<&'r HandPattern>)> {
     if r.setup.tile_inventory == TileInventorySpec::Malaysian3p84 {
-        if let Some(idx) = melds
-            .iter()
-            .position(|m| ordinary(m) && m.tiles.contains(&TileKind::Joker(JokerSlot::General)))
-        {
-            return with_fly_calls(r, tiles, melds, flowers, dynamic, idx, source);
+        if let Some(calls) = fly_calls(melds) {
+            let mut out = vec![];
+            for (expanded, count) in calls {
+                for (mut d, shape) in solve(r, tiles, &expanded, flowers, dynamic, source) {
+                    d.wildcards_used += count;
+                    if d.wildcards_used <= 4 {
+                        out.push((d, shape));
+                    }
+                }
+            }
+            return out;
         }
     }
     let flower_only = tiles.last().is_some_and(|t| t.is_flower());
@@ -1096,9 +1083,12 @@ pub(crate) fn solve(
         .accepted_shapes
         .iter()
         .filter(|p| !flower_only || matches!(p, HandPattern::FlowerHand { .. }))
-        .filter(|p| source.is_none_or(|source| h.shape_allowed(r, p, source)))
-        .flat_map(|p| h.solutions(p))
-        .filter(|d| {
+        .flat_map(|p| {
+            h.solutions(p)
+                .into_iter()
+                .map(move |d| (d, source.map(|_| p)))
+        })
+        .filter(|(d, _)| {
             d.wildcards_used == 0
                 || d.represented()
                     .is_none_or(|v| v.iter().all(|&t| index(t).is_some_and(|i| playable[i])))
@@ -1130,6 +1120,9 @@ pub fn find_decompositions_with_wildcards(
     let mut tiles = concealed.to_vec();
     tiles.push(winning_tile);
     solve(ruleset, &tiles, melds, flowers, dynamic, None)
+        .into_iter()
+        .map(|(d, _)| d)
+        .collect()
 }
 /// Match a complete hand, including its winning tile. Listed wildcards can stand for any playable face.
 pub fn matches_pattern(
