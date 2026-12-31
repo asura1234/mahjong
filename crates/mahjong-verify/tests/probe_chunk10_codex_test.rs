@@ -494,3 +494,72 @@ fn a_joker_cannot_remove_two_natural_terminals_from_an_all_simples_hand() {
     hand.push(TileKind::suited(Suit::Wan, 4));
     assert_eq!((before, shanten(&r, &hand, &[], None)), (2, 1));
 }
+
+#[test]
+fn standalone_all_simples_requires_discarding_both_printed_red_dragon_wildcards() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let mut preset = preset_by_id("guangdong-hongzhong-wang").unwrap();
+    let mut hand = tiles("22558", "258", "258");
+    hand.extend([TileKind::Dragon(Dragon::Red); 2]);
+    let original = resolve_ruleset(&preset, &[]).unwrap();
+    assert!(shanten(&original, &hand, &[], None) >= 2);
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        if let Effect::AcceptShape(shape @ HandPattern::SevenPairs { .. }) = &mut clause.effect {
+            *shape = HandPattern::Not(Box::new(HandPattern::Custom("yao_jiu".into())));
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    assert!(winning_tiles(&r, &hand, &[], &[], None, None).is_empty());
+
+    // No standard group can combine two different original 2/5/8 faces.
+    // One exchange leaves at least eight such faces and one printed honor.
+    let draw = TileKind::suited(Suit::Wan, 3);
+    let mut ready = hand.clone();
+    ready[11] = draw;
+    assert!(winning_tiles(&r, &ready, &[], &[], None, None).is_empty());
+    ready[12] = TileKind::suited(Suit::Tong, 4);
+    check_wait(&r, ready, &[], TileKind::suited(Suit::Tiao, 6));
+    let before = shanten(&r, &hand, &[], None);
+    hand.push(draw);
+    assert_eq!((before, shanten(&r, &hand, &[], None)), (2, 1));
+}
+
+#[test]
+fn negated_gen_needs_separate_discards_for_a_quad_and_the_missing_suit() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let mut preset = preset_by_id("sichuan-xuezhan").unwrap();
+    let mut hand = tiles("1111258", "22558", "1");
+    let missing = Some(Suit::Tiao);
+    let original = resolve_ruleset(&preset, &[]).unwrap();
+    assert!(shanten(&original, &hand, &[], missing) >= 2);
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        if let Effect::AcceptShape(shape @ HandPattern::SevenPairs { .. }) = &mut clause.effect {
+            *shape = HandPattern::Not(Box::new(HandPattern::Custom("gen".into())));
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    assert!(winning_tiles(&r, &hand, &[], &[], missing, None).is_empty());
+
+    // Only replacing the last tile can clear the missing suit in one exchange.
+    let mut after = hand.clone();
+    for suit in [Suit::Wan, Suit::Tong] {
+        for rank in 1..=9 {
+            let replacement = TileKind::suited(suit, rank);
+            if hand.iter().filter(|&&t| t == replacement).count() == 4 {
+                continue;
+            }
+            after[12] = replacement;
+            assert!(winning_tiles(&r, &after, &[], &[], missing, None).is_empty());
+        }
+    }
+    let draw = TileKind::suited(Suit::Wan, 3);
+    after[12] = draw;
+    after[0] = TileKind::suited(Suit::Tong, 4);
+    assert!(winning_tiles(&r, &after, &[], &[], missing, None)
+        .contains(&TileKind::suited(Suit::Tong, 6)));
+    let before = shanten(&r, &hand, &[], missing);
+    hand.push(draw);
+    assert_eq!((before, shanten(&r, &hand, &[], missing)), (2, 1));
+}

@@ -273,3 +273,47 @@ fn negated_yao_jiu_with_honor_only_jokers_matches_exact_solver() {
         "complete winning hand must report shanten -1"
     );
 }
+
+#[test]
+fn standalone_negated_yao_jiu_counts_printed_honor_wildcards_as_removals() {
+    use mahjong_rules_core::{shanten_with_wildcards, winning_tiles_with_wildcards};
+
+    let mut r = rules("riichi-wrc-2025");
+    r.winning.accepted_shapes = vec![HandPattern::Not(Box::new(HandPattern::Custom(
+        "yao_jiu".into(),
+    )))];
+    let east = TileKind::Wind(Wind::East);
+    let dynamic = [east];
+
+    // 13-tile hand: 11 simples + 2 dynamic East wildcards.
+    // Standalone Not(yao_jiu) inspects printed tiles, so both Easts must be discarded.
+    let mut hand = suited(Wan, "2345678");
+    hand.extend(suited(Tong, "2345"));
+    hand.extend([east, east]);
+    assert_eq!(hand.len(), 13);
+    assert!(winning_tiles_with_wildcards(&r, &hand, &[], &[], None, None, &dynamic).is_empty());
+
+    // Replacing only one East still leaves a printed honor tile, so no single exchange can wait.
+    let mut one_exchange = hand.clone();
+    one_exchange[11] = TileKind::suited(Tong, 6);
+    assert!(
+        winning_tiles_with_wildcards(&r, &one_exchange, &[], &[], None, None, &dynamic).is_empty()
+    );
+
+    // Replacing both Easts yields a live wait on any simple tile.
+    let mut two_exchanges = one_exchange;
+    two_exchanges[12] = TileKind::suited(Tong, 7);
+    assert!(
+        !winning_tiles_with_wildcards(&r, &two_exchanges, &[], &[], None, None, &dynamic)
+            .is_empty()
+    );
+
+    let before = shanten_with_wildcards(&r, &hand, &[], None, &dynamic);
+    hand.push(TileKind::suited(Tong, 6));
+    let after = shanten_with_wildcards(&r, &hand, &[], None, &dynamic);
+    assert_eq!(
+        (before, after),
+        (2, 1),
+        "drawing a simple tile must reduce shanten from 2 to 1 when two printed honor wildcards must be discarded"
+    );
+}
