@@ -11,8 +11,8 @@ use crate::view::{
     RevealedTile, SeatRestrictions, SeatView, VisibleDiscard, VisibleEvent, VisibleMeld,
 };
 use crate::{
-    ClaimSource, DeclarationKind, DrawCause, EngineError, EventId, Kong, MeldId, PublicFact, Suit,
-    WinSource,
+    ClaimSource, DeclarationKind, DrawCause, EngineError, EventId, Kong, MeldId, PublicFact,
+    SettlementRule, Suit, WinSource,
 };
 
 /// How discards are represented in [`PolicyInput`].
@@ -42,6 +42,43 @@ pub enum DiscardView {
         counts: TileCounts,
         coverage: Coverage,
     },
+}
+
+/// Test whether two discard histories compatible with `(pooled_counts, coverage)` could produce
+/// different order- or attribution-dependent restrictions (such as 振听 `in_furiten`,
+/// 漏胡 `missed_win_pass`, or `post_chi_forbidden`).
+///
+/// Returns `true` when pooled discard evidence alone cannot determine those restrictions without
+/// leaking hidden seat attribution or discard order:
+/// - `Coverage::Partial` with any active wait or restriction is always ambiguous.
+/// - If any tile in `waiting_tiles` appears in `pooled_counts` (matching by `base_kind()`), one
+///   compatible history attributes that discard to the acting seat (triggering 振听/漏胡) while
+///   another attributes it to an opponent in a prior turn (no restriction).
+/// - Active discard restrictions can outlive all unclaimed discards.
+pub fn check_pooled_ambiguity(
+    pooled_counts: &TileCounts,
+    coverage: Coverage,
+    waiting_tiles: &[TileKind],
+    own: &SeatRestrictions,
+) -> bool {
+    if own.in_furiten || own.missed_win_pass || own.post_chi_forbidden.is_some() {
+        return true;
+    }
+    if coverage == Coverage::Partial {
+        return !waiting_tiles.is_empty();
+    }
+
+    for &wait in waiting_tiles {
+        let wait_base = wait.base_kind();
+        let present = pooled_counts
+            .iter()
+            .any(|(kind, count)| count > 0 && kind.base_kind() == wait_base);
+        if present {
+            return true;
+        }
+    }
+
+    false
 }
 
 /// Public table facts without discard lists, raw events, or history-derived identifiers.
@@ -198,6 +235,8 @@ impl Decision {
     ///
     /// Automatically strips positional/movement evidence when `ArrangementMode::Hidden` or when
     /// `DiscardMode::Pooled` would otherwise allow reconstructing discard attribution or order.
+    /// Pooled inputs also mask discard-derived restrictions, omit ambiguous JiPingHu wins,
+    /// and sort attempts by their projected payload.
     pub fn policy_input(&self, mode: DiscardMode, arrangements: ArrangementMode) -> PolicyInput {
         let mut active_seats = Vec::new();
         let mut scores = SeatMap::new();
@@ -288,11 +327,34 @@ impl Decision {
         };
 
         let mut own = self.view.own.clone();
-        if mode == DiscardMode::Pooled {
+        let attempts = if let DiscardView::Pooled { counts, coverage } = &discards {
             own.in_furiten = false;
             own.missed_win_pass = false;
             own.post_chi_forbidden = None;
-        }
+
+            let mut attempts = self.meld_projection().project(&self.attempts);
+            // A previous pass on this face may have expired before the current
+            // 鸡平胡 offer. Use only pooled evidence and the masked restrictions.
+            if let Some(face) = self.offered.and_then(|offer| offer.kind) {
+                if self
+                    .rule_features
+                    .settlement_rules
+                    .iter()
+                    .any(|r| matches!(r, SettlementRule::JiPingHuCap { .. }))
+                    && check_pooled_ambiguity(counts, *coverage, &[face], &own)
+                {
+                    attempts.retain(|a| *a != Action::Win);
+                }
+            }
+            // Only the projected payload may affect order. The engine groups
+            // legal and punishable choices, which can reveal a hidden pass.
+            attempts.sort_by_cached_key(|action| {
+                serde_json::to_vec(action).expect("action payloads are serializable")
+            });
+            attempts
+        } else {
+            self.attempts.clone()
+        };
 
         PolicyInput {
             rule_features: self.rule_features.clone(),
@@ -304,17 +366,7 @@ impl Decision {
             table,
             discards,
             offered: self.offered,
-            attempts: if mode == DiscardMode::Pooled {
-                let mut attempts = self.meld_projection().project(&self.attempts);
-                // Only the projected payload may affect order. The engine groups
-                // legal and punishable choices, which can reveal a hidden pass.
-                attempts.sort_by_cached_key(|action| {
-                    serde_json::to_vec(action).expect("action payloads are serializable")
-                });
-                attempts
-            } else {
-                self.attempts.clone()
-            },
+            attempts,
         }
     }
 
@@ -470,6 +522,113 @@ fn narrow_arrangement_view(view: ArrangementView, requested: ArrangementMode) ->
 mod tests {
     use super::*;
     use crate::{MovementKind, VisibleMovement, WinScore};
+
+    #[test]
+    fn pooled_policy_hides_win_on_a_repeated_ji_ping_hu_offer() {
+        use crate::{
+            BranchId, ClaimPriorityConfig, ContinuationMode, DecisionId, GameId, HandId,
+            PublicSeat, SeatCount, SelfDrawPaymentRule, TileInventorySpec, WindowId,
+        };
+
+        let seat = SeatId::SOUTH;
+        let from = SeatId::EAST;
+        let face = TileKind::suited(Suit::Wan, 5);
+        let discard = VisibleDiscard {
+            tile: face,
+            claimed: false,
+            riichi_declaration: false,
+        };
+        let attempts = vec![Action::Win, Action::Pass];
+        let mut decision = Decision::new(
+            DecisionKey {
+                game: GameId::new("repeated-offer"),
+                hand: HandId(1),
+                branch: BranchId(0),
+                window: WindowId(1),
+                seat,
+                decision: DecisionId(1),
+            },
+            ObligationId(1),
+            Some(OfferedTile {
+                source: ClaimSource::Discard,
+                from,
+                kind: Some(face),
+            }),
+            attempts.clone(),
+            attempts.clone(),
+            SeatView {
+                seat,
+                phase: Phase::DiscardClaims,
+                dealer: from,
+                turn: Some(from),
+                hand: vec![],
+                drawn: None,
+                own: SeatRestrictions::default(),
+                layout: HandLayout::default(),
+                others: SeatMap::new(),
+                table: vec![PublicSeat {
+                    seat: from,
+                    active: true,
+                    score: NativeScore::ZERO,
+                    concealed_count: 13,
+                    melds: vec![],
+                    discards: vec![discard; 2],
+                    revealed: vec![],
+                    declared: vec![],
+                    missing_suit: None,
+                }],
+                public_indicator_faces: vec![],
+                remaining: 50,
+                history: vec![],
+            },
+            RuleFeatures {
+                schema_version: RuleFeatures::CURRENT_SCHEMA_VERSION,
+                seat_count: SeatCount::Four,
+                starting_hand_size: 13,
+                tile_inventory: TileInventorySpec::Standard136,
+                has_exchange: false,
+                has_missing_suit: false,
+                allows_chi: true,
+                allows_pong: true,
+                allows_kong: true,
+                allows_riichi: false,
+                allows_flowers: false,
+                north_extraction: false,
+                gameplay: None,
+                has_wildcards: false,
+                continuation: ContinuationMode::EndOnFirstWin,
+                min_score_points: 0,
+                min_score_excludes_bonus: false,
+                max_fan: Some(3),
+                max_native: None,
+                claim_priority: ClaimPriorityConfig::default(),
+                self_draw_payment: SelfDrawPaymentRule::AllActiveEqual,
+                settlement_rules: vec![SettlementRule::JiPingHuCap { max_fan: 3 }],
+                accepted_shapes: vec![],
+                canonical_hash: String::new(),
+            },
+            vec![],
+            SeatScoringContext {
+                seat,
+                dealer: from,
+                active_seats: vec![from, seat],
+                seat_wind: Wind::South,
+                round_wind: Wind::East,
+                is_last_wall_tile: false,
+                dora_indicators: vec![],
+                wildcards: vec![],
+                flowers: vec![],
+            },
+        );
+
+        let project = |d: &Decision, mode| d.policy_input(mode, ArrangementMode::Hidden).attempts;
+        assert_eq!(project(&decision, DiscardMode::Pooled), [Action::Pass]);
+        assert_eq!(project(&decision, DiscardMode::OrderedBySeat), attempts);
+
+        // The pending discard alone does not establish a previous pass.
+        decision.view.table[0].discards.remove(0);
+        assert!(project(&decision, DiscardMode::Pooled).contains(&Action::Win));
+    }
 
     #[test]
     fn narrowed_history_remaps_replacement_draws_and_robbed_offers() {
