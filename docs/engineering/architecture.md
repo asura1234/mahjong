@@ -33,51 +33,33 @@ Develop the shared React DOM UI in both the standalone browser and macOS Electro
 | Rust runner | Route decisions to the assigned seat, validate dispatch IDs, enforce rules deadlines and detect stalled bots. |
 | [Rust game engine](game-engine.md#proposed-rust-api) | Validate attempted actions, advance the hand, resolve claims and penalties, settle 金豆 and produce seat observations and events. |
 
-**Input.** A click on 碰 and a recognized “碰” both produce `Action::Pong` for the current dispatch. TypeScript handles microphone permissions, recognition confidence, gestures and cancellation. It forwards a deliberate attempt even when it could be a mistake. A bot submits the same action directly to the runner. Rust adjudicates 错碰 identically for both seats.
+**Input.** A click on 碰 and a recognized “碰” both produce `Action::Pong(selection)` for the current dispatch. TypeScript handles microphone permissions, recognition confidence, gestures and cancellation. It forwards a deliberate attempt even when it could be a mistake. A bot submits the same action directly to the runner. Rust adjudicates 错碰 identically for both seats.
 
-**Output.** During ordinary play the host adapter sends TypeScript the human seat’s [engine-projected view](game-engine.md#seat-access-and-bot-inputs) and visible events, including during another player’s turn. Only the assigned controller gets its decision data. TypeScript chooses what to draw, animate, announce or highlight. It can call [Skia](#shared-skia-renderer), [speech recognition](#spoken-command-recognition) and [audio playback](#game-animation-and-voice-options) through client adapters. These libraries are client dependencies. The game can run to settlement without loading them or receiving a frame completion callback.
+**Output.** During ordinary play the host adapter sends TypeScript the human seat’s [engine-projected view](game-engine.md#seat-access-and-bot-inputs) and visible events, including during another player’s turn. Only the assigned controller gets its decision data. TypeScript chooses what to draw, animate, announce or highlight. It can call [the table renderer](#typescript-canvas-renderer), [speech recognition](#spoken-command-recognition) and [audio playback](#game-animation-and-voice-options) through client adapters. These libraries are client dependencies. The game can run to settlement without loading them or receiving a frame completion callback.
 
 **Time.** TypeScript owns the configurable 60-second 出牌 reminder and the 响应时间 preference. A reminder reaching zero leaves the discard due. For an expiring human response, TypeScript signals the runner with the current dispatch ID. The runner validates the pending obligation and submits a single expiration. Bot watchdog limits are independent of both preferences.
 
 **Boundary test.** Feed identical committed actions and expirations through the client and a headless runner. Toggle animations, speech and prompts, pause and resume, and vary frame rates. Require identical game events, balances and wall positions. Check that a cancelled interaction sends no command and a delayed speech result cannot act on a new decision.
 
-## Shared Skia renderer
+## TypeScript canvas renderer
 
-**Decision.** Draw the Mahjong table in 2D using Skia directly from C++. Build the renderer natively on macOS, Windows, Android and iOS. Keep Shopify React Native Skia and Three.js out of the stack. React Native still hosts the mobile app.
+**Decision.** Keep the 2D table in TypeScript. Start with Canvas 2D on the web and in Electron. Draw directly in the renderer process. Use WebGL for batches of textured tiles or effects only if profiling on our devices warrants it. Avoid a native graphics build and cross-process frame transfer.
 
-**Sharing goal.** Use the same C++ source for the table on all five targets. TypeScript defines the scene, visual styles, animation timeline and teacher highlights. The C++ drawing adapter computes geometry and hit targets, then draws the scene requested by TypeScript. Reuse it for play, puzzles, 自摆牌型, 复盘 and 神视角. Share assets and layout tests. Let the platform supply a drawing surface, screen scale, frame timing and normalized input.
+Share scene construction, coordinates, sprite assets, draw order, animation timing and hit testing. Keep menus and chat in React. On React Native, feed the same draw list to a thin GL surface adapter. Verify touch latency and offline assets on the family Android device before choosing the mobile library. The engine has no graphics dependency.
 
-| Host | Integration | What to verify |
-| --- | --- | --- |
-| Standalone web | Compile the C++ renderer and Skia with [Emscripten](https://emscripten.org/docs/introducing_emscripten/about_emscripten.html) into WebAssembly for an HTML canvas. Use [CanvasKit](https://skia.org/docs/user/modules/canvaskit/) as a build reference. | Measure download size, startup and drag responsiveness. Verify that drawing code is shared with native builds. |
-| macOS and Windows Electron | Present native Skia frames in the table area through [shared GPU textures](#desktop-frame-delivery). React DOM draws the surrounding controls and chat. | Check resizing, display scaling, texture lifetime and drag latency while overlays change. |
-| Android, iPhone and iPad | Use a Swift or Kotlin native view to host the C++ surface. Try the [Expo Modules view API](https://docs.expo.dev/modules/native-view-tutorial/) within React Native. | Verify surface lifetime, touch delivery and overlay behavior without hand-written Objective-C, Objective-C++ or Java. |
-
-TypeScript submits the visible scene and animation parameters to the drawing adapter. The adapter can interpolate frames locally on the specified timeline. The renderer receives only the faces its current view may show. Training and headless replay verification run without Skia.
-
-### Desktop frame delivery
-
-**Decision.** Share GPU textures across processes on Electron. The native C++ Skia renderer produces table frames. The Electron host presents them beneath the React controls. Send texture handles and frame metadata across the process boundary. Keep full pixel buffers out of JavaScript and React state. Isolate the specific import mechanism in the host adapter because Electron’s [shared texture API](https://www.electronjs.org/docs/latest/api/shared-texture) is experimental.
-
-**Proposed Electron path**
-
-1. Load an offscreen C++ Skia renderer through a Node-API addon in Electron main. Schedule drawing off the main event loop. Keep the [Rust game engine](#host-bindings) in its own utility process.
-2. Start on macOS with Metal rendering into an IOSurface. For Windows, try D3D12 rendering into a texture shared through a D3D11 NT handle. Use premultiplied BGRA for the table and verify transparent edges around tiles and shadows.
-3. In main, use `sharedTexture.importSharedTexture` and `sendSharedTexture`. Register one `setSharedTextureReceiver` in preload to route frames to the correct HTML canvas. This keeps the table in the same DOM stacking order as the teacher popover, menus and pointer targets.
-
-Start with three texture slots per surface. Identify each use by surface, slot and generation. Release unused frames promptly, including those arriving after the table closes. Reuse a slot only once all consumers have released that generation. If all slots are busy, keep the latest pending draw while preserving every committed game event. On resize or display scale change, retire the old backing safely. A late release from the old surface must never free a new slot.
+Draw on scene changes or animation ticks. Cache tile faces at the needed scale. Rebuild textures on context restoration from the current seat’s authorized scene. Check both one-row and two-row hands during a drag, discard, draw and reveal. Compare the visible bounds and emitted action on web and Electron using the same recorded input.
 
 ### Visible table and input coordinates
 
-Use the C++ layout for both drawing and hit testing. Publish the visible tile targets in drawing order with the frame they belong to. TypeScript gestures, accessibility controls and the [gesture CLI](#gesture-cli) can then agree on which copy of 六万 is under the pointer, even while the hand is rearranging.
+Use the shared TypeScript layout for both drawing and hit testing. Publish the visible tile targets in drawing order with the frame they belong to. TypeScript gestures, accessibility controls and the [gesture CLI](#gesture-cli) can then agree on which copy of 六万 is under the pointer, even while the hand is rearranging.
 
 Convert window input to table-local logical units using the displayed table bounds. Apply the device scale once when sizing and drawing the pixel buffer. Switch hit targets with the displayed frame. When leaving 神视角 or switching seats, immediately hide the previous frame, clear its targets and reject late frames from that view. Reveal the table when a frame for the new seat is ready.
 
 ### Gesture feedback
 
-**Gesture handling belongs in shared TypeScript.** C++ exposes table geometry and draws the requested preview. TypeScript interprets pointer input and distinguishes [swipe up to discard](../product/requirements.md#tile-handling) from a move between rows. Rust validates submitted actions and records the outcome. Leave distance and velocity thresholds, hit-test bindings and the exact call gestures for playtesting.
+**Gesture handling belongs in shared TypeScript.** TypeScript interprets pointer input and distinguishes [swipe up to discard](../product/requirements.md#tile-handling) from a move between rows. Rust validates submitted actions and records the outcome. Leave distance and velocity thresholds, hit-test bindings and the exact call gestures for playtesting.
 
-Draw the dragged tile, its outline and the insertion marker in the same Skia frame. A pointer move updates the preview without waiting for a React render or a Rust game action. On mobile, keep immediate feedback on the UI thread and let React Native expose touch targets and accessibility controls.
+Draw the dragged tile, its outline and the insertion marker in the same canvas frame. A pointer move updates the preview without waiting for a React render or a Rust game action. On mobile, keep immediate feedback on the UI thread and let React Native expose touch targets and accessibility controls.
 
 **From preview to committed move.** Moving 六万 to the upper row changes the TypeScript hand layout. Record the committed row and slot in the [牌谱](game-history.md#events-and-replay) for replay and optional observation features. A discard submits a tile handle to Rust. Keep its preview until the first matching frame on the current branch, then reconcile it with the outcome. A delayed callback for the first drag cannot clear a second drag.
 
@@ -207,7 +189,7 @@ Keep player history, teacher memory and character voice packs out of bot decisio
 | macOS and Windows Electron | Load the native Rust library through `@ubjs/node` in an Electron [utility process](https://www.electronjs.org/docs/latest/api/utility-process). Expose specific operations to the renderer through an isolated [preload bridge](https://www.electronjs.org/docs/latest/tutorial/context-isolation). |
 | Android, iPhone and iPad | Use the generated React Native JSI bindings and TurboModule. Keep platform-specific view code in Swift and Kotlin. |
 
-Send committed actions to Rust and return the visible snapshot and events. Keep pointer samples, drag previews and [GPU textures](#desktop-frame-delivery) out of the Rust API. The C++ Skia renderer keeps its own platform integration, including [Emscripten](https://emscripten.org/docs/porting/connecting_cpp_and_javascript/Interacting-with-code.html) on web.
+Send committed actions to Rust and return the visible snapshot and events. Keep pointer samples, drag previews, frame scheduling and graphics resources in the client.
 
 **Verification.** Test a deal, discard, 悔棋 and teardown through the same TypeScript interface on every host. Verify that packaged Electron builds load the Node-API runtime and Rust library on macOS and Windows. If the Node runtime proves incompatible, use [napi-rs](https://github.com/napi-rs/napi-rs) for the desktop adapter alone.
 
@@ -291,7 +273,7 @@ Keep each user's evidence, tool calls, replies and cancellations isolated, even 
 
 ## Application references
 
-- **Native integration** — Write Apple-specific code in Swift and Android-specific code in Kotlin. Use [Swift C++ interoperability](https://www.swift.org/documentation/cxx-interop/) or a small C interface on Apple platforms and [Kotlin with JNI](https://developer.android.com/training/articles/perf-jni) on Android. Prefer supported or generated bindings. Keep Objective-C, Objective-C++ and Java out of hand-written project code. Dependencies may use them internally.
+- **Native integration** — Keep Apple-specific adapters in Swift and Android-specific adapters in Kotlin, using generated bindings where practical.
 - **Web** — [React with TypeScript](https://react.dev/learn/typescript) covers typed components and hooks. [React DOM](https://react.dev/reference/react-dom/client/createRoot) shows how to mount the UI in a browser.
 - **Desktop** — [Electron’s process model](https://www.electronjs.org/docs/latest/tutorial/process-model) explains where the shared web UI runs and how it communicates with the desktop app.
 - **Mobile** — [React Native components](https://reactnative.dev/docs/intro-react-native-components) map to iOS and Android views. [Platform-specific code](https://reactnative.dev/docs/platform-specific-code) covers sharing logic while keeping web and native UI separate.
@@ -327,11 +309,11 @@ TypeScript schedules animations and spoken announcements from visible game event
 
 Test a fast discard followed by 碰 with speech enabled, then rewind while the clips are queued. Confirm that old announcements stop and that switching devices or resuming the app preserves the chosen volume settings.
 
-**大牌 animations.** Default to Lottie JSON played through Skia’s [Skottie](https://skia.org/docs/user/modules/skottie/) on native targets and in the [web build](https://skia.org/docs/user/modules/canvaskit/). Reserve MP4 for optional pre-rendered scenes. Keep both offline and skippable. The game draws the actual tiles, pattern name and score in every locale. Ordinary tile motion stays in the renderer.
+**大牌 animations.** Use bundled Lottie JSON through a platform playback adapter for decorative overlays. Reserve MP4 for optional pre-rendered scenes. Keep both offline and skippable. The game draws the actual tiles, pattern name and score in every locale. Ordinary tile motion stays in the renderer.
 
 | Asset | Example | What to verify |
 | --- | --- | --- |
-| Lottie | Accents around the seven pairs as the renderer groups the winning hand | Verify the exported effects in Skottie on web and native builds and check frame rate on phones |
+| Lottie | Accents around the seven pairs as the renderer groups the winning hand | Verify the exported effects on web and native builds and check frame rate on phones |
 | MP4 | A pre-rendered dragon backdrop for 龙七对 | Check download size, offline decoding, startup time and skipping before the next timed decision |
 | 普通话 MP3 | Bundle one shared set of tile names and declaration clips | Check every ruleset offline, including honor tiles and ruleset-specific calls |
 
@@ -340,6 +322,8 @@ Test a fast discard followed by 碰 with speech enabled, then rewind while the c
 Use the same public table event for speech, tile sounds and visual feedback. Spoken announcements must work with all animations and banter disabled. Keep each seat’s voice stable during a game. Check intelligibility on a mono phone speaker as well as headphones. In a rapid discard and call, lower competing effects under speech and keep the visual sequence in sync. Cancel queued sounds when leaving the table or restoring a position.
 
 ### Spoken command recognition
+
+Before enabling voice on a target, replay the bot voice pack through its speaker with the microphone active. Require zero committed actions from playback alone, including 碰 and 胡. Test a human talking over the bot, noise, negation and a command near expiry. Measure false commits per hour, misses and delay per device and dialect. Block a failing pack while retaining manual controls.
 
 **Decision.** Use [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) locally for [tile names and four declarations](../product/requirements.md#spoken-commands). Its [open-vocabulary keyword spotter](https://k2-fsa.github.io/sherpa/onnx/kws/index.html) takes a keyword list and per-keyword thresholds without retraining. Use the native runtime on installed platforms and WebAssembly in a browser worker. Keep microphone audio local. No backend calls, service keys or custom speech training.
 

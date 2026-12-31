@@ -100,7 +100,7 @@ Working directly in the browser supports Dylan’s [web development goal](../goa
 
 Keep gameplay, feature behavior and tests in [shared code](architecture.md#application-layer). Isolate the parts that depend on a particular device or runtime. A useful design question is “If we added this feature to the iPad tomorrow, what would we have to rewrite?”
 
-For example, a mouse drag and a finger gesture can both move a tile to the second row. The host normalizes the input. Shared TypeScript uses the [C++ Skia renderer’s geometry](architecture.md#shared-skia-renderer) to choose the target and interpret the gesture. Skia draws the preview. Rust validates and records the committed arrangement for replay.
+For example, a mouse drag and a finger gesture can both move a tile to the second row. The host normalizes the input. Shared TypeScript uses the [canvas renderer’s geometry](architecture.md#typescript-canvas-renderer) to choose the target and interpret the gesture. The canvas draws the preview. Rust validates and records the committed arrangement for replay.
 
 Keep the UI around the table in React DOM on web and Electron and React Native on mobile. Share behavior through TypeScript. When reviewing code sharing, check which features require a second implementation and why.
 
@@ -130,8 +130,8 @@ Give each independent implementation task exclusive use of one worktree. Read-on
 
 | Scope | Resources |
 | --- | --- |
-| Machine | Compatible toolchains and SDKs, pnpm store, Cargo registry, Gradle dependency cache and C++ compiler cache |
-| Matching build configuration | Reuse prebuilt Skia libraries when the source revision, platform, architecture, toolchain and build flags match. |
+| Machine | Compatible toolchains and SDKs, pnpm store, Cargo registry, and Gradle dependency cache |
+| Matching build configuration | Reuse compiled Rust artifacts and processed table assets only for matching inputs, toolchains and targets. |
 | Individual worktree | `node_modules`, Rust `target/`, CMake build directories, app data, logs and QA reports |
 
 Keep [setup](infra.md#setup-and-builds) idempotent. Check dependency manifests, lockfiles and toolchain versions before reusing an installation. Keep a clean-build option for diagnosing stale artifacts and periodically verify a clean build on the CI Mac mini.
@@ -146,16 +146,18 @@ Agents can explore new features before merge, help write scripts and investigate
 
 Keep [teacher evaluation in Langfuse](../product/teacher-agent.md#evaluating-the-teacher) entirely outside CI. Dylan manually starts one benchmark per major teacher-agent iteration. CI only tests the chat workflow with recorded replies.
 
-**Build tools.** Use [pnpm workspaces](https://pnpm.io/workspaces) for TypeScript, a [Cargo workspace](https://doc.rust-lang.org/cargo/reference/workspaces.html) for Rust and [CMake](https://cmake.org/cmake/help/latest/guide/tutorial/index.html) for our shared C and C++ targets. Use [Skia’s own GN and Ninja build](https://skia.org/docs/user/build/) for Skia itself. Keep platform builds in their standard tools and expose common tasks through short root scripts. Keep training archives, model weights and personal game histories outside Git.
+**Build tools.** Use [pnpm workspaces](https://pnpm.io/workspaces) for TypeScript, a [Cargo workspace](https://doc.rust-lang.org/cargo/reference/workspaces.html) for Rust. Keep platform builds in their standard tools and expose common tasks through short root scripts. Keep training archives, model weights and personal game histories outside Git.
 
 - Run a [self-hosted GitHub Actions runner](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/add-runners) under a separate non-admin account. Restrict it to trusted changes throughout development and after open-sourcing. Keep untrusted contributions off the Mac mini. Use disposable test profiles and keep personal profiles, signing keys and teacher credentials inaccessible to CI.
 - For frequent PRs, [cancel superseded runs on the same PR](https://docs.github.com/en/actions/how-tos/write-workflows/choose-when-workflows-run/control-workflow-concurrency). Run affected checks and a short Playwright regression suite on both first-class targets for game changes. Schedule the broader regression suite separately. If the machine also hosts checkpoint tournaments, schedule them outside CI runs. Leave CUDA checks to the training environment.
 
 ## End-to-end tests with Playwright
 
-**Decision.** Use Playwright and TypeScript for repeatable UI regression tests on standalone web and macOS Electron. Run the same scenarios against both builds, each with its own launch and reset steps. Verify [Playwright’s experimental Electron support](https://playwright.dev/docs/api/class-electron) with the actual Skia surface early.
+**Decision.** Use Playwright and TypeScript for repeatable UI regression tests on standalone web and macOS Electron. Run the same scenarios against both builds, each with its own launch and reset steps. Verify [Playwright’s experimental Electron support](https://playwright.dev/docs/api/class-electron) with the actual canvas surface early.
 
 ### Record now and assert later
+
+Run captured pointer timelines directly against the TypeScript hit tester and gesture state machine with a virtual clock. Assert previews, cancellation, multi-touch ownership and exactly one final command. Keep end-to-end coverage for actual input delivery, accessibility and drawing on each host.
 
 1. **Record.** Start recording in a development build, play normally and stop. Capture the starting position and the [input that reached the table](architecture.md#gesture-recording), including cancelled and unsuccessful attempts.
 2. **Generate.** Produce an editable TypeScript Playwright script and a portable fixture. The script opens the position and repeats the inputs. It must run immediately without any assertions. Keep raw samples in the fixture so the script stays readable.
@@ -186,7 +188,7 @@ Use these cases to check [gesture handoff](architecture.md#gesture-ownership-and
 
 Write the mobile tests in TypeScript with [WebdriverIO](https://appium.io/docs/en/latest/quickstart/test-js/). Use Appium’s [UiAutomator2 driver for Android and XCUITest driver for iOS and iPadOS](https://appium.io/docs/en/latest/ecosystem/drivers/).
 
-Share the starting hand, recorded input and expected outcomes across platforms. Give each runner its own launch, input and inspection code. Use accessibility identifiers for native controls. On the Skia table, map the recorded path to the device’s table bounds and use [touch actions](https://appium.github.io/appium-uiautomator2-driver/latest/reference/execute-methods/#gestures). Do not assume each drawn tile is a native view.
+Share the starting hand, recorded input and expected outcomes across platforms. Give each runner its own launch, input and inspection code. Use accessibility identifiers for native controls. On the canvas table, map the recorded path to the device’s table bounds and use [touch actions](https://appium.github.io/appium-uiautomator2-driver/latest/reference/execute-methods/#gestures). Do not assume each drawn tile is a native view.
 
 On an Android phone, replay a move between rows, a cancelled drag and a swipe to discard. Check the visible tile positions, discard pile and active seat. For multi-finger experiments, compare recorded contacts and lift order with physical input before relying on automation. The same [saved QA case policy](#saved-qa-cases) applies to mobile.
 

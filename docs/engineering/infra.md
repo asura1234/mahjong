@@ -76,7 +76,7 @@ Keep the standard [project build tools](methodology.md#monorepo-and-ci) behind a
 | --- | --- |
 | `./run setup` | Install and verify the required build and QA tools for this host. Ask the developer [how many worktrees to prepare](#worktree-setup) and install dependencies in each. |
 | `./run setup android` | Install only the shared prerequisites and the selected target’s tools, including the automation driver. |
-| `./run build macos` | Compile the shared Rust and C++ components and the target app. Print the output path without starting the app. |
+| `./run build macos` | Compile the shared Rust and TypeScript components and the target app. Print the output path without starting the app. |
 | `./run start android --device <id> --session phone` | Build as needed, install or serve the development build, launch it and return a session handle once it is ready for commands. |
 | `./run list` | List available devices and running development instances with their target, build, device or window and session ID. |
 | `./run stop phone` | Stop only the selected development session and retain its logs. |
@@ -110,7 +110,7 @@ During interactive setup, ask **How many development worktrees should I prepare?
 Both tools must address the same instance across shell calls. Keep the connection to the running browser, Electron window or mobile app alive for the session. If only one instance is available, allow `./test swap 1 3` and `./test discard 4`. If several are running, require a selection. Never guess which agent’s window or device to control.
 
 - `./run logs phone` collects available logs from the selected running instance without restarting it. Support instances launched manually when the host exposes their logs. `./run logs phone --follow` continues saving new entries until interrupted.
-- Capture browser console messages and page errors, Electron main and renderer logs, or app-scoped device logs on Android and iOS. Include Rust and Skia diagnostics emitted by that build. Identify unavailable sources or missing earlier output.
+- Capture browser console messages and page errors, Electron main and renderer logs, or app-scoped device logs on Android and iOS. Include Rust and canvas diagnostics emitted by that build. Identify unavailable sources or missing earlier output.
 - Save each capture under the project's Git-ignored `tmp/<session>/logs/` directory. Print the resulting path. Include timestamps, build, target and source so an agent can match an error to the gesture trace. Keep different sessions and captures separate.
 - Keep credentials, microphone recordings, unrevealed tiles and shuffle seeds out of ordinary logs. Scope collection to the selected app. Use a disposable QA profile for fixtures.
 
@@ -129,7 +129,7 @@ The agent specifies the intended action. The tool handles screen geometry, timin
 
 **Numbering.** Start at 1 and count the player's arranged tiles left to right, lower row first, then upper row. Skip empty slots and exposed sets. Address the separate draw as `drawn`. Resolve each command against the current displayed layout. Within a command, follow the selected tile copies even if intervening drags move them.
 
-**Gesture delivery.** Use [the displayed Skia frame’s hit targets](architecture.md#visible-table-and-input-coordinates) and the current table bounds. For an insertion-based layout, a swap may take two drags. Re-read the layout between drags. Deliver each timed gesture through Playwright or Appium without a shell round trip between pointer events. Fixture loading may set up the game. Gameplay commands must go through the UI and leave the engine to decide the outcome.
+**Gesture delivery.** Use [the displayed canvas frame’s hit targets](architecture.md#visible-table-and-input-coordinates) and the current table bounds. For an insertion-based layout, a swap may take two drags. Re-read the layout between drags. Deliver each timed gesture through Playwright or Appium without a shell round trip between pointer events. Fixture loading may set up the game. Gameplay commands must go through the UI and leave the engine to decide the outcome.
 
 **Result.** Return the session, requested action, before and after views and artifact paths in a form a script can read. If a target disappears, the turn changes before input, or the driver cannot deliver a gesture, report what happened and any partial movement. Never retry a potentially committed discard automatically. Successful input delivery alone cannot establish that the app behaved correctly.
 
