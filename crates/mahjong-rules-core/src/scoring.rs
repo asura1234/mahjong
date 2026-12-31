@@ -1,0 +1,530 @@
+//! Score each legal interpretation independently. A quote is built from its
+//! actual payer amounts, so the ledger and displayed total use the same rounding.
+use crate::solver::*;
+use mahjong_types::*;
+use std::collections::BTreeSet;
+mod patterns;
+mod payments;
+
+pub trait ResolvedRulesetExt {
+    fn score_win(&self, input: &WinInput) -> Result<WinScore, ScoreError>;
+}
+impl ResolvedRulesetExt for ResolvedRuleset {
+    fn score_win(&self, input: &WinInput) -> Result<WinScore, ScoreError> {
+        score_win(self, input)
+    }
+}
+pub fn score_win(ruleset: &ResolvedRuleset, input: &WinInput) -> Result<WinScore, ScoreError> {
+    quote(ruleset, input).map(|(s, _)| s)
+}
+/// Reproduce the payer-specific amounts for a previously returned quote.
+/// A mismatched or stale quote cannot be posted.
+pub fn compute_win_transfers(
+    ruleset: &ResolvedRuleset,
+    input: &WinInput,
+    score: &WinScore,
+) -> Vec<Transfer> {
+    match quote(ruleset, input) {
+        Ok((current, transfers)) if current == *score => transfers,
+        _ => vec![],
+    }
+}
+fn supplier(input: &WinInput) -> Option<SeatId> {
+    match input.source {
+        WinSource::Discard { from, .. } | WinSource::RobKong { from, .. } => Some(from),
+        _ => None,
+    }
+}
+struct Interpretation<'a> {
+    r: &'a ResolvedRuleset,
+    input: &'a WinInput,
+    d: &'a Decomposition,
+    wait: WaitRole,
+    all: &'a [TileKind],
+    physical: &'a [TileKind],
+    runs: Vec<TileKind>,
+    pungs: Vec<TileKind>,
+    closed: bool,
+    locked: usize,
+}
+impl Interpretation<'_> {
+    fn mcr(&self) -> bool {
+        matches!(
+            self.r.payments.self_draw,
+            SelfDrawPaymentRule::McrStandard { .. }
+        )
+    }
+    fn riichi(&self) -> bool {
+        self.r
+            .actions
+            .declarations
+            .iter()
+            .any(|d| d.kind == DeclarationKind::Riichi)
+            || self
+                .r
+                .scoring
+                .patterns
+                .iter()
+                .any(|s| s.pattern.as_str() == "pinfu")
+    }
+    fn draw(&self) -> bool {
+        matches!(self.input.source, WinSource::SelfDraw { .. })
+    }
+    fn seven(&self) -> bool {
+        matches!(self.d.pattern, HandPattern::SevenPairs { .. })
+    }
+    fn all_runs(&self) -> bool {
+        matches!(self.d.pattern, HandPattern::SetsAndPair { .. })
+            && !self.runs.is_empty()
+            && self.pungs.is_empty()
+    }
+    fn all_pungs(&self) -> bool {
+        matches!(self.d.pattern, HandPattern::SetsAndPair { .. })
+            && !self.pungs.is_empty()
+            && self.runs.is_empty()
+    }
+    fn kong_draw(&self) -> bool {
+        matches!(
+            self.input.source,
+            WinSource::SelfDraw {
+                cause: DrawCause::KongReplacement(_),
+                ..
+            }
+        )
+    }
+    fn declared(&self, k: DeclarationKind) -> bool {
+        self.input.context.declared.contains(&k)
+            || (k == DeclarationKind::Riichi
+                && self
+                    .input
+                    .context
+                    .declared
+                    .contains(&DeclarationKind::DoubleRiichi))
+    }
+    fn fact(&self, f: &Fact) -> bool {
+        let c = &self.input.context;
+        let h = &self.input.hand;
+        match f {
+            Fact::ClosedHand => self.closed,
+            Fact::OpenHand => !self.closed,
+            Fact::SelfDraw => self.draw(),
+            Fact::DiscardWin => matches!(self.input.source, WinSource::Discard { .. }),
+            Fact::RobAddedKongWin | Fact::RobKongResponse => {
+                matches!(self.input.source, WinSource::RobKong { .. })
+            }
+            Fact::DrawCauseKongReplacement => self.kong_draw(),
+            Fact::DrawCauseFlowerReplacement => matches!(
+                self.input.source,
+                WinSource::SelfDraw {
+                    cause: DrawCause::FlowerReplacement(_),
+                    ..
+                }
+            ),
+            Fact::LastWallTile => c.is_last_wall_tile,
+            Fact::LastDiscard => c.is_last_discard,
+            Fact::FirstDiscardAfterKong => c.first_discard_after_kong,
+            Fact::ChainedKong => c.chained_kong,
+            Fact::Declared(k) => self.declared(*k),
+            Fact::NotDeclared(k) => !self.declared(*k),
+            Fact::IsDealer => c.winner == c.dealer,
+            Fact::HasConcealedKong => h.melds.iter().any(|m| m.kind == MeldKind::ConcealedKong),
+            Fact::HasAddedKong => h.melds.iter().any(|m| m.kind == MeldKind::AddedKong),
+            Fact::HasSpecialKong => h
+                .melds
+                .iter()
+                .any(|m| m.kind == MeldKind::SpecialSingleKong),
+            Fact::HasFlower => !h.flowers.is_empty(),
+            Fact::FlowerCountGte(n) => h.flowers.len() >= *n as usize,
+            Fact::WildcardCountGte(n) => self.d.wildcards_used >= *n,
+            Fact::WildcardCountEq(n) => self.d.wildcards_used == *n,
+            Fact::ActiveSeatsEq(n) => c.active_seats.len() == *n as usize,
+            Fact::ActiveSeatsLte(n) => c.active_seats.len() <= *n as usize,
+            Fact::OpeningHandWin | Fact::OpeningPhase => {
+                matches!(self.input.source, WinSource::Other(WinOrigin::OpeningWin))
+            }
+            Fact::WinningHandHasMissingSuit | Fact::HoldsMissingSuit => c
+                .missing_suit
+                .is_some_and(|s| self.all.iter().any(|t| t.suit() == Some(s))),
+            Fact::Custom { name, .. } if name == "other_seat_exposes_eighth_flower" => {
+                matches!(self.input.source, WinSource::Discard { .. })
+                    && h.winning_tile.is_flower()
+                    && h.flowers.len() == 7
+            }
+            Fact::Custom { name, .. } => self.count(name).unwrap_or(0) > 0,
+            _ => false,
+        }
+    }
+    fn shape(&self, p: &HandPattern) -> bool {
+        use HandPattern::*;
+        match p {
+            SetsAndPair {
+                sets,
+                require_sequences,
+                forbid_sequences,
+                pair_ranks,
+            } => {
+                self.d.sets.len() == *sets as usize
+                    && self.d.pair.is_some()
+                    && (!require_sequences || self.all_runs())
+                    && (!forbid_sequences || self.all_pungs())
+                    && pair_ranks.as_ref().is_none_or(|r| {
+                        self.d
+                            .pair
+                            .and_then(TileKind::rank)
+                            .is_some_and(|v| r.contains(&v))
+                    })
+            }
+            SevenPairs { allow_duplicates } => {
+                self.seven() && (*allow_duplicates || count_roots(self.all, &[]) == 0)
+            }
+            AllHonors => self.all.iter().all(|t| t.is_honor()),
+            FlowerHand { min_flowers } => self.input.hand.flowers.len() >= *min_flowers as usize,
+            ThirteenOrphans => matches!(self.d.pattern, ThirteenOrphans),
+            Custom(id) => self.count(id.as_str()).unwrap_or(0) > 0 || *p == self.d.pattern,
+            AnyOf(v) => v.iter().any(|q| self.shape(q)),
+            AllOf(v) => v.iter().all(|q| self.shape(q)),
+            Not(q) => !self.shape(q),
+        }
+    }
+    fn guard(&self, p: &Predicate) -> bool {
+        match p {
+            Predicate::Always => true,
+            Predicate::Otherwise => false,
+            Predicate::Fact(f) => self.fact(f),
+            Predicate::Not(inner) => !self.guard(inner),
+            Predicate::Matches(h) => self.shape(h),
+            Predicate::All(ps) => ps.iter().all(|q| self.guard(q)),
+            Predicate::Any(ps) => ps.iter().any(|q| self.guard(q)),
+        }
+    }
+    fn awards(&self) -> Option<Vec<PatternAward>> {
+        let clauses: Vec<_> = self.r.rules.iter().flat_map(|rule| &rule.clauses).collect();
+        if clauses
+            .iter()
+            .any(|c| matches!(c.effect, Effect::DenyWin(_)) && self.guard(&c.when))
+        {
+            return None;
+        }
+        let mut candidates = vec![];
+        for spec in &self.r.scoring.patterns {
+            let name = spec.pattern.as_str();
+            let guard = clauses.iter().find_map(|c| match &c.effect {
+                Effect::Award(a) if a == spec => Some(&c.when),
+                _ => None,
+            });
+            if guard.is_some_and(|p| !self.guard(p)) {
+                continue;
+            }
+            let repeat = match guard {
+                None | Some(Predicate::Always) => self.count(name).unwrap_or(1),
+                Some(Predicate::Matches(HandPattern::Custom(_))) => self.count(name).unwrap_or(1),
+                _ if matches!(name, "an_gang" | "jin" | "hua_pai") => self.count(name).unwrap_or(1),
+                _ => 1,
+            };
+            if repeat == 0 {
+                continue;
+            }
+            let (fan, points) = match spec.value {
+                AwardValue::Fan(n) => {
+                    let reduction = u32::from(
+                        !self.closed
+                            && matches!(
+                                name,
+                                "sanshoku_doujun"
+                                    | "ittsu"
+                                    | "chanta"
+                                    | "honitsu"
+                                    | "junchan"
+                                    | "chinitsu"
+                            ),
+                    );
+                    (n.saturating_sub(reduction).checked_mul(repeat)?, 0)
+                }
+                AwardValue::Points(n) => (0, n.checked_mul(repeat.into())?),
+                AwardValue::Multiplier(_) | AwardValue::FixedBeans(_) => (0, 0),
+            };
+            candidates.push((
+                spec,
+                PatternAward {
+                    pattern: spec.pattern.clone(),
+                    fan,
+                    points,
+                    qualifying: spec.qualifying,
+                },
+            ));
+        }
+        // Traverse through excluded intermediate patterns even if their own
+        // predicate was false. Keep the result independent of clause ordering.
+        let mut excluded = BTreeSet::new();
+        for (origin, _) in &candidates {
+            let mut pending: Vec<_> = origin.excludes.iter().collect();
+            while let Some(id) = pending.pop() {
+                // MCR 23 and 24 are mutually exclusive. Following the back
+                // edge must never cancel the originating award itself.
+                if *id == origin.pattern || !excluded.insert(id) {
+                    continue;
+                }
+                if let Some(spec) = self.r.scoring.patterns.iter().find(|s| s.pattern == *id) {
+                    pending.extend(&spec.excludes);
+                }
+            }
+        }
+        let mut result: Vec<_> = candidates
+            .into_iter()
+            .filter(|(s, _)| !excluded.contains(&s.pattern))
+            .map(|(_, a)| a)
+            .collect();
+        if self.mcr()
+            && result
+                .iter()
+                .any(|a| a.qualifying && !patterns::chicken(a.pattern.as_str()))
+        {
+            result.retain(|a| !patterns::chicken(a.pattern.as_str()));
+        }
+        if self.mcr() {
+            // Two-group combinations cannot repeatedly reuse both groups.
+            let mut available = self.runs.len().saturating_sub(1) as i128;
+            for a in &mut result {
+                if matches!(
+                    a.pattern.as_str(),
+                    "yi_ban_gao" | "xi_xiang_feng" | "lian_liu" | "lao_shao_fu"
+                ) {
+                    a.points = a.points.min(available);
+                    available -= a.points;
+                }
+            }
+            result.retain(|a| a.points != 0 || a.fan != 0);
+        }
+        if self.riichi() && result.iter().any(|a| a.qualifying && a.fan >= 13) {
+            result.retain(|a| a.qualifying && a.fan >= 13)
+        }
+        if self.d.wildcards_used == 0 && !result.iter().any(|a| a.pattern.as_str() == "sha_gui") {
+            for fan in self
+                .r
+                .setup
+                .wildcards
+                .iter()
+                .filter_map(|w| w.no_wildcard_bonus_fan)
+            {
+                result.push(PatternAward {
+                    pattern: "no_wildcard".into(),
+                    fan,
+                    points: 0,
+                    qualifying: false,
+                });
+            }
+        }
+        let bonus = self.bonus();
+        let min = self.r.winning.min_score_points;
+        let mut qualifying = 0;
+        let mut qualified = false;
+        for a in &result {
+            if a.qualifying || !self.r.winning.min_score_excludes_bonus {
+                qualifying += a.fan as i128 + a.points;
+            }
+            qualified |= a.qualifying;
+        }
+        if !self.r.winning.min_score_excludes_bonus
+            && !result.iter().any(|a| a.pattern.as_str() == "hua_pai")
+        {
+            qualifying += bonus.1;
+            qualified |= bonus.1 > 0
+        }
+        if qualifying < min || self.r.winning.require_qualifying_pattern && !qualified {
+            return None;
+        }
+        Some(result)
+    }
+    fn bonus(&self) -> (i128, i128) {
+        let mut total = 0;
+        let mut eligible = 0;
+        let h = &self.input.hand;
+        for b in &self.r.setup.bonuses {
+            let n = h
+                .flowers
+                .iter()
+                .copied()
+                .chain(h.animals.iter().copied().map(TileKind::Animal))
+                .filter(|t| b.bonus_tiles.contains(t))
+                .count();
+            let points = n as i128 * b.score_per_bonus;
+            total += points;
+            if b.counts_toward_minimum {
+                eligible += points
+            }
+        }
+        (total, eligible)
+    }
+}
+
+fn quote(r: &ResolvedRuleset, input: &WinInput) -> Result<(WinScore, Vec<Transfer>), ScoreError> {
+    use ScoreError::*;
+    let h = &input.hand;
+    let c = &input.context;
+    let active = &c.active_seats;
+    let payer = supplier(input);
+    if c.starting_seat_count != r.seat_count()
+        || !c.starting_seat_count.contains(c.dealer)
+        || active.len() < 2
+        || !active.contains(&c.winner)
+        || active.iter().any(|&s| !c.starting_seat_count.contains(s))
+        || active.iter().collect::<BTreeSet<_>>().len() != active.len()
+        || payer.is_some_and(|p| !active.contains(&p) || p == c.winner)
+    {
+        return Err(InvalidContext);
+    }
+    let mut tiles = h.concealed.clone();
+    tiles.push(h.winning_tile);
+    if r.setup.require_missing_suit
+        && c.missing_suit
+            .is_none_or(|s| hand_has_missing_suit(&tiles, &h.melds, s))
+    {
+        return Err(IneligibleWin);
+    }
+    let priority = &r.actions.priority;
+    match input.source {
+        WinSource::Discard { .. } if priority.forbid_ordinary_discard_win => {
+            return Err(IneligibleWin)
+        }
+        WinSource::RobKong { .. }
+            if !priority.allow_rob_added_kong && !priority.allow_rob_concealed_kong =>
+        {
+            return Err(IneligibleWin)
+        }
+        WinSource::Other(WinOrigin::OpeningWin) if !r.winning.allow_opening_win => {
+            return Err(IneligibleWin)
+        }
+        WinSource::Other(WinOrigin::FlowerWin) if !r.winning.allow_flower_win => {
+            return Err(IneligibleWin)
+        }
+        _ => {}
+    }
+    let closed = is_closed_hand(&h.melds);
+    for &k in &c.declared {
+        let config = r.actions.declarations.iter().find(|x| {
+            x.kind == k || (k == DeclarationKind::DoubleRiichi && x.kind == DeclarationKind::Riichi)
+        });
+        if config.is_none_or(|x| x.requires_closed && !closed) {
+            return Err(IneligibleWin);
+        }
+    }
+    let all = full(&tiles, &h.melds);
+    if TileCounts::from_tiles(all.iter().copied())
+        .iter()
+        .any(|(_, n)| n > 4)
+    {
+        return Err(InvalidHand);
+    }
+    let locked = h.melds.iter().filter(|m| ordinary(m)).count();
+    let flower_ron = matches!(input.source, WinSource::Discard { .. })
+        && h.winning_tile.is_flower()
+        && h.flowers.len() == 7
+        && !h.flowers.contains(&h.winning_tile)
+        && r.scoring
+            .patterns
+            .iter()
+            .any(|s| s.pattern.as_str() == "qi_qiang_yi");
+    let mut exposed = h.flowers.clone();
+    if flower_ron {
+        exposed.push(h.winning_tile)
+    }
+    let mut ds = solve(r, &tiles, &h.melds, &exposed, &c.wildcards);
+    if matches!(input.source, WinSource::Other(WinOrigin::OpeningWin)) && ds.is_empty() {
+        let wildcards_used = tiles
+            .iter()
+            .filter(|t| {
+                r.setup.wildcards.iter().any(|w| w.wildcards.contains(t)) || c.wildcards.contains(t)
+            })
+            .count() as u8;
+        ds.push(Decomposition {
+            pattern: HandPattern::Custom("opening".into()),
+            sets: vec![],
+            pair: None,
+            wildcards_used,
+        });
+    }
+    if ds.is_empty() {
+        return Err(InvalidHand);
+    }
+    let mut best = None;
+    for d in &ds {
+        if matches!(d.pattern, HandPattern::FlowerHand { .. })
+            != (flower_ron || matches!(input.source, WinSource::Other(WinOrigin::FlowerWin)))
+        {
+            continue;
+        }
+        let represented = if d.wildcards_used > 0 {
+            d.represented()
+        } else {
+            None
+        };
+        let interpreted = represented.as_deref().unwrap_or(&all);
+        if r.setup.require_missing_suit
+            && c.missing_suit
+                .is_some_and(|s| hand_has_missing_suit(interpreted, &[], s))
+        {
+            continue;
+        }
+        for wait in roles(d, h.winning_tile, locked) {
+            let mut runs = vec![];
+            let mut pungs = vec![];
+            for &g in &d.sets {
+                match g {
+                    SetGroup::Sequence(t) => runs.push(t),
+                    SetGroup::Triplet(t) | SetGroup::Kong(t) => pungs.push(t),
+                }
+            }
+            let a = Interpretation {
+                r,
+                input,
+                d,
+                wait,
+                all: interpreted,
+                physical: &all,
+                runs,
+                pungs,
+                closed,
+                locked,
+            };
+            if matches!(input.source, WinSource::Other(WinOrigin::OpeningWin))
+                && !r.rules.iter().flat_map(|rule| &rule.clauses).any(|cl| {
+                    matches!(
+                        cl.hook,
+                        Hook::OpeningWin | Hook::Attempt(ActionKind::OpeningWin)
+                    ) && matches!(cl.effect, Effect::Legal)
+                        && a.guard(&cl.when)
+                })
+            {
+                continue;
+            }
+            let Some(patterns) = a.awards() else { continue };
+            let Some(transfers) = a.price(&patterns) else {
+                continue;
+            };
+            let gain = transfers
+                .iter()
+                .try_fold(ExactRatio::ZERO, |sum, t| sum.checked_add(t.native))
+                .map_err(|_| InvalidContext)?;
+            // A win quote is integral even when later side payments split a receipt.
+            if gain.den() != 1 {
+                return Err(InvalidContext);
+            }
+            let gain = gain.num();
+            let native_gain = NativeAmount(gain);
+            let score = WinScore {
+                patterns,
+                native_gain,
+                gold_beans: r.native_to_beans(native_gain),
+            };
+            if best
+                .as_ref()
+                .is_none_or(|(previous, _): &(WinScore, Vec<Transfer>)| {
+                    previous.native_gain.0 < gain
+                })
+            {
+                best = Some((score, transfers))
+            }
+        }
+    }
+    best.ok_or(IneligibleWin)
+}
