@@ -192,6 +192,19 @@ def _command_path(command: str, cwd: Path) -> str:
     return command
 
 
+def _resolve_on_path(command: str, env: dict, cwd: Path) -> str | None:
+    if os.path.dirname(command):
+        return command
+    # Match the recipe's PATH search without dereferencing rustup proxies.
+    raw_path = env["PATH"] if "PATH" in env else os.defpath
+    for entry in raw_path.split(os.pathsep):
+        directory = cwd / entry if entry else cwd
+        found = shutil.which(command, path=str(directory))
+        if found is not None:
+            return found
+    return None
+
+
 def _rust_commands(argv, cwd: Path, env: dict) -> tuple[str | None, str | None]:
     command = _command_path(argv[0], cwd) if argv else "cargo"
     if Path(command).name == "rustc":
@@ -224,17 +237,21 @@ def verify_rust(
     compiler_args = args if rustc_step or compiler is None else ()
     mismatch = conflict = None
     for candidate in _tool_environments(env, tool_bins):
+        resolved_compiler = _resolve_on_path(
+            compiler or "rustc", candidate, resolved_cwd
+        )
         if cargo:
-            if not rustc_step:
+            if not rustc_step and resolved_compiler:
                 # Bind the verified compiler ahead of Cargo's build.rustc config.
-                binding = compiler
-                if compiler in (None, "rustc"):
-                    binding = shutil.which("rustc", path=candidate["PATH"])
-                if binding:
-                    candidate["RUSTC"] = binding
+                candidate["RUSTC"] = resolved_compiler
             ok, output = _probe_version(cargo, resolved_cwd, candidate, cargo_args)
             if not ok:
                 continue
+        if not rustc_step and not resolved_compiler:
+            output = (
+                f"{compiler or 'rustc'} --version (cwd={resolved_cwd}) not found on PATH"
+            )
+            continue
         compiler_env = candidate
         if not rustc_step and selector:
             # Mirror rustup's environment for Cargo without passing +toolchain
@@ -242,7 +259,10 @@ def verify_rust(
             compiler_env = candidate.copy()
             compiler_env["RUSTUP_TOOLCHAIN"] = selector[1:]
         ok, output = _probe_version(
-            compiler or "rustc", resolved_cwd, compiler_env, compiler_args
+            resolved_compiler or compiler or "rustc",
+            resolved_cwd,
+            compiler_env,
+            compiler_args,
         )
         if not ok:
             continue

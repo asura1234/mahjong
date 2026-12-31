@@ -71,6 +71,64 @@ class RustToolchainTests(Base):
         self.verify(env, argv=["cargo", "build"])
         self.assertEqual(env["RUSTC"], str(bindir / "rustc"))
 
+    def test_cargo_uses_first_relative_path_proxy_from_recipe_cwd(self):
+        self.write("native/rust-toolchain", "1.83.0\n")
+        fallback = self.tool("cargo", "echo cargo 1.83.0\n")
+        self.tool("rustc", "echo rustc 1.83.0\n")
+        proxy = self.write("native/tools/rustup", "")
+        proxy.chmod(0o755)
+        compiler = proxy.with_name("rustc")
+        compiler.symlink_to("rustup")
+        for argv in (["cargo", "build"], ["cargo", "+stable", "build"]):
+            with self.subTest(argv=argv):
+                env = {"PATH": os.pathsep.join(["tools", str(fallback)])}
+                proxy.write_text("#!/bin/sh\necho rustc 1.82.0\n")
+                with self.assertRaisesRegex(ValueError, r"found 1\.82\.0"):
+                    self.verify(env, cwd="native", argv=argv)
+                self.assertNotIn("RUSTC", env)
+                proxy.write_text(
+                    '#!/bin/sh\necho "$0" > probed\necho rustc 1.83.0\n'
+                )
+                self.verify(env, cwd="native", argv=argv)
+                self.assertEqual(env["RUSTC"], str(proxy.parent.resolve() / "rustc"))
+                self.assertEqual(
+                    (self.repo / "native/probed").read_text().strip(), env["RUSTC"]
+                )
+
+    def test_empty_path_entries_select_compiler_in_recipe_cwd(self):
+        self.write("native/rust-toolchain", "1.83.0\n")
+        fallback = self.tools()
+        (self.repo / "native/cargo").symlink_to(fallback / "cargo")
+        compiler = self.write("native/rustc", "")
+        compiler.chmod(0o755)
+        for path in (os.pathsep + str(fallback), ""):
+            with self.subTest(path=path):
+                env = {"PATH": path}
+                compiler.write_text("#!/bin/sh\necho rustc 1.82.0\n")
+                with self.assertRaisesRegex(ValueError, r"found 1\.82\.0"):
+                    self.verify(env, cwd="native", argv=["cargo", "build"])
+                compiler.write_text("#!/bin/sh\necho rustc 1.83.0\n")
+                self.verify(env, cwd="native", argv=["cargo", "build"])
+                self.assertEqual(env["RUSTC"], str(compiler.resolve()))
+
+    def test_cargo_binds_bare_custom_compiler_from_relative_path(self):
+        compiler = self.write("native/tools/my-rustc", "#!/bin/sh\necho rustc 1.83.0\n")
+        compiler.chmod(0o755)
+        env = {
+            "PATH": os.pathsep.join(["tools", str(self.tools())]),
+            "CARGO_BUILD_RUSTC": "my-rustc",
+        }
+        self.verify(env, cwd="native", argv=["cargo", "build"])
+        self.assertEqual(env["RUSTC"], str(compiler.resolve()))
+
+    def test_missing_bare_compiler_override_reports_lookup_failure(self):
+        env = {"PATH": str(self.tools()), "CARGO_BUILD_RUSTC": "missing-rustc"}
+        with self.assertRaisesRegex(
+            ValueError, r"missing-rustc --version \(cwd=.*\) not found on PATH"
+        ):
+            self.verify(env, argv=["cargo", "build"])
+        self.assertNotIn("RUSTC", env)
+
     def test_cargo_build_rustc_must_match_and_is_bound_for_execution(self):
         self.write("rust-toolchain", "1.83.0\n")
         compiler = self.write("compiler", "#!/bin/sh\necho rustc 1.82.0\n")

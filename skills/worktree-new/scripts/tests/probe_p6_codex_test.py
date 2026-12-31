@@ -169,3 +169,38 @@ class RustCommandChecks(Base):
                     self.assertFalse(marker.exists())
                 else:
                     self.assertEqual(marker.read_text().strip(), "rustc 1.83.0")
+
+    def test_cargo_selector_binds_compiler_relative_to_recipe_cwd(self):
+        import shutil
+
+        rustup = shutil.which("rustup")
+        if not rustup:
+            self.skipTest("requires rustup proxies")
+        self.write("rust-toolchain", "1.83.0\n")
+        home = self.root / "rustup"
+        toolchain = home / "toolchains" / "current-fixture"
+        toolchain.mkdir(parents=True)
+        (toolchain / "bin").symlink_to(self.bin, target_is_directory=True)
+        (self.root / "cargo").symlink_to(rustup)
+        (self.repo / "tools").mkdir()
+        (self.repo / "tools" / "rustc").symlink_to(rustup)
+        self.tool(
+            "cargo",
+            'if [ "$1" = --version ]; then echo cargo 1.83.0; exit; fi\n'
+            '"${RUSTC:-rustc}" --version > compiler-used\n',
+        )
+        marker = self.repo / "compiler-used"
+        try:
+            self.provision_step(
+                ["cargo", "+current-fixture", "build", "--locked"],
+                bins=[self.root],
+                RUSTUP_HOME=str(home),
+                RUSTUP_AUTO_INSTALL="0",
+                RUSTC="",
+                CARGO_BUILD_RUSTC="",
+                PATH=os.pathsep.join(["tools", str(self.other), os.environ["PATH"]]),
+            )
+        except ValueError:
+            self.assertFalse(marker.exists())
+        else:
+            self.assertEqual(marker.read_text().strip(), "rustc 1.83.0")
