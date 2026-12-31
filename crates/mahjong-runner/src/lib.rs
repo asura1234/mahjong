@@ -11,13 +11,16 @@ pub mod controller;
 pub mod runner;
 pub mod watchdog;
 
-pub use batch::{run_batch, BatchStats, MatchupConfig};
+pub use batch::{
+    run_batch, run_batch_with_limits, BatchMatchup, BatchStats, MatchupConfig, MAX_BATCH_GAMES,
+};
 pub use controller::{
     Bot, BotError, Controller, DrawDiscardBot, FaultInjectingBot, FaultMode, ScriptedBot, SeatBot,
     TreeSearchBot, TreeSearchConfig,
 };
 pub use runner::{
-    Dispatch, GameRunSummary, Request, RequestKind, RunError, RunMode, Runner, SeatRequest,
+    ConservationFailure, ConservationFailureKind, Dispatch, GameRunSummary, Request, RequestKind,
+    RunError, RunMode, Runner, SeatRequest,
 };
 pub use watchdog::{Clock, FakeClock, MonotonicClock, RunLimits, TimeoutInfo};
 
@@ -56,6 +59,8 @@ mod tests {
             .map(|seat| (seat, SortPlan::Automatic))
             .collect();
         let config = GameConfig {
+            dealer_streak: 0,
+            honba: 0,
             id: GameId::new(format!("test-game-{seed}")),
             ruleset: ruleset.clone(),
             seats,

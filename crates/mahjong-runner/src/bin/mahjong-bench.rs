@@ -126,7 +126,7 @@ fn main() -> ExitCode {
             Ok(stats) => {
                 println!(
                     "{:<34} {:>6} {:>10} {:>8.3} {:>9.1} {:>11.1} {:>6} {:>6}  {:<26}  {}",
-                    config.to_string(),
+                    stats.config,
                     stats.games_completed,
                     stats.total_decisions,
                     stats.elapsed_secs,
@@ -139,7 +139,15 @@ fn main() -> ExitCode {
                 );
 
                 if stats.tile_conservation_failures > 0 || stats.ledger_conservation_failures > 0 {
-                    eprintln!("FAIL: conservation failure detected in {config}");
+                    match &stats.first_conservation_failure {
+                        Some(diag) => eprintln!(
+                            "FAIL: conservation failure detected in {} (first: {diag})",
+                            stats.config
+                        ),
+                        None => {
+                            eprintln!("FAIL: conservation failure detected in {}", stats.config)
+                        }
+                    }
                     failed = true;
                 }
 
@@ -174,16 +182,20 @@ fn main() -> ExitCode {
     }
 
     if args.all_presets {
-        println!("\nRunning 1-game smoke across all 48 presets...");
         match resolve_all_presets() {
             Ok(presets) => {
+                println!(
+                    "\nRunning 1-game smoke across all {} presets...",
+                    presets.len()
+                );
                 let mut ok_count = 0usize;
                 for (idx, preset) in presets.iter().enumerate() {
+                    let seed = args.seed.wrapping_add(idx as u64);
                     match run_batch(
                         preset,
                         MatchupConfig::FourDrawDiscard,
                         1,
-                        args.seed.wrapping_add(idx as u64),
+                        seed,
                         args.verify_every_step,
                     ) {
                         Ok(s)
@@ -193,16 +205,26 @@ fn main() -> ExitCode {
                             ok_count += 1;
                         }
                         Ok(s) => {
-                            eprintln!(
-                                "FAIL: preset {} conservation failures (tile={}, ledger={})",
-                                preset.id.0,
-                                s.tile_conservation_failures,
-                                s.ledger_conservation_failures
-                            );
+                            match &s.first_conservation_failure {
+                                Some(diag) => eprintln!(
+                                    "FAIL: preset {} (matchup={}, seed={seed}) conservation failures (tile={}, ledger={}, first: {diag})",
+                                    preset.id.0,
+                                    s.config,
+                                    s.tile_conservation_failures,
+                                    s.ledger_conservation_failures,
+                                ),
+                                None => eprintln!(
+                                    "FAIL: preset {} (matchup={}, seed={seed}) conservation failures (tile={}, ledger={})",
+                                    preset.id.0,
+                                    s.config,
+                                    s.tile_conservation_failures,
+                                    s.ledger_conservation_failures,
+                                ),
+                            }
                             failed = true;
                         }
                         Err(e) => {
-                            eprintln!("FAIL: preset {} errored: {e}", preset.id.0);
+                            eprintln!("FAIL: preset {} (seed={seed}) errored: {e}", preset.id.0);
                             failed = true;
                         }
                     }
