@@ -8,13 +8,19 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
 import sys
 
 from repo_profile import atomic_json, exclude_artifacts, git, main_worktree, scan
-from repo_inference import governing_node_pin, numeric_node_pin, node_workspace_owner
+from repo_inference import (
+    governing_node_pin,
+    governing_rust_pin,
+    node_workspace_owner,
+    numeric_pin,
+)
 
 GIB = 2**30
 
@@ -111,38 +117,183 @@ def child_env(repo: Path, tool_bins: list[Path]) -> dict[str, str]:
     return env
 
 
+def resolve_cwd(repo: Path, cwd: str) -> tuple[Path, str]:
+    resolved_repo = repo.resolve()
+    resolved_cwd = (repo / cwd).resolve()
+    if not resolved_cwd.is_relative_to(resolved_repo) or not resolved_cwd.is_dir():
+        raise ValueError(f"command cwd escapes or is missing: {cwd}")
+    return resolved_cwd, resolved_cwd.relative_to(resolved_repo).as_posix()
+
+
+def _tool_environments(env, tool_bins):
+    yield env.copy()
+    for directory in tool_bins:
+        prefix = str(Path(directory).expanduser().resolve())
+        yield {**env, "PATH": prefix + os.pathsep + env["PATH"]}
+
+
+def _probe_version(
+    command: str, cwd: Path, candidate: dict, extra_args=()
+) -> tuple[bool, str]:
+    argv = [command, *extra_args, "--version"]
+    try:
+        result = subprocess.run(
+            argv,
+            cwd=cwd,
+            env=candidate,
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+    except InterruptedError:
+        raise
+    except subprocess.CalledProcessError as error:
+        message = (error.stderr or "").strip() or (error.stdout or "").strip()
+        reason = f"exited {error.returncode}"
+        if message:
+            reason += ": " + " ".join(message.split())[:300]
+    except OSError as error:
+        reason = str(error)
+    else:
+        return True, result.stdout.strip()
+    return False, f"{' '.join(argv)} (cwd={cwd}) {reason}"
+
+
+def _check_node(resolved_cwd: Path, tool: dict, candidate: dict) -> tuple[bool, str]:
+    if not numeric_pin(tool["pin"]):
+        raise ValueError(f"{tool['path']}: resolve Node alias to a numeric pin")
+    ok, output = _probe_version("node", resolved_cwd, candidate)
+    if not ok:
+        return False, output
+    required = tool["pin"].split(".")
+    actual = output.removeprefix("v")
+    return actual.split(".")[: len(required)] == required, actual
+
+
 def verify_node(repo: Path, profile: dict, env: dict, cwd=".", tool_bins=()) -> None:
-    tool = governing_node_pin(profile["toolchains"], cwd)
+    resolved_cwd, rel_cwd = resolve_cwd(repo, cwd)
+    tool = governing_node_pin(profile["toolchains"], rel_cwd)
     if not tool:
         return
-    if not numeric_node_pin(tool["pin"]):
-        raise ValueError(f"{tool['path']}: resolve Node alias to a numeric pin")
-    candidates = [None, *tool_bins]
-    actual = "unavailable"
-    for directory in candidates:
-        candidate = env.copy()
-        if directory is not None:
-            candidate["PATH"] = (
-                str(Path(directory).expanduser().resolve()) + os.pathsep + env["PATH"]
-            )
-        try:
-            result = subprocess.run(
-                ["node", "--version"],
-                cwd=repo / cwd,
-                env=candidate,
-                text=True,
-                capture_output=True,
-            )
-        except FileNotFoundError:
-            continue
-        actual = result.stdout.strip().removeprefix("v")
-        if result.returncode == 0 and actual.split(".")[
-            : len(tool["pin"].split("."))
-        ] == tool["pin"].split("."):
+    for candidate in _tool_environments(env, tool_bins):
+        ok, actual = _check_node(resolved_cwd, tool, candidate)
+        if ok:
             env["PATH"] = candidate["PATH"]
             return
     raise ValueError(
         f"{tool['path']} requires Node {tool['pin']}; found {actual}. Supply --tool-bin for this pin"
+    )
+
+
+def _command_path(command: str, cwd: Path) -> str:
+    # Preserve the executable name for symlinked rustup proxies.
+    if os.path.dirname(command):
+        return str(cwd / command)
+    return command
+
+
+def _resolve_on_path(command: str, env: dict, cwd: Path) -> str | None:
+    if os.path.dirname(command):
+        return command
+    # Match the recipe's PATH search without dereferencing rustup proxies.
+    raw_path = env["PATH"] if "PATH" in env else os.defpath
+    for entry in raw_path.split(os.pathsep):
+        directory = cwd / entry if entry else cwd
+        found = shutil.which(str(directory / command))
+        if found is not None:
+            return found
+    return None
+
+
+def _rust_commands(argv, cwd: Path, env: dict) -> tuple[str | None, str | None]:
+    command = _command_path(argv[0], cwd) if argv else "cargo"
+    if Path(command).name == "rustc":
+        return ("cargo" if command == "rustc" else None), command
+
+    compiler = env.get("RUSTC") or env.get("CARGO_BUILD_RUSTC")
+    if compiler:
+        return command, _command_path(compiler, cwd)
+    if command != "cargo":
+        sibling = Path(command).with_name("rustc")
+        if sibling.is_file():
+            return command, str(sibling)
+    # Distinguish rustup's default compiler from an explicit RUSTC=rustc.
+    return command, None
+
+
+def verify_rust(
+    repo: Path, profile: dict, env: dict, cwd=".", tool_bins=(), argv=None
+) -> None:
+    resolved_cwd, rel_cwd = resolve_cwd(repo, cwd)
+    tool = governing_rust_pin(profile["toolchains"], rel_cwd)
+    node = governing_node_pin(profile["toolchains"], rel_cwd)
+    pin = tool["pin"] if tool else None
+    required = pin.split(".") if numeric_pin(pin) else []
+    cargo, compiler = _rust_commands(argv, resolved_cwd, env)
+    rustc_step = argv and Path(argv[0]).name == "rustc"
+    selector = argv[1] if argv and len(argv) > 1 and argv[1].startswith("+") else None
+    args = (selector,) if selector else ()
+    cargo_args = () if rustc_step else args
+    compiler_args = args if rustc_step or compiler is None else ()
+    mismatch = conflict = None
+    for candidate in _tool_environments(env, tool_bins):
+        resolved_compiler = _resolve_on_path(
+            compiler or "rustc", candidate, resolved_cwd
+        )
+        if cargo:
+            if not rustc_step and resolved_compiler:
+                # Bind the verified compiler ahead of Cargo's build.rustc config.
+                candidate["RUSTC"] = resolved_compiler
+            ok, output = _probe_version(cargo, resolved_cwd, candidate, cargo_args)
+            if not ok:
+                continue
+        if not rustc_step and not resolved_compiler:
+            output = (
+                f"{compiler or 'rustc'} --version (cwd={resolved_cwd}) not found on PATH"
+            )
+            continue
+        compiler_env = candidate
+        if not rustc_step and selector:
+            # Mirror rustup's environment for Cargo without passing +toolchain
+            # as an argument to a standalone compiler override.
+            compiler_env = candidate.copy()
+            compiler_env["RUSTUP_TOOLCHAIN"] = selector[1:]
+        ok, output = _probe_version(
+            resolved_compiler or compiler or "rustc",
+            resolved_cwd,
+            compiler_env,
+            compiler_args,
+        )
+        if not ok:
+            continue
+        if required:
+            tokens = output.split()
+            actual = tokens[1] if len(tokens) > 1 else "unavailable"
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", actual) or (
+                actual.split(".")[: len(required)] != required
+            ):
+                mismatch = actual
+                continue
+        if node:
+            ok, actual = _check_node(resolved_cwd, node, candidate)
+            if not ok:
+                conflict = actual
+                continue
+        env.update(candidate)
+        return
+    if conflict is not None:
+        rust = f"{tool['path']} requires Rust {pin}" if pin else "Rust toolchain"
+        raise ValueError(
+            f"{rust} conflicts with {node['path']} requiring Node {node['pin']}; "
+            f"found {conflict}. Supply --tool-bin compatible with both"
+        )
+    if mismatch is not None:
+        raise ValueError(
+            f"{tool['path']} requires Rust {tool['pin']}; found {mismatch}. Supply --tool-bin for this pin"
+        )
+    raise ValueError(
+        f"Rust toolchain (cargo/rustc) check failed: {output}. "
+        "Install Rust or supply --tool-bin for cargo/rustc"
     )
 
 
@@ -265,9 +416,7 @@ def verify_private_paths(repo: Path, profile: dict) -> None:
 
 
 def execute(repo: Path, item: dict, env: dict) -> None:
-    cwd = (repo / item["cwd"]).resolve()
-    if not cwd.is_relative_to(repo) or not cwd.is_dir():
-        raise ValueError(f"command cwd escapes or is missing: {item['cwd']}")
+    cwd, _ = resolve_cwd(repo, item["cwd"])
     argv = item["argv"]
     print("+ " + json.dumps(item), flush=True)
     process = subprocess.Popen(
@@ -302,7 +451,8 @@ def execute(repo: Path, item: dict, env: dict) -> None:
 @contextmanager
 def interruption():
     def stop(signum, _frame):
-        raise InterruptedError(f"provisioning interrupted by signal {signum}")
+        # subprocess selectors swallow InterruptedError while waiting for output.
+        raise ValueError(f"provisioning interrupted by signal {signum}")
 
     signals = [signal.SIGINT, signal.SIGTERM]
     signals.extend(
@@ -390,10 +540,15 @@ def _provision(
             for index, item in enumerate(profile["recipe"][stage]):
                 if stage == "prepare" and index in skipped:
                     continue
+                _, rel_cwd = resolve_cwd(repo, item["cwd"])
                 verify_private_paths(repo, profile)
                 free_space(repo)
                 step_env = env.copy()
-                verify_node(repo, profile, step_env, item["cwd"], tool_bins or [])
+                verify_node(repo, profile, step_env, rel_cwd, tool_bins or [])
+                if Path(item["argv"][0]).name in {"cargo", "rustc"}:
+                    verify_rust(
+                        repo, profile, step_env, rel_cwd, tool_bins or [], argv=item["argv"]
+                    )
                 evidence["commands"].append(item)
                 execute(repo, item, step_env)
                 verify_private_paths(repo, profile)
