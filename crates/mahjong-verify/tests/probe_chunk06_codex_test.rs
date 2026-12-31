@@ -508,3 +508,67 @@ fn pooled_ji_ping_hu_hides_pass_timing_after_a_pong() {
         "attempts disclose whether West called before South drew"
     );
 }
+
+#[test]
+fn pooled_ji_ping_hu_keeps_win_after_own_pong() {
+    let mut rules = mahjong_rules_presets::preset_by_id("guangdong-jipinghu")
+        .unwrap()
+        .resolve(&[])
+        .unwrap();
+    let spec = &mut rules.setup.wall_procedure.dice;
+    spec.break_policy = WallBreakPolicy::SequentialFromIndex;
+    let rolls = vec![DiceRoll::new(vec![3; spec.num_dice as usize]); spec.rolls_per_hand as usize];
+    let mut stock = mahjong_rules_core::expand_inventory(&rules.setup.tile_inventory);
+    let mut slots = vec![None; stock.len()];
+    // South's own pong clears any pass. West holds the only remaining 5m.
+    for (start, tiles) in [
+        (0, vec![m(5)]),
+        (4, vec![p(1), p(2), p(3), p(4)]),
+        (8, vec![m(5)]),
+        (20, vec![p(5), p(6), p(8), p(8)]),
+        (36, vec![m(3), m(4), m(5), m(5)]),
+        (49, vec![m(9)]),
+    ] {
+        for (index, kind) in tiles.into_iter().enumerate() {
+            let pos = stock.iter().position(|t| t.1 == kind).unwrap();
+            slots[start + index] = Some(stock.remove(pos));
+        }
+    }
+    DeterministicRng::from_seed(ShuffleSeed(71), 0).shuffle(&mut stock);
+    let wall = slots
+        .into_iter()
+        .map(|s| s.unwrap_or_else(|| stock.pop().unwrap()))
+        .collect();
+    let mut game = Game::start_with_fixed_dice(config(rules), wall, rolls)
+        .unwrap()
+        .0;
+    let seats = game.bind_seats();
+    let mut table = Table(game, seats);
+    table.discard(E, m(5));
+    let pong = table
+        .decision(S)
+        .legal_actions()
+        .iter()
+        .find(|a| matches!(a, Action::Pong(Some(_))))
+        .unwrap()
+        .clone();
+    table.play(S, pong);
+    table.pass();
+    table.discard(S, m(9));
+    table.pass();
+    table.discard(W, m(5));
+
+    let decision = table.decision(S);
+    assert!(decision.legal_actions().contains(&Action::Win));
+    assert_eq!(
+        decision.pooled_discard_counts(),
+        TileCounts::from_tiles([m(9)])
+    );
+    let pooled = decision.policy_input(DiscardMode::Pooled, ArrangementMode::Hidden);
+    assert_eq!(pooled.table.melds.get(S).unwrap()[0].kind, MeldKind::Pong);
+    assert!(
+        pooled.attempts.contains(&Action::Win),
+        "{:?}",
+        pooled.attempts
+    );
+}

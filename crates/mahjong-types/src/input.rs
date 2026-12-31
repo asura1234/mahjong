@@ -106,17 +106,21 @@ pub struct TableFacts {
 }
 
 impl TableFacts {
-    // A claimed discard leaves the pool. The public meld does not identify
-    // which of its visible tiles was the discard, so consider every face.
-    fn could_have_claimed(&self, face: TileKind) -> bool {
-        self.melds.values().flatten().any(|meld| {
-            meld.from.is_some()
-                && meld
-                    .tiles
-                    .iter()
-                    .flatten()
-                    .any(|tile| tile.base_kind() == face.base_kind())
-        })
+    // A JiPingHu claim clears the caller's own passed wins. For other seats,
+    // any visible face in the meld could be the discard that left the pool.
+    fn could_have_claimed(&self, actor: SeatId, face: TileKind) -> bool {
+        self.melds
+            .iter()
+            .filter(|(seat, _)| *seat != actor)
+            .flat_map(|(_, melds)| melds)
+            .any(|meld| {
+                meld.from.is_some()
+                    && meld
+                        .tiles
+                        .iter()
+                        .flatten()
+                        .any(|tile| tile.base_kind() == face.base_kind())
+            })
     }
 }
 
@@ -357,7 +361,7 @@ impl Decision {
                     .iter()
                     .any(|r| matches!(r, SettlementRule::JiPingHuCap { .. }))
                     && (check_pooled_ambiguity(counts, *coverage, &[face], &own)
-                        || table.could_have_claimed(face))
+                        || table.could_have_claimed(self.view.seat, face))
                 {
                     attempts.retain(|a| *a != Action::Win);
                 }
@@ -539,8 +543,7 @@ mod tests {
     use super::*;
     use crate::{MovementKind, VisibleMovement, WinScore};
 
-    #[test]
-    fn pooled_policy_hides_win_on_a_repeated_ji_ping_hu_offer() {
+    fn ji_ping_hu_offer(face: TileKind, discard_count: usize) -> Decision {
         use crate::{
             BranchId, ClaimPriorityConfig, ContinuationMode, DecisionId, GameId, HandId,
             PublicSeat, SeatCount, SelfDrawPaymentRule, TileInventorySpec, WindowId,
@@ -548,14 +551,13 @@ mod tests {
 
         let seat = SeatId::SOUTH;
         let from = SeatId::EAST;
-        let face = TileKind::suited(Suit::Wan, 5);
         let discard = VisibleDiscard {
             tile: face,
             claimed: false,
             riichi_declaration: false,
         };
         let attempts = vec![Action::Win, Action::Pass];
-        let mut decision = Decision::new(
+        Decision::new(
             DecisionKey {
                 game: GameId::new("repeated-offer"),
                 hand: HandId(1),
@@ -571,7 +573,7 @@ mod tests {
                 kind: Some(face),
             }),
             attempts.clone(),
-            attempts.clone(),
+            attempts,
             SeatView {
                 seat,
                 phase: Phase::DiscardClaims,
@@ -588,7 +590,7 @@ mod tests {
                     score: NativeScore::ZERO,
                     concealed_count: 13,
                     melds: vec![],
-                    discards: vec![discard; 2],
+                    discards: vec![discard; discard_count],
                     revealed: vec![],
                     declared: vec![],
                     missing_suit: None,
@@ -635,8 +637,14 @@ mod tests {
                 wildcards: vec![],
                 flowers: vec![],
             },
-        );
+        )
+    }
 
+    #[test]
+    fn pooled_policy_hides_win_on_a_repeated_ji_ping_hu_offer() {
+        let face = TileKind::suited(Suit::Wan, 5);
+        let mut decision = ji_ping_hu_offer(face, 2);
+        let attempts = decision.attempts.clone();
         let project = |d: &Decision, mode| d.policy_input(mode, ArrangementMode::Hidden).attempts;
         assert_eq!(project(&decision, DiscardMode::Pooled), [Action::Pass]);
         assert_eq!(project(&decision, DiscardMode::OrderedBySeat), attempts);
@@ -667,6 +675,33 @@ mod tests {
         assert_eq!(project(&decision, DiscardMode::OrderedBySeat), attempts);
         decision.rule_features.settlement_rules.clear();
         assert!(project(&decision, DiscardMode::Pooled).contains(&Action::Win));
+    }
+
+    #[test]
+    fn pooled_ji_ping_hu_distinguishes_own_pong_from_opponents_pong() {
+        let face = TileKind::suited(Suit::Wan, 5);
+        let mut decision = ji_ping_hu_offer(face, 1);
+        decision.view.table.push(crate::PublicSeat {
+            seat: decision.view.seat,
+            discards: vec![],
+            ..decision.view.table[0].clone()
+        });
+        let pong = VisibleMeld {
+            id: MeldId(0),
+            kind: crate::MeldKind::Pong,
+            tiles: vec![Some(face); 3],
+            from: Some(SeatId::NORTH),
+        };
+        let project = |d: &Decision| {
+            d.policy_input(DiscardMode::Pooled, ArrangementMode::Hidden)
+                .attempts
+        };
+        decision.view.table[1].melds.push(pong.clone());
+        assert!(project(&decision).contains(&Action::Win));
+
+        decision.view.table[1].melds.clear();
+        decision.view.table[0].melds.push(pong);
+        assert_eq!(project(&decision), [Action::Pass]);
     }
 
     #[test]
