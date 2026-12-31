@@ -310,15 +310,13 @@ impl VisibleHistory {
                         PublicFact::HandRevealed { seat, .. }) if *seat == d.seat)
                     })
                 {
-                    let tiles = seat
-                        .revealed
-                        .iter()
-                        .filter(|t| t.reason == "declared")
-                        .map(|t| t.kind)
-                        .collect();
                     self.push(VisibleEvent::Public(PublicFact::HandRevealed {
                         seat: d.seat,
-                        tiles,
+                        tiles: public_reveals(&seat.revealed)
+                            .into_iter()
+                            .filter(|t| t.reason == "declared")
+                            .map(|t| t.kind)
+                            .collect(),
                     }));
                 }
             }
@@ -361,6 +359,22 @@ impl VisibleHistory {
         }
         self.events.extend(visible);
     }
+}
+
+// 宝 is added privately by Game. A declaration is appended as one batch
+// of faces in acquisition order. Only the layout may expose slot order.
+fn public_reveals(revealed: &[RevealedTile]) -> Vec<RevealedTile> {
+    let mut tiles: Vec<_> = revealed
+        .iter()
+        .filter(|t| t.reason != "bao")
+        .cloned()
+        .collect();
+    for batch in tiles.chunk_by_mut(|a, b| a.reason == b.reason) {
+        if batch[0].reason == "declared" {
+            batch.sort_unstable_by_key(|t| t.kind);
+        }
+    }
+    tiles
 }
 
 // Show one quad and/or two distinct sets. Overlapping proofs share physical
@@ -496,14 +510,6 @@ pub(crate) fn project_seat_view(ctx: SeatViewContext<'_>) -> SeatView {
             None
         };
 
-        // The private Harbin marker is added to the accepted declarer's own
-        // projection by Game. It never belongs in the common table state.
-        let revealed = seat_snap
-            .revealed
-            .iter()
-            .filter(|tile| tile.reason != "bao")
-            .cloned()
-            .collect();
         table.push(PublicSeat {
             seat: seat_snap.seat,
             active: seat_snap.active,
@@ -511,7 +517,7 @@ pub(crate) fn project_seat_view(ctx: SeatViewContext<'_>) -> SeatView {
             concealed_count: seat_snap.hand.len() as u8,
             melds: visible_melds,
             discards: seat_snap.discards.clone(),
-            revealed,
+            revealed: public_reveals(&seat_snap.revealed),
             declared: seat_snap.restrictions.declared.clone(),
             missing_suit: public_missing_suit,
         });
@@ -909,6 +915,32 @@ mod tests {
                 Err(EngineError::InvalidCursor)
             );
         }
+    }
+
+    #[test]
+    fn public_reveals_sort_only_the_declared_hand_and_omit_bao() {
+        let tile = |rank, reason: &str| RevealedTile {
+            kind: wan(rank),
+            reason: reason.into(),
+        };
+        let public = public_reveals(&[
+            tile(9, "win"),
+            tile(7, "win"),
+            tile(8, "declared"),
+            tile(2, "declared"),
+            tile(2, "declared"),
+            tile(3, "bao"),
+        ]);
+        assert_eq!(
+            public,
+            [
+                tile(9, "win"),
+                tile(7, "win"),
+                tile(2, "declared"),
+                tile(2, "declared"),
+                tile(8, "declared"),
+            ]
+        );
     }
 
     #[test]
