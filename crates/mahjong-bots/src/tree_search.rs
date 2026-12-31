@@ -7,11 +7,11 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use mahjong_rules_core::{expand_inventory, score_win, shanten_with_wildcards};
+use mahjong_rules_core::{expand_inventory, is_valid_meld_chi, score_win, shanten_with_wildcards};
 use mahjong_types::{
-    Action, CompletedHand, DeclarationKind, DrawCause, EventId, ExactRatio, Kong, Meld, MeldId,
-    MeldKind, ResolvedRuleset, ScoringContext, SeatTileId, Suit, TileCounts, TileKind, TileRef,
-    TreeSearchInput, WinSource,
+    Action, CompletedHand, DeclarationKind, DrawCause, EventId, ExactRatio, Kong, KongCandidate,
+    Meld, MeldId, MeldKind, ResolvedRuleset, ScoringContext, SeatTileId, Suit, TileCounts,
+    TileKind, TileRef, TreeSearchInput, WinSource,
 };
 use serde::{Deserialize, Serialize};
 
@@ -87,15 +87,21 @@ impl TreeSearchBot {
 
     /// Evaluate and rank legal actions in `input` using exact rational arithmetic.
     ///
-    /// When an immediate legal win action (`Win`, `FlowerWin`, or `OpeningWin`) is available,
-    /// or when only a single legal action exists, short-circuits and returns a single evaluation.
+    /// Returns a single evaluation for an immediate legal win (including `WinKongCandidate`)
+    /// or when only one legal action exists.
     pub fn evaluate_actions(&self, input: &TreeSearchInput) -> Result<Vec<SearchEval>, BotError> {
         if input.legal.is_empty() {
             return Err(BotError::NoLegalAction);
         }
 
         // Immediately accept any legal win action.
-        for win_action in [Action::Win, Action::FlowerWin, Action::OpeningWin] {
+        for win_action in [
+            Action::Win,
+            Action::FlowerWin,
+            Action::OpeningWin,
+            Action::WinKongCandidate(KongCandidate::First),
+            Action::WinKongCandidate(KongCandidate::Second),
+        ] {
             if input.legal.contains(&win_action) {
                 return Ok(vec![SearchEval {
                     action: win_action,
@@ -328,29 +334,23 @@ impl TreeSearchBot {
             }
             Action::Pass | Action::Draw | Action::EndTurn => {}
             Action::Declare(decl) => {
-                if !decl.exposed_tiles.is_empty() {
+                // A hand reveal such as Liang Dao keeps the exposed tiles in hand.
+                if matches!(
+                    decl.kind,
+                    DeclarationKind::ChiTing | DeclarationKind::PongTing
+                ) && input.offered.is_some()
+                    && !decl.exposed_tiles.is_empty()
+                {
                     let offered_kind = input.offered.and_then(|o| o.kind)?;
                     let mut tiles = vec![offered_kind];
                     for h in &decl.exposed_tiles {
                         tiles.push(remove_handle(&mut hand, *h)?);
                     }
-                    let meld_kind = match decl.kind {
-                        DeclarationKind::ChiTing => {
-                            tiles.sort();
-                            MeldKind::Chi
-                        }
-                        DeclarationKind::PongTing => MeldKind::Pong,
-                        _ => {
-                            if tiles
-                                .iter()
-                                .all(|t| t.base_kind() == offered_kind.base_kind())
-                            {
-                                MeldKind::Pong
-                            } else {
-                                tiles.sort();
-                                MeldKind::Chi
-                            }
-                        }
+                    let meld_kind = if decl.kind == DeclarationKind::ChiTing {
+                        tiles.sort();
+                        MeldKind::Chi
+                    } else {
+                        MeldKind::Pong
                     };
                     melds.push(Meld {
                         id: MeldId(melds.len() as u16),
@@ -381,22 +381,25 @@ impl TreeSearchBot {
                 flowers.push(exposed);
                 draw_cause = DrawCause::OtherReplacement(EventId(0));
             }
-            Action::Chi(Some(pair)) => {
+            Action::Chi(Some([a, b])) | Action::Pong(Some([a, b])) => {
                 let offered_kind = input.offered.and_then(|o| o.kind)?;
-                let mut tiles = vec![offered_kind];
-                for h in pair {
-                    tiles.push(remove_handle(&mut hand, *h)?);
-                }
-                tiles.sort();
+                let pair = [remove_handle(&mut hand, *a)?, remove_handle(&mut hand, *b)?];
+                let mut tiles = vec![offered_kind, pair[0], pair[1]];
+                let kind = if matches!(action, Action::Chi(_)) {
+                    tiles.sort();
+                    MeldKind::Chi
+                } else {
+                    MeldKind::Pong
+                };
                 melds.push(Meld {
                     id: MeldId(melds.len() as u16),
-                    kind: MeldKind::Chi,
+                    kind,
                     tiles,
                     claimed_tile: Some(offered_kind),
                     from: input.offered.map(|o| o.from),
                     concealed: false,
                 });
-                // After Chi, player must discard 1 tile without drawing.
+                // The forced discard precedes the next draw.
                 let hand_kinds: Vec<TileKind> = hand.iter().map(|t| t.kind).collect();
                 let template = PostActionState {
                     concealed: Vec::new(),
@@ -408,41 +411,13 @@ impl TreeSearchBot {
                     draw_cause,
                     hand_locked,
                 };
-                let (concealed, _) =
-                    self.select_best_continuation(input, action, &hand_kinds, &template, true);
-                return Some(PostActionState {
-                    concealed,
-                    ..template
-                });
-            }
-            Action::Pong(Some(pair)) => {
-                let offered_kind = input.offered.and_then(|o| o.kind)?;
-                let mut tiles = vec![offered_kind];
-                for h in pair {
-                    tiles.push(remove_handle(&mut hand, *h)?);
-                }
-                melds.push(Meld {
-                    id: MeldId(melds.len() as u16),
-                    kind: MeldKind::Pong,
-                    tiles,
-                    claimed_tile: Some(offered_kind),
-                    from: input.offered.map(|o| o.from),
-                    concealed: false,
-                });
-                // After Pong, player must discard 1 tile without drawing.
-                let hand_kinds: Vec<TileKind> = hand.iter().map(|t| t.kind).collect();
-                let template = PostActionState {
-                    concealed: Vec::new(),
-                    melds,
-                    flowers,
-                    pool: base_pool.clone(),
-                    missing_suit,
-                    declared,
-                    draw_cause,
-                    hand_locked,
-                };
-                let (concealed, _) =
-                    self.select_best_continuation(input, action, &hand_kinds, &template, true);
+                let (concealed, _) = self.select_best_continuation(
+                    input,
+                    action,
+                    &hand_kinds,
+                    &template,
+                    Some(pair),
+                )?;
                 return Some(PostActionState {
                     concealed,
                     ..template
@@ -534,13 +509,20 @@ impl TreeSearchBot {
         action: &Action,
         hand: &[TileKind],
         base_state: &PostActionState,
-        evaluate_ties_at_any_shanten: bool,
-    ) -> (Vec<TileKind>, Option<SearchEval>) {
-        if hand.is_empty() {
-            return (Vec::new(), None);
-        }
+        claimed_pair: Option<[TileKind; 2]>,
+    ) -> Option<(Vec<TileKind>, Option<SearchEval>)> {
         let wildcards = &input.scoring_context.wildcards;
-        let distinct_kinds: BTreeSet<TileKind> = hand.iter().copied().collect();
+        let mut distinct_kinds: BTreeSet<TileKind> = hand.iter().copied().collect();
+        // The root action persists at depth two, but only the immediate discard has a pair.
+        if let Some([a, b]) =
+            claimed_pair.filter(|_| self.ruleset.actions.priority.post_chi_same_tile_forbidden)
+        {
+            let offered = input.offered?.kind?.base_kind();
+            distinct_kinds.retain(|&discard| {
+                discard.base_kind() != offered
+                    && !(matches!(action, Action::Chi(_)) && is_valid_meld_chi(&[a, b, discard]))
+            });
+        }
         let mut best_shanten = i8::MAX;
         let mut tied: Vec<(TileKind, Vec<TileKind>)> = Vec::new();
         let mut candidate = Vec::with_capacity(hand.len().saturating_sub(1));
@@ -572,15 +554,10 @@ impl TreeSearchBot {
         }
 
         if tied.len() <= 1 {
-            let best_hand = tied
-                .into_iter()
-                .next()
-                .map(|(_, h)| h)
-                .unwrap_or_else(|| hand[1..].to_vec());
-            return (best_hand, None);
+            return Some((tied.pop()?.1, None));
         }
 
-        if best_shanten <= 0 || evaluate_ties_at_any_shanten {
+        if best_shanten <= 0 || claimed_pair.is_some() {
             let mut best: Option<(TileKind, Vec<TileKind>, SearchEval)> = None;
             for (discard_kind, cand_hand) in tied {
                 let cand_state = PostActionState {
@@ -619,16 +596,16 @@ impl TreeSearchBot {
                     best = Some((discard_kind, cand_hand, eval));
                 }
             }
-            let (_, best_hand, best_eval) = best.unwrap();
-            return (best_hand, Some(best_eval));
+            let (_, best_hand, best_eval) = best?;
+            return Some((best_hand, Some(best_eval)));
         }
 
         if let Some(ms) = base_state.missing_suit {
             if let Some(pos) = tied.iter().position(|(k, _)| k.suit() == Some(ms)) {
-                return (tied.swap_remove(pos).1, None);
+                return Some((tied.swap_remove(pos).1, None));
             }
         }
-        (tied.into_iter().next().unwrap().1, None)
+        Some((tied.into_iter().next()?.1, None))
     }
 
     fn eval_depth_one(
@@ -831,8 +808,8 @@ impl TreeSearchBot {
                         action,
                         &after_draw,
                         &cont_template,
-                        false,
-                    );
+                        None,
+                    )?;
                     after_draw.pop();
                     match maybe_eval {
                         Some(ev) => ev,
@@ -1259,6 +1236,85 @@ mod tests {
             legal: vec![Action::Discard(SeatTileId(0)), Action::Win, Action::Pass],
         };
         assert_eq!(bot.choose(&input), Ok(Action::Win));
+    }
+
+    #[test]
+    fn winning_kong_candidates_use_stable_order_before_search() {
+        let bot = TreeSearchBot::new(sichuan_108_ruleset());
+        let first = Action::WinKongCandidate(KongCandidate::First);
+        let input = TreeSearchInput {
+            hand: Vec::new(),
+            drawn: None,
+            melds: Vec::new(),
+            own: SeatRestrictions::default(),
+            scoring_context: base_scoring_context(4),
+            rule_features: bot.ruleset().features(),
+            phase: Phase::Draw,
+            offered: None,
+            legal: vec![
+                Action::Pass,
+                Action::WinKongCandidate(KongCandidate::Second),
+                first.clone(),
+            ],
+        };
+        let evals = bot.evaluate_actions(&input).unwrap();
+        assert_eq!(evals.len(), 1);
+        assert_eq!(evals[0].action, first);
+        assert_eq!(evals[0].win_prob, ExactRatio::ONE);
+        assert_eq!(evals[0].expected_shanten_x100, -100);
+    }
+
+    #[test]
+    fn chi_blocks_both_sequence_ends_only_until_the_next_draw() {
+        let wan = |rank| TileKind::suited(Suit::Wan, rank);
+        let dots = |rank| TileKind::suited(Suit::Tong, rank);
+        let mut ruleset = sichuan_108_ruleset();
+        ruleset.setup.require_missing_suit = false;
+        ruleset.actions.supported_actions.push(ActionKind::Chi);
+        ruleset.actions.priority.post_chi_same_tile_forbidden = true;
+        // Claim 2p with 34p, leaving 1234567m + 2345p. Only two 1m draws remain.
+        let mut kinds: Vec<_> = (1..=7).map(wan).collect();
+        kinds.extend([dots(2), dots(3), dots(4), dots(5), dots(3), dots(4)]);
+        let mut inventory = TileCounts::from_tiles(kinds.iter().copied());
+        inventory.add(dots(2), 1);
+        inventory.add(wan(1), 2);
+        ruleset.setup.tile_inventory =
+            TileInventorySpec::Custom(inventory.iter().map(|(kind, n)| (kind, n as u8)).collect());
+        let chi = Action::Chi(Some([SeatTileId(11), SeatTileId(12)]));
+        let input = TreeSearchInput {
+            hand: make_hand(&kinds),
+            drawn: None,
+            melds: Vec::new(),
+            own: SeatRestrictions::default(),
+            scoring_context: base_scoring_context(4),
+            rule_features: ruleset.features(),
+            phase: Phase::DiscardClaims,
+            offered: Some(OfferedTile {
+                from: SeatId::NORTH,
+                kind: Some(dots(2)),
+                source: ClaimSource::Discard,
+            }),
+            legal: vec![Action::Pass, chi.clone()],
+        };
+        let evals = TreeSearchBot::new(ruleset.clone())
+            .evaluate_actions(&input)
+            .unwrap();
+        let call = evals.iter().find(|e| e.action == chi).unwrap();
+        // Discarding 2p or 5p would win on the first draw. After discarding 1m
+        // and drawing it back, either end is legal and the second 1m wins.
+        assert!(call.waits.is_empty());
+        assert_eq!(call.win_prob, ExactRatio::ONE);
+
+        ruleset.actions.priority.post_chi_same_tile_forbidden = false;
+        let unrestricted = TreeSearchInput {
+            rule_features: ruleset.features(),
+            ..input
+        };
+        let evals = TreeSearchBot::new(ruleset)
+            .evaluate_actions(&unrestricted)
+            .unwrap();
+        let call = evals.iter().find(|e| e.action == chi).unwrap();
+        assert_eq!(call.waits, [wan(1)]);
     }
 
     #[test]
