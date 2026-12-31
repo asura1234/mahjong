@@ -3,47 +3,11 @@
 //! Ensures `DiscardMode::Pooled` never leaks hidden discard order or seat attribution via
 //! opponent movement logs, restriction flags (`in_furiten` / `missed_win_pass`), or candidate ordering.
 
+pub use mahjong_types::check_pooled_ambiguity;
 use mahjong_types::{
-    ArrangementMode, Coverage, Decision, DiscardMode, DrawDiscardInput, PolicyInput,
-    SeatRestrictions, TileCounts, TileKind, TreeSearchInput,
+    ArrangementMode, Coverage, Decision, DiscardMode, DrawDiscardInput, PolicyInput, TileKind,
+    TreeSearchInput,
 };
-
-/// Test whether two discard histories compatible with `(pooled_counts, coverage)` could produce
-/// different order- or attribution-dependent restrictions (such as 振听 `in_furiten`,
-/// 漏胡 `missed_win_pass`, or `post_chi_forbidden`).
-///
-/// Returns `true` when pooled discard evidence alone cannot determine those restrictions without
-/// leaking hidden seat attribution or discard order:
-/// - `Coverage::Partial` with any active wait or restriction is always ambiguous.
-/// - If any tile in `waiting_tiles` appears in `pooled_counts` (matching by `base_kind()`), one
-///   compatible history attributes that discard to the acting seat (triggering 振听/漏胡) while
-///   another attributes it to an opponent in a prior turn (no restriction).
-/// - Active discard restrictions can outlive all unclaimed discards.
-pub fn check_pooled_ambiguity(
-    pooled_counts: &TileCounts,
-    coverage: Coverage,
-    waiting_tiles: &[TileKind],
-    own: &SeatRestrictions,
-) -> bool {
-    if own.in_furiten || own.missed_win_pass || own.post_chi_forbidden.is_some() {
-        return true;
-    }
-    if coverage == Coverage::Partial {
-        return !waiting_tiles.is_empty();
-    }
-
-    for &wait in waiting_tiles {
-        let wait_base = wait.base_kind();
-        let present = pooled_counts
-            .iter()
-            .any(|(kind, count)| count > 0 && kind.base_kind() == wait_base);
-        if present {
-            return true;
-        }
-    }
-
-    false
-}
 
 /// Convenience helper checking pooled-discard ambiguity directly on a [`Decision`].
 pub fn check_decision_pooled_ambiguity(decision: &Decision, waiting_tiles: &[TileKind]) -> bool {
@@ -55,32 +19,14 @@ pub fn check_decision_pooled_ambiguity(decision: &Decision, waiting_tiles: &[Til
     )
 }
 
-/// Build a [`PolicyInput`] from `decision` with strict `Pooled` discard isolation.
-///
-/// Guarantees:
-/// - In `DiscardMode::Pooled`, opponent movement logs are always stripped (`WithMoves` narrowed
-///   to `LayoutOnly`; `Hidden` stays `Hidden`) and no per-seat piles or event history are attached.
-/// - When `mode == DiscardMode::Pooled` and `hide_ambiguous_restrictions` is `true`, order- and
-///   attribution-dependent restriction flags (`in_furiten`, `missed_win_pass`, `post_chi_forbidden`)
-///   are masked whenever pooled counts cannot determine them unambiguously, preventing any leak
-///   of 振听 / 漏胡 through flags.
+/// Delegate to [`Decision::policy_input`], which handles all pooled privacy filtering,
+/// including suppression of ambiguous repeated-face JiPingHu wins.
 pub fn build_policy_input(
     decision: &Decision,
     mode: DiscardMode,
     arrangements: ArrangementMode,
-    hide_ambiguous_restrictions: bool,
 ) -> PolicyInput {
-    let mut input = decision.policy_input(mode, arrangements);
-
-    // With no wait list the only ambiguity is an active restriction.
-    // Clearing these unconditionally also covers a fully claimed river.
-    if mode == DiscardMode::Pooled && hide_ambiguous_restrictions {
-        input.own.in_furiten = false;
-        input.own.missed_win_pass = false;
-        input.own.post_chi_forbidden = None;
-    }
-
-    input
+    decision.policy_input(mode, arrangements)
 }
 
 /// Wrap [`Decision::draw_discard_input`].
@@ -100,8 +46,9 @@ mod tests {
         Action, ArrangementView, BranchId, ClaimPriorityConfig, ContinuationMode, DecisionId,
         DecisionKey, DiscardView, GameId, HandId, HandLayout, MovementKind, NativeScore,
         ObligationId, Phase, PublicSeat, RuleFeatures, SeatCount, SeatId, SeatMap,
-        SeatScoringContext, SeatTileId, SeatView, SelfDrawPaymentRule, Suit, TileInventorySpec,
-        TileRef, VisibleDiscard, VisibleLayout, VisibleMovement, VisibleSlot, Wind, WindowId,
+        SeatRestrictions, SeatScoringContext, SeatTileId, SeatView, SelfDrawPaymentRule, Suit,
+        TileCounts, TileInventorySpec, TileRef, VisibleDiscard, VisibleLayout, VisibleMovement,
+        VisibleSlot, Wind, WindowId,
     };
 
     fn sample_decision(
@@ -248,14 +195,8 @@ mod tests {
             &[TileKind::suited(Suit::Tong, 3)]
         ));
 
-        // Building Pooled PolicyInput with hide_ambiguous_restrictions = true strips moves
-        // and masks in_furiten / missed_win_pass.
-        let pooled = build_policy_input(
-            &decision,
-            DiscardMode::Pooled,
-            ArrangementMode::WithMoves,
-            true,
-        );
+        // Pooled input strips moves and masks both restrictions.
+        let pooled = build_policy_input(&decision, DiscardMode::Pooled, ArrangementMode::WithMoves);
         assert!(matches!(
             pooled.discards,
             DiscardView::Pooled {
@@ -275,7 +216,6 @@ mod tests {
             &decision,
             DiscardMode::OrderedBySeat,
             ArrangementMode::WithMoves,
-            true,
         );
         assert!(matches!(
             ordered.others.get(SeatId::SOUTH),
@@ -340,7 +280,7 @@ mod tests {
             })],
         );
         for mode in [DiscardMode::OrderedBySeat, DiscardMode::Pooled] {
-            let policy = build_policy_input(&decision, mode, ArrangementMode::Hidden, true);
+            let policy = build_policy_input(&decision, mode, ArrangementMode::Hidden);
             assert_eq!(policy.table.kong_candidates, [(SeatId::SOUTH, candidates)]);
         }
     }

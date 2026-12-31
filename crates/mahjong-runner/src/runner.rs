@@ -55,7 +55,6 @@ pub enum RequestKind {
     Policy {
         discard_mode: DiscardMode,
         arrangements: ArrangementMode,
-        hide_ambiguous_restrictions: bool,
     },
     DrawDiscard,
     TreeSearch,
@@ -401,13 +400,7 @@ impl Runner {
             RequestKind::Policy {
                 discard_mode,
                 arrangements,
-                hide_ambiguous_restrictions,
-            } => Request::Policy(build_policy_input(
-                &decision,
-                discard_mode,
-                arrangements,
-                hide_ambiguous_restrictions,
-            )),
+            } => Request::Policy(build_policy_input(&decision, discard_mode, arrangements)),
             RequestKind::DrawDiscard => Request::DrawDiscard(build_draw_discard_input(&decision)),
             RequestKind::TreeSearch => Request::TreeSearch(build_tree_search_input(&decision)),
         };
