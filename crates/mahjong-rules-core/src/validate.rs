@@ -4,9 +4,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use mahjong_types::{
-    ActionKind, AmountFormula, ContinuationMode, Effect, Fact, FactVisibility, Hook,
+    ActionKind, AmountFormula, Clause, ContinuationMode, Effect, Fact, FactVisibility, Hook,
     KongPaymentRule, Payer, Predicate, Recipients, ReferenceWinSpec, Rule, RuleError, RuleId,
-    SeatCount, SettlementRule, TileInventorySpec, ViolationPlan, WallProcedure,
+    SeatCount, TileInventorySpec, ViolationPlan, WallProcedure,
 };
 
 use crate::inventory::inventory_len;
@@ -29,25 +29,30 @@ pub fn validate_rules(rules: &[Rule]) -> Result<SeatCount, RuleError> {
 pub fn validate_reference_win(
     spec: &ReferenceWinSpec,
 ) -> Result<mahjong_types::ExactRatio, RuleError> {
-    if spec.reference_native_gain.0 <= 0 || !spec.target_beans.is_positive() {
-        return Err(RuleError::InvalidReferenceWin);
-    }
-    spec.target_beans
-        .checked_div(mahjong_types::ExactRatio::from_int(
-            spec.reference_native_gain.0,
-        ))
-        .map_err(|_| RuleError::InvalidReferenceWin)
+    spec.bean_rate()
 }
 
-/// Validate that `wall_procedure.seat_stacks` (when non-empty) matches both `seat_count`
+/// Validate that `wall_procedure.seat_stacks` matches both `seat_count`
 /// and the expanded tile inventory length.
 pub fn validate_wall_geometry(
     seat_count: SeatCount,
     inventory: &TileInventorySpec,
     wall: &WallProcedure,
 ) -> Result<(), RuleError> {
-    if wall.seat_stacks.is_empty() {
-        return Ok(());
+    let expected_tiles = inventory_len(inventory);
+    if expected_tiles > u16::MAX as usize
+        || wall.seat_stacks.contains(&0)
+        || wall.dead_wall.reserved_tiles as usize > expected_tiles
+        || wall
+            .dead_wall
+            .dora_indicators
+            .checked_add(wall.dead_wall.kan_dora_indicators)
+            .is_none()
+        || (wall.dice.rolls_per_hand > 0 && (wall.dice.sides == 0 || wall.dice.num_dice == 0))
+    {
+        return Err(RuleError::InvalidParameter(
+            "invalid inventory, wall, reserve or dice".into(),
+        ));
     }
     if wall.seat_stacks.len() != seat_count.as_usize() {
         return Err(RuleError::InvalidParameter(format!(
@@ -57,7 +62,6 @@ pub fn validate_wall_geometry(
         )));
     }
     let stack_tiles: usize = wall.seat_stacks.iter().map(|&s| (s as usize) * 2).sum();
-    let expected_tiles = inventory_len(inventory);
     if stack_tiles != expected_tiles {
         return Err(RuleError::InvalidParameter(format!(
             "wall_procedure.seat_stacks total tiles ({stack_tiles}) does not match inventory length ({expected_tiles})"
@@ -95,6 +99,14 @@ fn check_fact_visibility(rules: &[Rule]) -> Result<(), RuleError> {
     for rule in rules {
         for clause in &rule.clauses {
             check_predicate_visibility(&rule.id, clause.hook, &clause.when)?;
+            // Awards and win vetoes participate in eligibility even when attached
+            // to a later hook. Validate that use as well as the declared hook.
+            if matches!(
+                clause.effect,
+                Effect::Award(_) | Effect::DenyWin(_) | Effect::AcceptShape(_)
+            ) {
+                check_predicate_visibility(&rule.id, Hook::CheckWin, &clause.when)?;
+            }
         }
     }
     Ok(())
@@ -116,13 +128,6 @@ fn check_predicate_visibility(
             Ok(())
         }
     }
-}
-
-fn is_action_or_shape_hook(hook: Hook) -> bool {
-    matches!(
-        hook,
-        Hook::Attempt(_) | Hook::Restrict(_) | Hook::CheckShape | Hook::CheckWin
-    )
 }
 
 fn is_offer_context_hook(hook: Hook) -> bool {
@@ -150,12 +155,13 @@ fn is_offer_context_hook(hook: Hook) -> bool {
 
 fn validate_fact_in_hook(rule_id: &RuleId, hook: Hook, fact: &Fact) -> Result<(), RuleError> {
     let vis = fact.visibility();
-    if is_action_or_shape_hook(hook)
-        && matches!(
-            vis,
-            FactVisibility::SettlementOnly | FactVisibility::HiddenWall
-        )
-    {
+    if !matches!(
+        hook,
+        Hook::Settlement | Hook::WinsResolved | Hook::AfterRetirement | Hook::PostWinFlip
+    ) && matches!(
+        vis,
+        FactVisibility::SettlementOnly | FactVisibility::HiddenWall
+    ) {
         return Err(RuleError::HiddenFactInActionHook {
             rule: rule_id.clone(),
             fact: format!("{fact:?}"),
@@ -170,62 +176,77 @@ fn validate_fact_in_hook(rule_id: &RuleId, hook: Hook, fact: &Fact) -> Result<()
     Ok(())
 }
 
+// A conservative proof: alternatives must all be incompatible, whereas one
+// incompatible conjunct suffices. Unknown relationships are not disjoint.
+fn disjoint(a: &Predicate, b: &Predicate) -> bool {
+    use Predicate::*;
+    let incompatible = |left: &Predicate, right: &Predicate| match left {
+        Not(inner) => inner.as_ref() == right,
+        All(parts) => parts.iter().any(|p| disjoint(p, right)),
+        Any(parts) => parts.iter().all(|p| disjoint(p, right)),
+        Fact(f) => {
+            use mahjong_types::Fact::*;
+            let phase = |v: &mahjong_types::Fact| {
+                matches!(
+                    v,
+                    OwnDrawTurn | OwnDiscardTurn | DiscardResponse | RobKongResponse | OpeningPhase
+                )
+            };
+            matches!(right, Fact(g) if f != g && phase(f) && phase(g))
+                || matches!((f, right), (ClosedHand, Fact(OpenHand)))
+                || matches!((f, right), (Declared(x), Fact(NotDeclared(y))) if x == y)
+                || matches!((f, right), (WildcardCountEq(x), Fact(WildcardCountEq(y))) if x != y)
+        }
+        _ => false,
+    };
+    incompatible(a, b) || incompatible(b, a)
+}
+
 fn check_action_clause_disjointness(rules: &[Rule]) -> Result<(), RuleError> {
-    let mut guards_by_hook: BTreeMap<Hook, Vec<&Predicate>> = BTreeMap::new();
-    for rule in rules {
-        for clause in &rule.clauses {
-            if matches!(clause.hook, Hook::Attempt(_) | Hook::Restrict(_)) {
-                guards_by_hook
-                    .entry(clause.hook)
-                    .or_default()
-                    .push(&clause.when);
+    let mut prior: BTreeMap<Hook, Vec<&Clause>> = BTreeMap::new();
+    for clause in rules.iter().flat_map(|rule| &rule.clauses) {
+        let hook = clause.hook;
+        if !matches!(hook, Hook::Attempt(_) | Hook::Restrict(_))
+            || !matches!(
+                clause.effect,
+                Effect::Legal | Effect::Impossible(_) | Effect::Punish(_)
+            )
+        {
+            continue;
+        }
+        let guards = prior.entry(hook).or_default();
+        for other in guards.iter() {
+            let conflict = match (&clause.when, &other.when) {
+                (Predicate::Otherwise, Predicate::Otherwise) => true,
+                (Predicate::Otherwise, _) | (_, Predicate::Otherwise) => false,
+                _ if matches!(hook, Hook::Restrict(_))
+                    && (clause.effect == Effect::Legal || other.effect == Effect::Legal) =>
+                {
+                    false
+                }
+                // Two independent prohibitions agree on the outcome. The
+                // classifier reports their lowest rule ID in either file order.
+                _ if matches!(hook, Hook::Restrict(_))
+                    && matches!(
+                        (&clause.effect, &other.effect),
+                        (
+                            Effect::Impossible(mahjong_types::BlockReason::RestrictedBy(_)),
+                            Effect::Impossible(mahjong_types::BlockReason::RestrictedBy(_))
+                        )
+                    ) =>
+                {
+                    false
+                }
+                (a, b) => a == b || (clause.effect != other.effect && !disjoint(a, b)),
+            };
+            if conflict {
+                return Err(RuleError::ConflictingEffect(format!(
+                    "overlapping rulings on {hook:?}"
+                )));
             }
         }
+        guards.push(clause);
     }
-
-    for (hook, guards) in guards_by_hook {
-        let mut otherwise_count = 0usize;
-        let mut always_count = 0usize;
-        let mut non_otherwise_count = 0usize;
-        let mut seen_guards: BTreeSet<&Predicate> = BTreeSet::new();
-
-        for guard in guards {
-            match guard {
-                Predicate::Otherwise => {
-                    otherwise_count += 1;
-                    if otherwise_count > 1 {
-                        return Err(RuleError::ConflictingEffect(format!(
-                            "multiple Otherwise fallback clauses on {hook:?}"
-                        )));
-                    }
-                }
-                Predicate::Always => {
-                    always_count += 1;
-                    non_otherwise_count += 1;
-                    if always_count > 1 {
-                        return Err(RuleError::ConflictingEffect(format!(
-                            "multiple unconditional Always clauses on {hook:?}"
-                        )));
-                    }
-                }
-                other => {
-                    non_otherwise_count += 1;
-                    if !seen_guards.insert(other) {
-                        return Err(RuleError::ConflictingEffect(format!(
-                            "duplicate identical guard on {hook:?}: {other:?}"
-                        )));
-                    }
-                }
-            }
-        }
-
-        if always_count > 0 && non_otherwise_count > 1 {
-            return Err(RuleError::ConflictingEffect(format!(
-                "unconditional Always clause overlaps with guarded clause on {hook:?}"
-            )));
-        }
-    }
-
     Ok(())
 }
 
@@ -276,12 +297,10 @@ fn check_competing_kong_policies(rules: &[Rule]) -> Result<(), RuleError> {
     for rule in rules {
         for clause in &rule.clauses {
             match &clause.effect {
-                Effect::AdjustKong(KongPaymentRule::TransferToWinners)
-                | Effect::ConfigureSettlement(SettlementRule::HuJiaoZhuanYi) => {
+                Effect::AdjustKong(KongPaymentRule::TransferToWinners) => {
                     has_transfer = true;
                 }
-                Effect::AdjustKong(KongPaymentRule::CancelOnGangShangPao)
-                | Effect::ConfigureSettlement(SettlementRule::CancelGangOnGangShangPao) => {
+                Effect::AdjustKong(KongPaymentRule::CancelOnGangShangPao) => {
                     has_cancel = true;
                 }
                 _ => {}
@@ -302,6 +321,13 @@ fn check_violation_plans(rules: &[Rule], seat_count: SeatCount) -> Result<(), Ru
     for rule in rules {
         for clause in &rule.clauses {
             if let Effect::Punish(plan) = &clause.effect {
+                if matches!(
+                    clause.hook,
+                    Hook::ObligationExpired | Hook::Attempt(ActionKind::EndTurn)
+                ) && plan.penalty.recipients == Recipients::Winners
+                {
+                    return Err(RuleError::IncompleteViolationPlan(rule.id.clone()));
+                }
                 validate_violation_plan(&rule.id, plan, seat_count)?;
             }
         }

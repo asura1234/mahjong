@@ -6,7 +6,14 @@ use mahjong_types::{
 
 /// Expand a declarative [`TileInventorySpec`] into a deterministic, ordered list of
 /// `(PhysicalTileId, TileKind)` pairs with sequential IDs `0..n`.
+///
+/// # Panics
+/// If the inventory exceeds the wall cursor capacity. Resolution rejects such inventories.
 pub fn expand_inventory(spec: &TileInventorySpec) -> Vec<(PhysicalTileId, TileKind)> {
+    assert!(
+        inventory_len(spec) <= u16::MAX as usize,
+        "inventory exceeds wall capacity"
+    );
     let mut kinds: Vec<TileKind> = Vec::new();
 
     match spec {
@@ -83,7 +90,12 @@ pub fn expand_inventory(spec: &TileInventorySpec) -> Vec<(PhysicalTileId, TileKi
     kinds
         .into_iter()
         .enumerate()
-        .map(|(idx, kind)| (PhysicalTileId(idx as u16), kind))
+        .map(|(idx, kind)| {
+            (
+                PhysicalTileId(u16::try_from(idx).expect("checked inventory size")),
+                kind,
+            )
+        })
         .collect()
 }
 

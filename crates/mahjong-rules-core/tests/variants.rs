@@ -23,6 +23,7 @@ fn fixture() -> (ResolvedRuleset, WinInput) {
         ],
     };
     let r = Ruleset {
+        edition_status: mahjong_types::EditionStatus::Provisional,
         id: "practice".into(),
         name: "Practice".into(),
         version: "1".into(),
@@ -46,6 +47,16 @@ fn fixture() -> (ResolvedRuleset, WinInput) {
             from: SeatId(1),
         },
         context: ScoringContext {
+            ippatsu_eligible: false,
+            dealer_opening_hand: false,
+            first_uninterrupted_draw: false,
+            direct_kong_supplier: None,
+            visible_copies_of_winning_tile: 0,
+            wait_count: 0,
+            nine_gates_true_wait: false,
+            drawable_tiles_remaining: None,
+            dealer_streak: 0,
+            honba: 0,
             winner: SeatId(0),
             dealer: SeatId(2),
             active_seats: SeatCount::Four.seats().collect(),
@@ -99,6 +110,7 @@ fn exclusions_follow_the_best_decomposition() {
     r.scoring.patterns.reverse();
     assert_eq!(r.score_win(&i).unwrap(), score);
     r.scoring.max_fan = Some(3);
+    assert_eq!(r.score_win(&i).unwrap().native_gain, NativeAmount(8));
     r.scoring.max_native = Some(6);
     assert_eq!(r.score_win(&i).unwrap().native_gain, NativeAmount(6));
 }
@@ -144,6 +156,7 @@ fn declarations_gate_wins_only_where_required() {
             exposes_hand: false,
             locks_hand: true,
             refund_deposit_on_ron: false,
+            first_declarer_draw_fee: Default::default(),
         });
         r.rules[0].clauses.push(Clause {
             hook: Hook::CheckWin,
@@ -154,15 +167,22 @@ fn declarations_gate_wins_only_where_required() {
         i.context.declared.push(kind);
         assert!(r.score_win(&i).is_ok());
         if kind == DeclarationKind::Riichi {
+            // Move one of each 123 into a chi, leaving 123 456 456 77.
+            for index in [4, 2, 0] {
+                i.hand.concealed.remove(index);
+            }
             i.hand.melds.push(Meld {
                 id: MeldId(0),
                 kind: MeldKind::Chi,
                 tiles: [1, 2, 3].map(|n| TileKind::suited(Suit::Wan, n)).into(),
-                claimed_tile: None,
-                from: Some(SeatId(2)),
+                claimed_tile: Some(TileKind::suited(Suit::Wan, 3)),
+                from: Some(SeatId(3)),
                 concealed: false,
             });
-            assert_eq!(r.score_win(&i), Err(ScoreError::IneligibleWin))
+            r.scoring.patterns.push(fan("riichi", 1, &[]));
+            assert_eq!(r.score_win(&i), Err(ScoreError::IneligibleWin));
+            r.actions.declarations[0].requires_closed = false;
+            assert_eq!(r.score_win(&i).unwrap().native_gain, NativeAmount(1000));
         }
     }
 }
@@ -191,7 +211,9 @@ fn dealer_and_bonus_payments() {
             exclude_chicken_hand: false,
         },
     ];
-    assert_eq!(r.score_win(&i).unwrap().native_gain, NativeAmount(12));
+    // The animal pair is already settled at exposure. Only the flower
+    // increases this win, to two per opponent.
+    assert_eq!(r.score_win(&i).unwrap().native_gain, NativeAmount(6));
     assert!(compute_win_transfers(&r, &i, &score).is_empty());
     r.payments.settlement_rules.clear();
     r.payments.self_draw = SelfDrawPaymentRule::AllActiveAddBase(NativeAmount(2));
@@ -210,12 +232,19 @@ fn flips_use_winner_and_physical_faces() {
         native_per_chicken: NativeAmount(1),
     }];
     assert_eq!(r.score_win(&i).unwrap().native_gain, NativeAmount(5));
+    let mut wild = i.clone();
+    let red = TileKind::Dragon(Dragon::Red);
+    wild.context.wildcards.push(red);
+    // The wildcard replaces a four. Only one four and two sixes are physical.
+    wild.hand.concealed[6] = red;
+    assert_eq!(r.score_win(&wild).unwrap().native_gain, NativeAmount(4));
     r.payments.settlement_rules = vec![SettlementRule::ZhuaNiao {
         count: 1,
         native_per_bird: NativeAmount(2),
     }];
     assert_eq!(r.score_win(&i).unwrap().native_gain, NativeAmount(3));
     r.payments.settlement_rules = vec![SettlementRule::MaMultiplier {
+        multiply_kongs: false,
         count: 1,
         from_tail: false,
     }];
@@ -223,6 +252,7 @@ fn flips_use_winner_and_physical_faces() {
     i.context.dealer = i.context.winner;
     assert_eq!(r.score_win(&i).unwrap().native_gain, NativeAmount(2));
     r.payments.settlement_rules = vec![SettlementRule::ChongGuan {
+        basis: mahjong_types::ChongGuanBasis::WinShare,
         threshold: 1,
         multiplier: ExactRatio::from_int(3),
     }];

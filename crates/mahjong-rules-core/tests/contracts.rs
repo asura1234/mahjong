@@ -25,6 +25,7 @@ fn rule(id: &str, effects: Vec<Effect>) -> Rule {
 }
 fn base() -> Ruleset {
     Ruleset {
+        edition_status: mahjong_types::EditionStatus::Provisional,
         id: "example".into(),
         version: "1".into(),
         name: "Example".into(),
@@ -63,6 +64,16 @@ fn hand(mut tiles: Vec<TileKind>) -> WinInput {
             discard: EventId(1),
         },
         context: ScoringContext {
+            ippatsu_eligible: false,
+            dealer_opening_hand: false,
+            first_uninterrupted_draw: false,
+            direct_kong_supplier: None,
+            visible_copies_of_winning_tile: 0,
+            wait_count: 0,
+            nine_gates_true_wait: false,
+            drawable_tiles_remaining: None,
+            dealer_streak: 0,
+            honba: 0,
             winner: SeatId(0),
             dealer: SeatId(3),
             active_seats: SeatCount::Four.seats().collect(),
@@ -178,7 +189,7 @@ fn invalid_rule_combinations() {
         "second",
         vec![
             Effect::AdjustKong(KongPaymentRule::TransferToWinners),
-            Effect::ConfigureSettlement(SettlementRule::CancelGangOnGangShangPao),
+            Effect::AdjustKong(KongPaymentRule::CancelOnGangShangPao),
         ],
     );
     assert!(matches!(r.resolve(&[]), Err(ConflictingEffect(_))));
@@ -379,7 +390,7 @@ fn waits_and_stock() {
 fn sichuan_examples() {
     let mut r = resolved();
     r.setup.require_missing_suit = true;
-    r.payments.self_draw = SelfDrawPaymentRule::AllActiveAddFan(1);
+    r.payments.self_draw = SelfDrawPaymentRule::AllActiveAddBase(NativeAmount(1));
     award(&mut r, "gen", AwardValue::Fan(1), false);
     award(&mut r, "zi_mo", AwardValue::Fan(1), false);
     award(&mut r, "dui_dui_hu", AwardValue::Fan(1), true);
@@ -394,6 +405,8 @@ fn sichuan_examples() {
     i.context.missing_suit = Some(Suit::Tiao);
     i.source = draw();
     check(&r, &i, 900, &[ExactRatio::from_int(300); 3]);
+    r.payments.self_draw = SelfDrawPaymentRule::AllActiveAddFan(1);
+    check(&r, &i, 1200, &[ExactRatio::from_int(400); 3]);
     i.context.missing_suit = Some(Suit::Wan);
     assert_eq!(r.score_win(&i), Err(ScoreError::IneligibleWin));
 }
@@ -490,6 +503,7 @@ fn riichi_adds_ura_and_red_only_after_a_qualifying_yaku() {
         exposes_hand: false,
         locks_hand: true,
         refund_deposit_on_ron: true,
+        first_declarer_draw_fee: Default::default(),
     });
     for name in ["riichi", "aka_dora", "ura_dora", "dora"] {
         award(&mut r, name, AwardValue::Fan(1), name == "riichi")
@@ -542,12 +556,15 @@ fn a_declared_kong_consumes_one_set_and_four_copies() {
         from: None,
         concealed: true,
     };
-    let t = tiles("123", "345", "6785");
-    let melds = &[m];
+    let t = tiles("123", "345", "7855");
+    let melds = &mut [m];
     assert!(is_closed_hand(melds));
     assert_eq!(count_roots(&t, melds), 1);
     assert_eq!(shanten(&r, &t, melds, None), 0);
     let wins = winning_tiles(&r, &t, melds, &[], None, None);
-    assert!(!wins.contains(&w));
-    assert!(wins.contains(&TileKind::suited(Suit::Tiao, 5)));
+    let six = TileKind::suited(Suit::Tiao, 6);
+    let nine = TileKind::suited(Suit::Tiao, 9);
+    assert_eq!(wins, [six, nine]);
+    melds[0].tiles = vec![six; 4];
+    assert_eq!(winning_tiles(&r, &t, melds, &[], None, None), [nine]);
 }

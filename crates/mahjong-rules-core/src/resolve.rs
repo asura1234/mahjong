@@ -5,10 +5,10 @@ use std::collections::BTreeSet;
 use mahjong_types::{
     ActionKind, ActionRules, BlockReason, ChangePolicy, ClaimPriorityConfig, ClaimTimingConfig,
     ContinuationMode, DeclarationKind, DiceSpec, DrawWalkDirection, Effect, EndRules, ExchangeSpec,
-    Fact, Hook, LastTileFlowerPolicy, NativeAmount, OpeningFlowerPolicy, PaymentRules, Predicate,
-    ReferenceWinSpec, ReplacementOrigin, ResolvedRuleset, Rule, RuleChange, RuleError, Ruleset,
-    Ruling, ScoringRules, SelfDrawPaymentRule, SetupRules, StackReadOrder, TileInventorySpec,
-    WallBreakPolicy, WallProcedure, WinRules,
+    Fact, HandPattern, Hook, LastTileFlowerPolicy, NativeAmount, OpeningFlowerPolicy, PaymentRules,
+    Predicate, ReferenceWinSpec, ReplacementOrigin, ResolvedRuleset, Rule, RuleChange, RuleError,
+    Ruleset, Ruling, ScoringRules, SelfDrawPaymentRule, SetupRules, StackReadOrder,
+    TileInventorySpec, WallBreakPolicy, WallProcedure, WinRules,
 };
 
 use crate::validate::{validate_reference_win, validate_rules, validate_wall_geometry};
@@ -50,7 +50,19 @@ pub fn resolve_ruleset(
 
         let allowed = match &ruleset.allowed_changes {
             ChangePolicy::Locked => false,
-            ChangePolicy::AllowRules(ids) => ids.contains(target_id),
+            ChangePolicy::AllowRules(ids) => {
+                let owns_rate = |rule: &Rule| {
+                    rule.clauses
+                        .iter()
+                        .any(|c| matches!(c.effect, Effect::ConfigureReferenceWin(_)))
+                };
+                ids.contains(target_id)
+                    && (!matches!(change, RuleChange::Set(rule) if owns_rate(rule))
+                        || ruleset
+                            .rules
+                            .iter()
+                            .any(|r| r.id == *target_id && owns_rate(r)))
+            }
             ChangePolicy::AllowAny => true,
         };
         if !allowed {
@@ -90,7 +102,6 @@ pub fn resolve_ruleset(
     let mut accepted_shapes = Vec::new();
     let mut min_score_points: i128 = 0;
     let mut min_score_excludes_bonus = false;
-    let mut require_qualifying_pattern = false;
     let mut allow_opening_win = false;
     let mut allow_flower_win = false;
 
@@ -180,9 +191,6 @@ pub fn resolve_ruleset(
                 } => {
                     min_score_points = *points;
                     min_score_excludes_bonus = *excludes_bonus;
-                    if *points > 0 {
-                        require_qualifying_pattern = true;
-                    }
                 }
                 Effect::SetCap {
                     max_fan: mf,
@@ -228,7 +236,11 @@ pub fn resolve_ruleset(
                     self_draw = *sdp;
                 }
                 Effect::ConfigureReferenceWin(rw) => {
-                    reference_win = Some(rw.clone());
+                    if reference_win.replace(rw.clone()).is_some() {
+                        return Err(RuleError::ConflictingEffect(
+                            "multiple reference wins".into(),
+                        ));
+                    }
                 }
                 Effect::ConfigureContinuation(mode) => {
                     continuation = Some(*mode);
@@ -243,14 +255,38 @@ pub fn resolve_ruleset(
         }
     }
 
-    let wall_procedure = explicit_wall_procedure
-        .unwrap_or_else(|| default_wall_procedure(seat_count, &tile_inventory));
+    let wall_procedure = match explicit_wall_procedure {
+        Some(wall) => wall,
+        None => default_wall_procedure(seat_count, &tile_inventory)?,
+    };
     validate_wall_geometry(seat_count, &tile_inventory, &wall_procedure)?;
+
+    let live =
+        crate::inventory_len(&tile_inventory) - wall_procedure.dead_wall.reserved_tiles as usize;
+    if live <= seat_count.as_usize() * starting_hand_size as usize {
+        return Err(RuleError::InvalidParameter(
+            "insufficient live tiles for the opening deal".into(),
+        ));
+    }
 
     let reference_win = reference_win
         .unwrap_or_else(|| ReferenceWinSpec::standard("default baseline win", NativeAmount(1)));
     let reference_rate = validate_reference_win(&reference_win)?;
 
+    if continuation.is_none()
+        && ruleset.rules.iter().flat_map(|r| &r.clauses).any(|c| {
+            matches!(
+                c.effect,
+                Effect::ConfigureContinuation(
+                    ContinuationMode::XueLiuChengHe { .. } | ContinuationMode::XueZhanDaoDi { .. }
+                )
+            )
+        })
+    {
+        return Err(RuleError::InvalidParameter(
+            "missing replacement continuation".into(),
+        ));
+    }
     let resolved_continuation = match continuation {
         Some(mode) => mode,
         None if saw_retire => ContinuationMode::XueZhanDaoDi {
@@ -295,7 +331,7 @@ pub fn resolve_ruleset(
             accepted_shapes,
             min_score_points,
             min_score_excludes_bonus,
-            require_qualifying_pattern,
+            require_qualifying_pattern: min_score_points > 0,
             allow_opening_win,
             allow_flower_win,
         },
@@ -315,71 +351,82 @@ pub fn resolve_ruleset(
             continuation: resolved_continuation,
         },
         reference_rate,
-        provisional: false,
+        provisional: ruleset.edition_status == mahjong_types::EditionStatus::Provisional,
         edition_note: String::new(),
     })
 }
 
-/// Evaluate a [`Predicate`] against a caller-supplied fact evaluator.
+/// Evaluate a fact-only query. Without a hand no pattern is matched.
 pub fn eval_predicate(predicate: &Predicate, eval_fact: &impl Fn(&Fact) -> bool) -> bool {
+    eval_predicate_with_patterns(predicate, eval_fact, &|_| false)
+}
+
+/// Evaluate compound predicates with a matcher for the current hand.
+pub fn eval_predicate_with_patterns(
+    predicate: &Predicate,
+    eval_fact: &impl Fn(&Fact) -> bool,
+    matches: &impl Fn(&HandPattern) -> bool,
+) -> bool {
+    let eval = |p: &Predicate| eval_predicate_with_patterns(p, eval_fact, matches);
     match predicate {
         Predicate::Always => true,
         Predicate::Otherwise => false,
         Predicate::Fact(fact) => eval_fact(fact),
-        Predicate::Matches(_) => true,
-        Predicate::Not(inner) => !eval_predicate(inner, eval_fact),
-        Predicate::All(preds) => preds.iter().all(|p| eval_predicate(p, eval_fact)),
-        Predicate::Any(preds) => preds.iter().any(|p| eval_predicate(p, eval_fact)),
+        Predicate::Matches(pattern) => matches(pattern),
+        Predicate::Not(inner) => !eval(inner),
+        Predicate::All(preds) => preds.iter().all(eval),
+        Predicate::Any(preds) => preds.iter().any(eval),
     }
 }
 
-/// Classify an attempted [`ActionKind`] against the resolved ruleset's `Hook::Attempt` and
-/// `Hook::Restrict` clauses without mutating any game state.
+/// Classify an attempt with facts alone. Use [`classify_attempt_with_patterns`]
+/// for decisions with a hand.
 pub fn classify_attempt(
     ruleset: &ResolvedRuleset,
     action: ActionKind,
     eval_fact: impl Fn(&Fact) -> bool,
 ) -> Ruling {
-    let mut attempt_ruling: Option<Ruling> = None;
-    let mut fallback_ruling: Option<Ruling> = None;
+    classify_attempt_with_patterns(ruleset, action, eval_fact, |_| false)
+}
 
-    for rule in &ruleset.rules {
-        for clause in &rule.clauses {
-            if clause.hook == Hook::Attempt(action) {
-                if clause.when == Predicate::Otherwise {
-                    fallback_ruling = effect_to_ruling(&clause.effect);
-                } else if eval_predicate(&clause.when, &eval_fact) {
-                    attempt_ruling = effect_to_ruling(&clause.effect);
+pub fn classify_attempt_with_patterns(
+    ruleset: &ResolvedRuleset,
+    action: ActionKind,
+    eval_fact: impl Fn(&Fact) -> bool,
+    matches: impl Fn(&HandPattern) -> bool,
+) -> Ruling {
+    let classify = |hook| {
+        let mut fallback = None;
+        let mut matched = None;
+        for c in ruleset
+            .rules
+            .iter()
+            .flat_map(|r| &r.clauses)
+            .filter(|c| c.hook == hook)
+        {
+            let Some(ruling) = effect_to_ruling(&c.effect) else {
+                continue;
+            };
+            if c.when == Predicate::Otherwise {
+                fallback = Some(ruling);
+            } else if eval_predicate_with_patterns(&c.when, &eval_fact, &matches) {
+                // A Legal restriction is neutral, but counts as a match for Otherwise.
+                match (&matched, &ruling) {
+                    (Some(_), Ruling::Legal) => (),
+                    (
+                        Some(Ruling::Impossible(BlockReason::RestrictedBy(a))),
+                        Ruling::Impossible(BlockReason::RestrictedBy(b)),
+                    ) if a <= b => (),
+                    _ => matched = Some(ruling),
                 }
             }
         }
+        matched.or(fallback)
+    };
+    match classify(Hook::Attempt(action)) {
+        Some(Ruling::Legal) => classify(Hook::Restrict(action)).unwrap_or(Ruling::Legal),
+        other => other.unwrap_or(Ruling::Impossible(BlockReason::UnsupportedAction)),
     }
-
-    let base_ruling = attempt_ruling
-        .or(fallback_ruling)
-        .unwrap_or(Ruling::Impossible(BlockReason::UnsupportedAction));
-
-    // Only apply Restrict clauses if the base attempt would otherwise be Legal.
-    if base_ruling != Ruling::Legal {
-        return base_ruling;
-    }
-
-    let mut restrict_fallback: Option<Ruling> = None;
-    for rule in &ruleset.rules {
-        for clause in &rule.clauses {
-            if clause.hook == Hook::Restrict(action) {
-                if clause.when == Predicate::Otherwise {
-                    restrict_fallback = effect_to_ruling(&clause.effect);
-                } else if eval_predicate(&clause.when, &eval_fact) {
-                    if let Some(ruling) = effect_to_ruling(&clause.effect) {
-                        return ruling;
-                    }
-                }
-            }
-        }
-    }
-
-    restrict_fallback.unwrap_or(Ruling::Legal)
 }
 
 fn effect_to_ruling(effect: &Effect) -> Option<Ruling> {
@@ -394,8 +441,14 @@ fn effect_to_ruling(effect: &Effect) -> Option<Ruling> {
 fn default_wall_procedure(
     seat_count: mahjong_types::SeatCount,
     inventory: &TileInventorySpec,
-) -> WallProcedure {
-    match (seat_count, inventory) {
+) -> Result<WallProcedure, RuleError> {
+    let seats = seat_count.as_usize();
+    let stacks = crate::inventory_len(inventory) / 2;
+    let side = |i| {
+        u8::try_from(stacks / seats + usize::from(i < stacks % seats))
+            .map_err(|_| RuleError::InvalidParameter("wall side exceeds stack capacity".into()))
+    };
+    Ok(match (seat_count, inventory) {
         (mahjong_types::SeatCount::Four, TileInventorySpec::Standard108) => {
             WallProcedure::sichuan_practice()
         }
@@ -408,8 +461,13 @@ fn default_wall_procedure(
         (mahjong_types::SeatCount::Four, TileInventorySpec::Standard144) => {
             WallProcedure::standard_144()
         }
+        (mahjong_types::SeatCount::Three, TileInventorySpec::Sanma108) => WallProcedure {
+            seat_stacks: vec![18; 3],
+            ..WallProcedure::riichi_wrc_136()
+        },
         _ => WallProcedure {
-            seat_stacks: Vec::new(),
+            deal_order: Default::default(),
+            seat_stacks: (0..seats).map(side).collect::<Result<_, _>>()?,
             dice: DiceSpec {
                 num_dice: 2,
                 sides: 6,
@@ -427,5 +485,5 @@ fn default_wall_procedure(
             last_tile_flower_policy: LastTileFlowerPolicy::ExhaustImmediately,
             reveal_wall_break_seed_in_full_record: true,
         },
-    }
+    })
 }

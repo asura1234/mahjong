@@ -1,4 +1,3 @@
-use super::patterns::flower_number;
 use super::*;
 use SelfDrawPaymentRule::*;
 use SettlementRule::*;
@@ -14,11 +13,20 @@ fn hits(t: TileKind, c: &ScoringContext, seat: SeatId) -> bool {
         TileKind::Suited { rank, .. } => rank,
         TileKind::Wind(w) => w as u8 + 1,
         TileKind::Dragon(d) => d as u8 + 5,
-        _ => flower_number(t).unwrap_or(0),
+        TileKind::Flower(f) => patterns::standard_flower_number(f).unwrap_or(0),
+        _ => 0,
     };
     rank > 0
         && (rank - 1) % c.starting_seat_count.as_u8()
             == seat.offset_from(c.dealer, c.starting_seat_count)
+}
+/// Shared by the hand quote and retained kong receipts.
+pub fn horse_hits(c: &ScoringContext, count: u8) -> i128 {
+    c.post_win_flips
+        .iter()
+        .take(count as usize)
+        .filter(|&&v| hits(v, c, c.winner))
+        .count() as i128
 }
 impl Interpretation<'_> {
     fn fu(&self, pinfu: bool) -> i128 {
@@ -115,10 +123,6 @@ impl Interpretation<'_> {
                         scale = scale.checked_mul(m).ok()?
                     }
                 }
-                Some(AwardValue::FixedBeans(beans)) => {
-                    points =
-                        points.checked_add(integral(beans.checked_div(r.reference_rate).ok()?)?)?
-                }
                 _ if a.pattern.as_str() == "shu_kan" => after_cap += a.points,
                 _ => points = points.checked_add(a.points)?,
             }
@@ -134,11 +138,7 @@ impl Interpretation<'_> {
         if self.riichi() {
             return Some(self.riichi_base(awards, fan + u32::try_from(bonus).ok()?));
         }
-        let is_sichuan = r.setup.require_missing_suit
-            && r.scoring
-                .patterns
-                .iter()
-                .any(|a| a.pattern.as_str() == "gen");
+        let is_sichuan = self.sichuan();
         if is_sichuan {
             // The practice tariff caps shape and roots before circumstance doubles.
             let base = awards
@@ -155,7 +155,10 @@ impl Interpretation<'_> {
             let events = u32::from(has("hai_di"))
                 + u32::from(has("qiang_gang_hu") || has("gang_shang_pao"))
                 + 2 * u32::from(has("gang_shang_hua"));
-            fan = (base + extras).min(3) + events;
+            fan = base
+                .checked_add(extras)?
+                .min(r.scoring.max_fan.unwrap_or(u32::MAX))
+                .checked_add(events)?;
         }
         if matches!(
             r.setup.tile_inventory,
@@ -166,12 +169,14 @@ impl Interpretation<'_> {
         }
         if self.draw() {
             if let AllActiveAddFan(extra) = r.payments.self_draw {
-                if !is_sichuan && !has("zi_mo") {
+                if is_sichuan || !has("zi_mo") {
                     fan = fan.checked_add(extra)?
                 }
             }
         }
-        fan = fan.min(r.scoring.max_fan.unwrap_or(u32::MAX));
+        if !is_sichuan {
+            fan = fan.min(r.scoring.max_fan.unwrap_or(u32::MAX));
+        }
         for rule in &r.payments.settlement_rules {
             match rule {
                 JiPingHuCap { max_fan } if !awards.iter().any(|a| a.fan > *max_fan) => {
@@ -181,7 +186,10 @@ impl Interpretation<'_> {
                     native_per_flower,
                     exclude_chicken_hand,
                 } => {
-                    bonus = if *exclude_chicken_hand && has("ji_hu") {
+                    // A robbed promoter covers hand shares only.
+                    bonus = if matches!(self.input.source, WinSource::RobKong { .. })
+                        || *exclude_chicken_hand && has("ji_hu")
+                    {
                         0
                     } else {
                         self.input.hand.flowers.len() as i128 * native_per_flower.0
@@ -212,9 +220,23 @@ impl Interpretation<'_> {
                 .context
                 .post_win_flips
                 .iter()
-                .map(|v| self.all.iter().filter(|t| **t == v.base_kind()).count() as i128)
+                .map(|v| {
+                    self.physical
+                        .iter()
+                        .filter(|t| **t == v.base_kind())
+                        .count() as i128
+                })
                 .sum();
-            fan as i128 + flips
+            let rate = r
+                .payments
+                .settlement_rules
+                .iter()
+                .find_map(|rule| match rule {
+                    DazhongJj(spec) => Some(spec.native_per_match.0),
+                    _ => None,
+                })
+                .unwrap_or(1);
+            i128::from(fan).checked_add(flips.checked_mul(rate)?)?
         } else if has("jiang_jiang_hu")
             || r.scoring
                 .patterns
@@ -271,7 +293,6 @@ impl Interpretation<'_> {
                 {
                     n.0
                 }
-                AllActiveAddFan(n) if is_sichuan => i128::from(n),
                 _ => 0,
             }
         }
@@ -290,24 +311,103 @@ impl Interpretation<'_> {
     pub(super) fn price(&self, awards: &[PatternAward]) -> Option<Vec<Transfer>> {
         let r = self.r;
         let c = &self.input.context;
-        let h = &self.input.hand;
         let from = supplier(self.input);
         let rob = matches!(self.input.source, WinSource::RobKong { .. });
         let share = self.share(awards)?;
-        let profile = |name: &str| {
-            r.scoring
-                .patterns
-                .iter()
-                .any(|s| s.pattern.as_str() == name)
+        // A liability override changes the payers, never the winning source.
+        let rules = &r.payments.settlement_rules;
+        let all_shares = c.active_seats.len() as u8 - 1;
+        let robbery = rules.iter().find_map(|rule| match rule {
+            RobbedAddedKong(payment) if rob => Some(*payment),
+            _ => None,
+        });
+        let liability = if self.kong_draw() {
+            rules.iter().find_map(|rule| match rule {
+                DirectKongWin(policy) => Some((
+                    c.direct_kong_supplier?,
+                    match policy {
+                        DirectKongLiability::SupplierOneShare => 1,
+                        DirectKongLiability::SupplierAllShares => all_shares,
+                    },
+                    0,
+                )),
+                _ => None,
+            })
+        } else if let Some(RobbedKongPayment::PromoterAllShares) = robbery {
+            Some((from?, all_shares, 0))
+        } else if let Some(RobbedKongPayment::Split {
+            promoter,
+            each_other,
+        }) = robbery
+        {
+            Some((from?, promoter, each_other))
+        } else {
+            rules.iter().find_map(|rule| match rule {
+                LateDiscardLiability {
+                    max_drawable_tiles,
+                    supplier_shares,
+                } if c.drawable_tiles_remaining? <= *max_drawable_tiles => {
+                    Some((from?, *supplier_shares, 0))
+                }
+                _ => None,
+            })
         };
         let mut result = vec![];
+        let mut flower_share = 0;
+        if rob {
+            for rule in rules {
+                if let FlowerBonus {
+                    native_per_flower,
+                    exclude_chicken_hand,
+                } = rule
+                {
+                    if !exclude_chicken_hand
+                        || !awards.iter().any(|a| a.pattern.as_str() == "ji_hu")
+                    {
+                        flower_share = native_per_flower
+                            .0
+                            .checked_mul(self.input.hand.flowers.len() as i128)?;
+                    }
+                }
+            }
+            for rule in rules {
+                if let MaMultiplier { count, .. } = rule {
+                    flower_share = flower_share.checked_mul(1 + horse_hits(c, *count))?;
+                }
+            }
+        }
         for &seat in &c.active_seats {
             if seat == c.winner {
                 continue;
             }
+            if flower_share > 0 {
+                let native = ExactRatio::from_int(flower_share);
+                result.push(Transfer {
+                    kong_event_id: None,
+                    from: Account::Seat(seat),
+                    to: Account::Seat(c.winner),
+                    reason: PaymentReason::FlowerBonus,
+                    native,
+                    beans: r.native_to_beans(native),
+                });
+            }
             let dealer = seat == c.dealer || c.winner == c.dealer;
             let pays = from.is_none_or(|s| s == seat);
-            let mut amount = if let McrStandard { base_per_seat } = r.payments.self_draw {
+            let shares = liability.map(
+                |(supplier, primary, others)| {
+                    if seat == supplier {
+                        primary
+                    } else {
+                        others
+                    }
+                },
+            );
+            if shares == Some(0) {
+                continue;
+            }
+            let mut amount = if shares.is_some() {
+                share
+            } else if let McrStandard { base_per_seat } = r.payments.self_draw {
                 base_per_seat.0 + if pays { share } else { 0 }
             } else if self.riichi() {
                 let units = if !pays {
@@ -327,34 +427,37 @@ impl Interpretation<'_> {
             } else if matches!(
                 r.setup.tile_inventory,
                 TileInventorySpec::Malaysian3p84 | TileInventorySpec::Vietnamese160
-            ) || profile("shi_san_lan")
+            ) || self.has_pattern("shi_san_lan")
             {
                 share
-                    * if rob && pays {
+                    * if rob && robbery.is_none() && self.has_pattern("shi_san_lan") && pays {
                         4
                     } else if pays {
                         2
                     } else {
                         1
                     }
-            } else if profile("fuzhou_base") {
+            } else if self.has_pattern("fuzhou_base") {
                 share
             } else if !pays {
                 0
-            } else if profile("xiao_hua_hu") {
+            } else if self.has_pattern("xiao_hua_hu") {
                 share
-                    * if rob {
+                    * if rob && robbery.is_none() {
                         3
                     } else if from.is_some() {
                         2
                     } else {
                         1
                     }
-            } else if profile("di") && dealer {
+            } else if self.has_pattern("di") && dealer {
                 share + 10
-            } else if profile("jiang_jiang_hu") && dealer {
+            } else if self.has_pattern("jiang_jiang_hu") && dealer {
                 share + 1
-            } else if from.is_none() && r.payments.self_draw == AllActiveDealerDouble && dealer {
+            } else if from.is_none()
+                && r.payments.self_draw == AllActiveDealerDouble
+                && seat == c.dealer
+            {
                 share * 2
             } else if from.is_none() && r.payments.self_draw == DiscarderOnly {
                 return None;
@@ -363,18 +466,11 @@ impl Interpretation<'_> {
             };
             for rule in &r.payments.settlement_rules {
                 match rule {
-                    AnimalPairBonus { native_per_pair } => {
-                        use Animal::*;
-                        let pairs = [(Cat, Rat), (Rooster, Centipede)]
-                            .into_iter()
-                            .filter(|(a, b)| h.animals.contains(a) && h.animals.contains(b))
-                            .count();
-                        amount += pairs as i128 * native_per_pair.0;
-                    }
                     OpeningHandBonus {
                         native_per_opponent,
+                        ..
                     } if self.fact(&Fact::OpeningHandWin) => {
-                        if !profile("jiang_jiang_hu") {
+                        if !self.has_pattern("jiang_jiang_hu") {
                             amount = native_per_opponent.0;
                             continue;
                         }
@@ -386,26 +482,22 @@ impl Interpretation<'_> {
                         amount = kinds as i128 * (native_per_opponent.0 + i128::from(dealer));
                     }
                     ChongGuan {
+                        basis: mahjong_types::ChongGuanBasis::WinShare,
                         threshold,
                         multiplier,
-                    } if r.id.as_str() != "nanchang" && amount >= *threshold => {
+                    } if amount >= *threshold => {
                         amount =
                             integral(ExactRatio::from_int(amount).checked_mul(*multiplier).ok()?)?
                     }
                     MaMultiplier { count, .. } => {
-                        amount *= 1 + c
-                            .post_win_flips
-                            .iter()
-                            .take(*count as usize)
-                            .filter(|&&v| hits(v, c, c.winner))
-                            .count() as i128
+                        amount = amount.checked_mul(1 + horse_hits(c, *count))?;
                     }
                     ZhuaNiao {
                         count,
                         native_per_bird,
                     } if pays && !self.fact(&Fact::OpeningHandWin) => {
                         for &v in c.post_win_flips.iter().take(*count as usize) {
-                            if profile("jiang_jiang_hu") {
+                            if self.has_pattern("jiang_jiang_hu") {
                                 if hits(v, c, c.winner) || hits(v, c, seat) {
                                     amount *= 2
                                 }
@@ -433,7 +525,7 @@ impl Interpretation<'_> {
                             let up = TileKind::suited(suit, rank % 9 + 1);
                             let down = TileKind::suited(suit, (rank + 7) % 9 + 1);
                             amount += self
-                                .all
+                                .physical
                                 .iter()
                                 .filter(|&&v| v == up || *include_lower && v == down)
                                 .count() as i128
@@ -443,12 +535,14 @@ impl Interpretation<'_> {
                     _ => {}
                 }
             }
+            amount = amount.checked_mul(i128::from(shares.unwrap_or(1)))?;
             if amount < 0 {
                 return None;
             }
             if amount > 0 {
                 let native = ExactRatio::from_int(amount);
                 result.push(Transfer {
+                    kong_event_id: None,
                     from: Account::Seat(seat),
                     to: Account::Seat(c.winner),
                     reason: if from.is_none() {

@@ -8,7 +8,19 @@ pub fn shanten(
     melds: &[Meld],
     missing_suit: Option<Suit>,
 ) -> i8 {
-    let Some(locked) = declared(melds) else {
+    shanten_with_wildcards(ruleset, concealed, melds, missing_suit, &[])
+}
+
+/// As [`shanten`], including the current indicator-selected wildcard faces.
+pub fn shanten_with_wildcards(
+    ruleset: &ResolvedRuleset,
+    concealed: &[TileKind],
+    melds: &[Meld],
+    missing_suit: Option<Suit>,
+    dynamic: &[TileKind],
+) -> i8 {
+    let fly = ruleset.setup.tile_inventory == TileInventorySpec::Malaysian3p84;
+    let Some(locked) = declared(melds, fly) else {
         return 99;
     };
     if missing_suit.is_some_and(|s| hand_has_missing_suit(&[], melds, s)) {
@@ -19,42 +31,114 @@ pub fn shanten(
         .copied()
         .filter(|t| !t.is_bonus() && (missing_suit.is_none() || t.suit() != missing_suit))
         .collect();
-    let Some(b) = bag(&tiles, &ruleset.setup.wildcards, &[]) else {
+    let Some(b) = bag(&tiles, &ruleset.setup.wildcards, dynamic) else {
         return 99;
     };
-    let mut distance = ruleset
-        .winning
-        .accepted_shapes
-        .iter()
-        .map(|p| distance(p, &b, &locked))
-        .min()
-        .unwrap_or(99);
-    // Constrained substitutions and compound shapes can invalidate a nominal
-    // ready hand. Confirm the boundary using the actual inventory and solver.
-    if distance <= 0
-        && (!b.wild.is_empty()
-            || b.n.contains(&4)
-            || ruleset
-                .winning
-                .accepted_shapes
+    if fly
+        && b.wild.len()
+            + melds
                 .iter()
-                .any(|p| matches!(p, HandPattern::AllOf(_) | HandPattern::Custom(_))))
+                .flat_map(|m| &m.tiles)
+                .filter(|t| t.is_joker())
+                .count()
+            > 4
     {
-        let len = concealed.len() + locked.len() * 3;
-        if len == ruleset.setup.starting_hand_size as usize + 1 {
-            if tiles.len() == concealed.len()
-                && !solve(ruleset, concealed, melds, &[], &[]).is_empty()
-            {
-                return -1;
-            }
-            distance = 0;
-        } else if len == ruleset.setup.starting_hand_size as usize {
-            distance = i8::from(
-                winning_tiles(ruleset, concealed, melds, &[], missing_suit, None).is_empty(),
-            );
+        return 99;
+    }
+    let estimate_for = |bag: &Bag| {
+        ruleset
+            .winning
+            .accepted_shapes
+            .iter()
+            .map(|p| distance(p, bag, &locked))
+            .min()
+            .unwrap_or(99)
+    };
+    let estimate = estimate_for(&b);
+    if estimate > 0 {
+        return estimate;
+    }
+
+    // On an ordinary four-copy table, a natural ready shape needs no
+    // further search unless a possible completion is already exhausted.
+    let ordinary = b.wild.is_empty()
+        && !matches!(
+            ruleset.setup.tile_inventory,
+            TileInventorySpec::Custom(_) | TileInventorySpec::Sanma108
+        )
+        && ruleset.winning.accepted_shapes.iter().all(|p| {
+            matches!(
+                p,
+                HandPattern::SetsAndPair {
+                    pair_ranks: None,
+                    ..
+                } | HandPattern::SevenPairs { .. }
+                    | HandPattern::ThirteenOrphans
+            )
+        });
+    if ordinary {
+        let mut held = b.n;
+        for i in melds
+            .iter()
+            .flat_map(|m| &m.tiles)
+            .filter_map(|&t| index(t))
+        {
+            held[i] += 1;
+        }
+        if estimate == -1 || !held.contains(&4) {
+            return estimate;
         }
     }
-    distance
+
+    let len = concealed.len() + locked.len() * 3;
+    let start = ruleset.setup.starting_hand_size as usize;
+    let ready = |hand: &[TileKind]| {
+        !winning_tiles_with_wildcards(ruleset, hand, melds, &[], missing_suit, None, dynamic)
+            .is_empty()
+    };
+    if len == start {
+        return i8::from(!ready(concealed));
+    }
+    if len != start + 1 {
+        return estimate;
+    }
+    if tiles.len() == concealed.len()
+        && solve(ruleset, concealed, melds, &[], dynamic, None)
+            .iter()
+            .any(|d| {
+                !missing_suit.is_some_and(|s| {
+                    d.represented()
+                        .is_some_and(|v| hand_has_missing_suit(&v, &[], s))
+                })
+            })
+    {
+        return -1;
+    }
+    let mut rest = concealed.to_vec();
+    for (i, &t) in concealed.iter().enumerate() {
+        if concealed[..i].contains(&t) {
+            continue;
+        }
+        // A natural discard that already loses a necessary group cannot
+        // leave a live wait. Skip the more expensive inventory search.
+        if ordinary {
+            if let Some(face) = index(t) {
+                let mut after = b.clone();
+                if after.n[face] > 0 {
+                    after.n[face] -= 1;
+                    if estimate_for(&after) > 0 {
+                        continue;
+                    }
+                }
+            }
+        }
+        rest.remove(i);
+        if ready(&rest) {
+            return 0;
+        }
+        rest.insert(i, t);
+    }
+    1
 }
 
 fn distance(p: &HandPattern, b: &Bag, locked: &[SetGroup]) -> i8 {
@@ -84,9 +168,7 @@ fn distance(p: &HandPattern, b: &Bag, locked: &[SetGroup]) -> i8 {
                 best: 0,
             };
             let left = *sets - locked.len() as u8;
-            let mut counts = b.n;
-            search.walk(&mut counts, 0, left, true, 0, 0);
-            (left as i8 * 3 + 1 - search.best as i8 - wild).max(-1)
+            search.missing(b.n, left, true, &b.wild, 0..34) - 1
         }
         HandPattern::SevenPairs { allow_duplicates } if locked.is_empty() => {
             let pairs: u8 =
@@ -121,14 +203,79 @@ fn distance(p: &HandPattern, b: &Bag, locked: &[SetGroup]) -> i8 {
             let pair = ORPHANS.iter().any(|&i| b.n[i] > 1);
             (13 - distinct - i8::from(pair) - wild).max(-1)
         }
-        HandPattern::AnyOf(ps) | HandPattern::AllOf(ps) => ps
+        HandPattern::AnyOf(ps) => ps
             .iter()
             .map(|p| distance(p, b, locked))
             .min()
             .unwrap_or(99),
-        HandPattern::AllHonors => {
-            (13 - b.n[27..].iter().sum::<u8>() as i8 - wild - 3 * locked.len() as i8).max(-1)
+        HandPattern::AllOf(ps) => {
+            // A conjunction needs at least as many draws as every required
+            // component. Apply face restrictions before retaining groups.
+            let pure = ps
+                .iter()
+                .any(|q| matches!(q, HandPattern::Custom(id) if id.as_str()=="qing_yi_se"));
+            let jiang = ps
+                .iter()
+                .any(|q| matches!(q, HandPattern::Custom(id) if id.as_str()=="jiang_jiang_hu"));
+            let honors = ps.contains(&HandPattern::AllHonors);
+            let constrained = |suit| {
+                let allows = |t: TileKind| {
+                    (!pure || t.suit() == Some(suit))
+                        && (!jiang || matches!(t.rank(), Some(2 | 5 | 8)))
+                        && (!honors || t.is_honor())
+                };
+                if locked.iter().any(|g| match *g {
+                    SetGroup::Sequence(t) => jiang || !allows(t),
+                    SetGroup::Triplet(t) | SetGroup::Kong(t) => !allows(t),
+                }) {
+                    return 99;
+                }
+                let mut filtered = b.clone();
+                for (i, n) in filtered.n.iter_mut().enumerate() {
+                    if !allows(face(i)) {
+                        *n = 0
+                    }
+                }
+                filtered
+                    .wild
+                    .retain(|w| (0..34).any(|i| allows(face(i)) && w.permits(i, false)));
+                ps.iter()
+                    .map(|q| match q {
+                        HandPattern::Custom(id)
+                            if matches!(id.as_str(), "qing_yi_se" | "jiang_jiang_hu") =>
+                        {
+                            13 - 3 * locked.len() as i8
+                                - filtered.n.iter().sum::<u8>() as i8
+                                - filtered.wild.len() as i8
+                        }
+                        HandPattern::Not(_) => -1,
+                        _ => distance(q, &filtered, locked),
+                    })
+                    .max()
+                    .unwrap_or(99)
+            };
+            if pure {
+                Suit::ALL.into_iter().map(constrained).min().unwrap_or(99)
+            } else {
+                constrained(Suit::Wan)
+            }
         }
+        HandPattern::AllHonors => {
+            if locked
+                .iter()
+                .any(|g| !matches!(*g, SetGroup::Triplet(t)|SetGroup::Kong(t) if t.is_honor()))
+            {
+                return 99;
+            }
+            let usable = b
+                .wild
+                .iter()
+                .filter(|w| (27..34).any(|i| w.permits(i, false)))
+                .count();
+            (13 - b.n[27..].iter().sum::<u8>() as i8 - usable as i8 - 3 * locked.len() as i8)
+                .max(-1)
+        }
+        HandPattern::Custom(id) if id.as_str() == "zi_shun" => honor_distance(b, locked, 4, 0),
         HandPattern::Custom(id) if id.as_str() == "san_jin_dao" => (2 - wild).max(-1),
         HandPattern::Custom(id) if id.as_str() == "si_hong_zhong" => (3 - wild).max(-1),
         HandPattern::Custom(id)
@@ -169,10 +316,38 @@ fn distance(p: &HandPattern, b: &Bag, locked: &[SetGroup]) -> i8 {
                     }
                 }
             }
-            (13 - count - b.n[27..].iter().filter(|&&n| n > 0).count() as i8).max(-1)
+            (13 - wild - count - b.n[27..].iter().filter(|&&n| n > 0).count() as i8).max(-1)
         }
         _ => 99,
     }
+}
+
+// Reserve one or more honor groups. A natural tile shared by two
+// candidate groups counts once, whichever of the groups retains it.
+fn honor_distance(b: &Bag, locked: &[SetGroup], sets: u8, start: usize) -> i8 {
+    if sets as usize <= locked.len() {
+        return 99;
+    }
+    let mut best = 99;
+    for (i, group) in HONOR_RUNS.iter().enumerate().skip(start) {
+        let mut rest = b.clone();
+        let mut missing = 0;
+        for &t in group {
+            if rest.n[t] > 0 {
+                rest.n[t] -= 1
+            } else {
+                missing += 1
+            }
+        }
+        let used = rest.wild.len().min(missing);
+        rest.wild.truncate(rest.wild.len() - used);
+        let cost = (missing - used) as i8;
+        best = best.min(cost + distance(&standard(sets - 1), &rest, locked));
+        if missing < 3 && cost <= best {
+            best = best.min(cost + honor_distance(&rest, locked, sets - 1, i));
+        }
+    }
+    best
 }
 
 // Maximize the number of tiles retained in a legal target. Each branch uses
@@ -185,6 +360,69 @@ struct Distance<'a> {
     best: u8,
 }
 impl Distance<'_> {
+    // A set never straddles two suits or a suit and honors. Split the
+    // target at each joker domain (suit, suited, winds, dragons, honors),
+    // distributing whole sets and the single pair between the two sides.
+    // The domains nest or are disjoint, so broader jokers can fill any
+    // remaining hole after narrower ones have been placed.
+    fn missing(
+        &mut self,
+        mut n: Counts,
+        sets: u8,
+        head: bool,
+        wild: &[Wild],
+        domain: std::ops::Range<usize>,
+    ) -> i8 {
+        let slots = 3 * sets as i8 + 2 * i8::from(head);
+        if slots == 0 {
+            return 0;
+        }
+        if domain.start >= 27 && ((!self.pung && sets > 0) || (head && self.pair_ranks.is_some())) {
+            return 100;
+        }
+        let Some(split) = wild
+            .iter()
+            .filter_map(|w| {
+                let mut allowed = domain.clone().filter(|&i| w.permits(i, false));
+                let first = allowed.next()?;
+                let last = allowed.next_back().unwrap_or(first);
+                (first != domain.start || last + 1 != domain.end).then_some(first..last + 1)
+            })
+            .max_by_key(|r| r.len())
+        else {
+            self.best = 0;
+            self.walk(&mut n, domain.start, sets, head, 0, 0);
+            return (slots - self.best as i8 - wild.len() as i8).max(0);
+        };
+        let mut inside = [0; 34];
+        inside[split.clone()].copy_from_slice(&n[split.clone()]);
+        n[split.clone()].fill(0);
+        let mut inner = vec![];
+        let mut outer = vec![];
+        let mut free = 0;
+        for &w in wild {
+            if domain.clone().all(|i| w.permits(i, false)) {
+                free += 1
+            } else if split.clone().any(|i| w.permits(i, false)) {
+                inner.push(w)
+            } else {
+                outer.push(w)
+            }
+        }
+        let mut best = 100;
+        for take in 0..=sets {
+            for pair in [false, true].into_iter().take(1 + usize::from(head)) {
+                let a = self.missing(inside, take, pair, &inner, split.clone());
+                if a >= best {
+                    continue;
+                }
+                let b = self.missing(n, sets - take, head && !pair, &outer, domain.clone());
+                best = best.min(a.saturating_add(b));
+            }
+        }
+        (best - free).max(0)
+    }
+
     fn walk(&mut self, n: &mut Counts, start: usize, sets: u8, head: bool, kept: u8, singles: u8) {
         if kept + 3 * sets + 2 * u8::from(head) <= self.best {
             return;
@@ -193,6 +431,23 @@ impl Distance<'_> {
             self.best = self.best.max(kept + sets.min(singles));
             return;
         };
+        if !self.run || i >= 27 {
+            // At most one triplet or pair can be built from four copies of a
+            // face that cannot participate in a sequence. Do not reuse its tail.
+            let copies = n[i];
+            if self.pung && sets > 0 {
+                self.walk(n, i + 1, sets - 1, head, kept + copies.min(3), singles);
+            }
+            if head
+                && self
+                    .pair_ranks
+                    .is_none_or(|r| face(i).rank().is_some_and(|v| r.contains(&v)))
+            {
+                self.walk(n, i + 1, sets, false, kept + copies.min(2), singles);
+            }
+            self.walk(n, i + 1, sets, head, kept, singles);
+            return;
+        }
         n[i] -= 1;
         if sets > 0 {
             if self.pung && n[i] >= 2 {
@@ -200,20 +455,18 @@ impl Distance<'_> {
                 self.walk(n, i, sets - 1, head, kept + 3, singles);
                 n[i] += 2;
             }
-            if self.run && i < 27 {
-                if i % 9 <= 6 && n[i + 1] > 0 && n[i + 2] > 0 {
-                    n[i + 1] -= 1;
-                    n[i + 2] -= 1;
-                    self.walk(n, i, sets - 1, head, kept + 3, singles);
-                    n[i + 1] += 1;
-                    n[i + 2] += 1;
-                }
-                for j in i + 1..(i + 3).min(i / 9 * 9 + 9) {
-                    if n[j] > 0 {
-                        n[j] -= 1;
-                        self.walk(n, i, sets - 1, head, kept + 2, singles);
-                        n[j] += 1
-                    }
+            if i % 9 <= 6 && n[i + 1] > 0 && n[i + 2] > 0 {
+                n[i + 1] -= 1;
+                n[i + 2] -= 1;
+                self.walk(n, i, sets - 1, head, kept + 3, singles);
+                n[i + 1] += 1;
+                n[i + 2] += 1;
+            }
+            for j in i + 1..(i + 3).min(i / 9 * 9 + 9) {
+                if n[j] > 0 {
+                    n[j] -= 1;
+                    self.walk(n, i, sets - 1, head, kept + 2, singles);
+                    n[j] += 1
                 }
             }
             if self.pung && n[i] > 0 {
@@ -234,14 +487,7 @@ impl Distance<'_> {
             }
             self.walk(n, i, sets, false, kept + 1, singles);
         }
-        self.walk(
-            n,
-            i,
-            sets,
-            head,
-            kept,
-            singles + u8::from(self.pung || i < 27),
-        );
+        self.walk(n, i, sets, head, kept, singles + 1);
         n[i] += 1;
     }
 }

@@ -2,9 +2,10 @@
 //! actual payer amounts, so the ledger and displayed total use the same rounding.
 use crate::solver::*;
 use mahjong_types::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 mod patterns;
 mod payments;
+pub use payments::horse_hits;
 
 pub trait ResolvedRulesetExt {
     fn score_win(&self, input: &WinInput) -> Result<WinScore, ScoreError>;
@@ -15,7 +16,7 @@ impl ResolvedRulesetExt for ResolvedRuleset {
     }
 }
 pub fn score_win(ruleset: &ResolvedRuleset, input: &WinInput) -> Result<WinScore, ScoreError> {
-    quote(ruleset, input).map(|(s, _)| s)
+    quote_with_marker(ruleset, input, None).map(|(s, _)| s)
 }
 /// Reproduce the payer-specific amounts for a previously returned quote.
 /// A mismatched or stale quote cannot be posted.
@@ -24,7 +25,7 @@ pub fn compute_win_transfers(
     input: &WinInput,
     score: &WinScore,
 ) -> Vec<Transfer> {
-    match quote(ruleset, input) {
+    match quote_with_marker(ruleset, input, None) {
         Ok((current, transfers)) if current == *score => transfers,
         _ => vec![],
     }
@@ -38,6 +39,7 @@ fn supplier(input: &WinInput) -> Option<SeatId> {
 struct Interpretation<'a> {
     r: &'a ResolvedRuleset,
     input: &'a WinInput,
+    marker: Option<TileKind>,
     d: &'a Decomposition,
     wait: WaitRole,
     all: &'a [TileKind],
@@ -54,18 +56,23 @@ impl Interpretation<'_> {
             SelfDrawPaymentRule::McrStandard { .. }
         )
     }
+    fn has_pattern(&self, name: &str) -> bool {
+        self.r
+            .scoring
+            .patterns
+            .iter()
+            .any(|a| a.pattern.as_str() == name)
+    }
+    fn sichuan(&self) -> bool {
+        self.r.setup.require_missing_suit && self.has_pattern("gen")
+    }
     fn riichi(&self) -> bool {
         self.r
             .actions
             .declarations
             .iter()
             .any(|d| d.kind == DeclarationKind::Riichi)
-            || self
-                .r
-                .scoring
-                .patterns
-                .iter()
-                .any(|s| s.pattern.as_str() == "pinfu")
+            || self.has_pattern("pinfu")
     }
     fn draw(&self) -> bool {
         matches!(self.input.source, WinSource::SelfDraw { .. })
@@ -104,7 +111,17 @@ impl Interpretation<'_> {
     fn fact(&self, f: &Fact) -> bool {
         let c = &self.input.context;
         let h = &self.input.hand;
+        let holds = |face| h.winning_tile == face || h.concealed.contains(&face);
         match f {
+            Fact::Custom { name, .. } if name == "holds_hong_zhong" => {
+                holds(TileKind::Dragon(Dragon::Red))
+            }
+            Fact::Custom { name, .. } if name == "holds_fa_cai" => {
+                holds(TileKind::Dragon(Dragon::Green))
+            }
+            Fact::Custom { name, .. } if name == "holds_pi" => self
+                .marker
+                .is_some_and(|m| holds(m) || wuhan_neighbor(m, false).is_some_and(holds)),
             Fact::ClosedHand => self.closed,
             Fact::OpenHand => !self.closed,
             Fact::SelfDraw => self.draw(),
@@ -120,6 +137,7 @@ impl Interpretation<'_> {
                     ..
                 }
             ),
+            Fact::WallRemainingLte(n) => c.drawable_tiles_remaining.is_some_and(|left| left <= *n),
             Fact::LastWallTile => c.is_last_wall_tile,
             Fact::LastDiscard => c.is_last_discard,
             Fact::FirstDiscardAfterKong => c.first_discard_after_kong,
@@ -206,21 +224,24 @@ impl Interpretation<'_> {
             return None;
         }
         let mut candidates = vec![];
+        let mut seen = HashSet::new();
         for spec in &self.r.scoring.patterns {
-            let name = spec.pattern.as_str();
-            let guard = clauses.iter().find_map(|c| match &c.effect {
-                Effect::Award(a) if a == spec => Some(&c.when),
-                _ => None,
-            });
-            if guard.is_some_and(|p| !self.guard(p)) {
+            // Equal award clauses are alternative guards for the same award.
+            if !seen.insert(spec) {
                 continue;
             }
-            let repeat = match guard {
-                None | Some(Predicate::Always) => self.count(name).unwrap_or(1),
-                Some(Predicate::Matches(HandPattern::Custom(_))) => self.count(name).unwrap_or(1),
-                _ if matches!(name, "an_gang" | "jin" | "hua_pai") => self.count(name).unwrap_or(1),
-                _ => 1,
-            };
+            let mut guards = clauses
+                .iter()
+                .filter_map(|c| match &c.effect {
+                    Effect::Award(a) if a == spec => Some(&c.when),
+                    _ => None,
+                })
+                .peekable();
+            if guards.peek().is_some() && !guards.any(|p| self.guard(p)) {
+                continue;
+            }
+            let name = spec.pattern.as_str();
+            let repeat = self.count(name).unwrap_or(1);
             if repeat == 0 {
                 continue;
             }
@@ -241,7 +262,14 @@ impl Interpretation<'_> {
                     (n.saturating_sub(reduction).checked_mul(repeat)?, 0)
                 }
                 AwardValue::Points(n) => (0, n.checked_mul(repeat.into())?),
-                AwardValue::Multiplier(_) | AwardValue::FixedBeans(_) => (0, 0),
+                AwardValue::FixedBeans(beans) => {
+                    let native = beans.checked_div(self.r.reference_rate).ok()?;
+                    if native.den() != 1 {
+                        return None;
+                    }
+                    (0, native.num().checked_mul(repeat.into())?)
+                }
+                AwardValue::Multiplier(_) => (0, 0),
             };
             candidates.push((
                 spec,
@@ -257,14 +285,16 @@ impl Interpretation<'_> {
         // predicate was false. Keep the result independent of clause ordering.
         let mut excluded = BTreeSet::new();
         for (origin, _) in &candidates {
+            let mut visited = BTreeSet::from([&origin.pattern]);
             let mut pending: Vec<_> = origin.excludes.iter().collect();
             while let Some(id) = pending.pop() {
                 // MCR 23 and 24 are mutually exclusive. Following the back
                 // edge must never cancel the originating award itself.
-                if *id == origin.pattern || !excluded.insert(id) {
+                if !visited.insert(id) {
                     continue;
                 }
-                if let Some(spec) = self.r.scoring.patterns.iter().find(|s| s.pattern == *id) {
+                excluded.insert(id);
+                for spec in self.r.scoring.patterns.iter().filter(|s| s.pattern == *id) {
                     pending.extend(&spec.excludes);
                 }
             }
@@ -357,7 +387,13 @@ impl Interpretation<'_> {
     }
 }
 
-fn quote(r: &ResolvedRuleset, input: &WinInput) -> Result<(WinScore, Vec<Transfer>), ScoreError> {
+/// Quote with a table marker supplied by the trusted engine. The private
+/// Harbin marker is never stored on WinInput or in wildcard metadata.
+pub fn quote_with_marker(
+    r: &ResolvedRuleset,
+    input: &WinInput,
+    marker: Option<TileKind>,
+) -> Result<(WinScore, Vec<Transfer>), ScoreError> {
     use ScoreError::*;
     let h = &input.hand;
     let c = &input.context;
@@ -369,6 +405,8 @@ fn quote(r: &ResolvedRuleset, input: &WinInput) -> Result<(WinScore, Vec<Transfe
         || !active.contains(&c.winner)
         || active.iter().any(|&s| !c.starting_seat_count.contains(s))
         || active.iter().collect::<BTreeSet<_>>().len() != active.len()
+        || c.direct_kong_supplier
+            .is_some_and(|p| !active.contains(&p) || p == c.winner)
         || payer.is_some_and(|p| !active.contains(&p) || p == c.winner)
     {
         return Err(InvalidContext);
@@ -408,6 +446,24 @@ fn quote(r: &ResolvedRuleset, input: &WinInput) -> Result<(WinScore, Vec<Transfe
             return Err(IneligibleWin);
         }
     }
+    // Red and ordinary fives share a face, but use different physical stock.
+    let copies = tiles.iter().chain(h.melds.iter().flat_map(|m| &m.tiles));
+    if r.setup.tile_inventory == TileInventorySpec::RiichiRedFives136
+        || copies.clone().any(|t| t.is_red())
+    {
+        let stock = TileCounts::from_tiles(
+            crate::expand_inventory(&r.setup.tile_inventory)
+                .into_iter()
+                .map(|(_, t)| t),
+        );
+        let held = TileCounts::from_tiles(copies.copied());
+        if held
+            .iter()
+            .any(|(t, n)| t.rank() == Some(5) && n > stock.get(t))
+        {
+            return Err(InvalidHand);
+        }
+    }
     let all = full(&tiles, &h.melds);
     if TileCounts::from_tiles(all.iter().copied())
         .iter()
@@ -428,7 +484,17 @@ fn quote(r: &ResolvedRuleset, input: &WinInput) -> Result<(WinScore, Vec<Transfe
     if flower_ron {
         exposed.push(h.winning_tile)
     }
-    let mut ds = solve(r, &tiles, &h.melds, &exposed, &c.wildcards);
+    let mut ds = solve(
+        r,
+        &tiles,
+        &h.melds,
+        &exposed,
+        &c.wildcards,
+        Some(&input.source),
+    );
+    if let Some(treasure) = treasure_draw(r, input, marker) {
+        ds.push(treasure);
+    }
     if matches!(input.source, WinSource::Other(WinOrigin::OpeningWin)) && ds.is_empty() {
         let wildcards_used = tiles
             .iter()
@@ -438,6 +504,8 @@ fn quote(r: &ResolvedRuleset, input: &WinInput) -> Result<(WinScore, Vec<Transfe
             .count() as u8;
         ds.push(Decomposition {
             pattern: HandPattern::Custom("opening".into()),
+            locked,
+            represented_tiles: None,
             sets: vec![],
             pair: None,
             wildcards_used,
@@ -465,7 +533,7 @@ fn quote(r: &ResolvedRuleset, input: &WinInput) -> Result<(WinScore, Vec<Transfe
         {
             continue;
         }
-        for wait in roles(d, h.winning_tile, locked) {
+        for wait in roles(d, h.winning_tile, d.locked) {
             let mut runs = vec![];
             let mut pungs = vec![];
             for &g in &d.sets {
@@ -477,6 +545,7 @@ fn quote(r: &ResolvedRuleset, input: &WinInput) -> Result<(WinScore, Vec<Transfe
             let a = Interpretation {
                 r,
                 input,
+                marker,
                 d,
                 wait,
                 all: interpreted,
@@ -484,7 +553,7 @@ fn quote(r: &ResolvedRuleset, input: &WinInput) -> Result<(WinScore, Vec<Transfe
                 runs,
                 pungs,
                 closed,
-                locked,
+                locked: d.locked,
             };
             if matches!(input.source, WinSource::Other(WinOrigin::OpeningWin))
                 && !r.rules.iter().flat_map(|rule| &rule.clauses).any(|cl| {
@@ -527,4 +596,26 @@ fn quote(r: &ResolvedRuleset, input: &WinInput) -> Result<(WinScore, Vec<Transfe
         }
     }
     best.ok_or(IneligibleWin)
+}
+
+/// Wuhan indicator cycle, skipping red in either direction.
+pub fn wuhan_neighbor(k: TileKind, forward: bool) -> Option<TileKind> {
+    if let TileKind::Suited { suit, rank, .. } = k {
+        return Some(TileKind::suited(
+            suit,
+            (rank + if forward { 0 } else { 7 }) % 9 + 1,
+        ));
+    }
+    let honors = Wind::ALL
+        .map(TileKind::Wind)
+        .into_iter()
+        .chain(Dragon::ALL.map(TileKind::Dragon))
+        .collect::<Vec<_>>();
+    let mut i = honors.iter().position(|&v| v == k)?;
+    loop {
+        i = (i + if forward { 1 } else { honors.len() - 1 }) % honors.len();
+        if honors[i] != TileKind::Dragon(Dragon::Red) {
+            return Some(honors[i]);
+        }
+    }
 }
