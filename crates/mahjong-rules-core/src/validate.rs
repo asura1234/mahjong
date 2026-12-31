@@ -312,30 +312,62 @@ fn check_competing_kong_policies(rules: &[Rule]) -> Result<(), RuleError> {
     Ok(())
 }
 
+// An explicit ruling displaces Otherwise only if its guard is guaranteed
+// to match the phase, independently of the player's tiles and other facts.
+fn covers_phase(guard: &Predicate, phase: &Predicate) -> bool {
+    match guard {
+        Predicate::Always => true,
+        Predicate::Any(parts) => parts.iter().any(|p| covers_phase(p, phase)),
+        Predicate::All(parts) => parts.iter().all(|p| covers_phase(p, phase)),
+        Predicate::Not(inner) => disjoint(inner, phase),
+        _ => guard == phase,
+    }
+}
+
+fn confined_to_claims(clause: &Clause, rules: &[Rule]) -> bool {
+    let (Hook::Attempt(action) | Hook::Restrict(action)) = clause.hook else {
+        return false;
+    };
+    if !matches!(
+        action,
+        ActionKind::Chi
+            | ActionKind::Pong
+            | ActionKind::Kong
+            | ActionKind::Win
+            | ActionKind::Declare
+            | ActionKind::Pass
+    ) {
+        return false;
+    }
+    let possible = |fact| {
+        let phase = Predicate::Fact(fact);
+        if clause.when != Predicate::Otherwise {
+            return !disjoint(&clause.when, &phase);
+        }
+        !rules.iter().flat_map(|r| &r.clauses).any(|other| {
+            other.hook == clause.hook
+                && matches!(
+                    other.effect,
+                    Effect::Legal | Effect::Impossible(_) | Effect::Punish(_)
+                )
+                && covers_phase(&other.when, &phase)
+        })
+    };
+    ![Fact::OpeningPhase, Fact::OwnDrawTurn, Fact::OwnDiscardTurn]
+        .into_iter()
+        .any(possible)
+        && [Fact::DiscardResponse, Fact::RobKongResponse]
+            .into_iter()
+            .any(possible)
+}
+
 fn check_violation_plans(rules: &[Rule], seat_count: SeatCount) -> Result<(), RuleError> {
     for rule in rules {
         for clause in &rule.clauses {
             if let Effect::Punish(plan) = &clause.effect {
-                // Only a simultaneous claim resolution supplies winners. Attempt and
-                // restriction rulings on the same action use the same payment context.
-                let can_pay_winners = match clause.hook {
-                    Hook::ObligationExpired => false,
-                    Hook::Attempt(action) | Hook::Restrict(action) => {
-                        matches!(
-                            action,
-                            ActionKind::Chi
-                                | ActionKind::Pong
-                                | ActionKind::Kong
-                                | ActionKind::Win
-                                | ActionKind::Declare
-                                | ActionKind::Pass
-                        ) && [Fact::DiscardResponse, Fact::RobKongResponse]
-                            .into_iter()
-                            .any(|phase| !disjoint(&clause.when, &Predicate::Fact(phase)))
-                    }
-                    _ => true,
-                };
-                if plan.penalty.recipients == Recipients::Winners && !can_pay_winners {
+                if plan.penalty.recipients == Recipients::Winners
+                    && !confined_to_claims(clause, rules)
+                {
                     return Err(RuleError::IncompleteViolationPlan(rule.id.clone()));
                 }
                 validate_violation_plan(&rule.id, plan, seat_count)?;
@@ -379,4 +411,58 @@ fn validate_violation_plan(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mahjong_types::{NativeAmount, PaymentTiming, Penalty, Recovery};
+
+    #[test]
+    fn winner_fine_requires_all_individual_turns_to_be_excluded() {
+        let hook = Hook::Attempt(ActionKind::Pong);
+        let fine = Clause {
+            hook,
+            when: Predicate::Otherwise,
+            effect: Effect::Punish(ViolationPlan {
+                rule: "pong".into(),
+                code: "wrong_pong".into(),
+                penalty: Penalty {
+                    payer: Payer::Actor,
+                    recipients: Recipients::Winners,
+                    amount: AmountFormula::TotalNative(NativeAmount(1)),
+                    timing: PaymentTiming::AtResolution,
+                },
+                recovery: Recovery::ForfeitClaim,
+            }),
+        };
+        let mut rule = Rule {
+            id: "pong".into(),
+            clauses: vec![
+                fine,
+                Clause {
+                    hook,
+                    when: Predicate::Any(vec![
+                        Predicate::Fact(Fact::OwnDrawTurn),
+                        Predicate::Fact(Fact::OwnDiscardTurn),
+                        Predicate::Fact(Fact::OpeningPhase),
+                    ]),
+                    effect: Effect::Impossible(mahjong_types::BlockReason::WrongPhase),
+                },
+            ],
+        };
+        let check =
+            |rule: &Rule| check_violation_plans(std::slice::from_ref(rule), SeatCount::Four);
+        assert_eq!(check(&rule), Ok(()));
+        rule.clauses[1].hook = Hook::Restrict(ActionKind::Pong);
+        let invalid = Err(RuleError::IncompleteViolationPlan(rule.id.clone()));
+        assert_eq!(check(&rule), invalid);
+        rule.clauses[0].when = Predicate::Any(vec![
+            Predicate::Fact(Fact::DiscardResponse),
+            Predicate::Fact(Fact::OwnDiscardTurn),
+        ]);
+        assert_eq!(check(&rule), invalid);
+        rule.clauses[0].when = Predicate::Fact(Fact::DiscardResponse);
+        assert_eq!(check(&rule), Ok(()));
+    }
 }
