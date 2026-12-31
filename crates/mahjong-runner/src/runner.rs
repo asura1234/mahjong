@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 use mahjong_core::input::{build_draw_discard_input, build_policy_input, build_tree_search_input};
@@ -187,6 +188,13 @@ struct PendingDispatch {
     seat: SeatId,
     controller: Controller,
     dispatched_at: Duration,
+    deadline: Option<(Duration, Deadline)>,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Deadline {
+    Watchdog,
+    Response,
 }
 
 #[inline]
@@ -253,7 +261,7 @@ pub struct Runner {
     access: SeatMap<SeatAccess>,
     limits: RunLimits,
     active_dispatches: BTreeMap<DispatchId, PendingDispatch>,
-    window_opened_at: BTreeMap<(HandId, BranchId, WindowId), Duration>,
+    window_deadlines: BTreeMap<(HandId, BranchId, WindowId), Duration>,
     obligation_attempts: HashMap<ObligationId, u32>,
     decisions_taken: u32,
 }
@@ -279,22 +287,20 @@ impl Runner {
 
         let snapshot = game.snapshot();
         let mut attempted_causes: HashSet<DecisionKey> = HashSet::new();
-        let mut committed_attempts: usize = 0;
+        // Checkpoint events already include replies buffered in the open window.
+        let mut decisions_taken = 0u32;
         for event in &snapshot.events {
-            if matches!(event.kind, EventKind::Attempted(_)) {
-                committed_attempts += 1;
-                if let Some(cause) = &event.cause {
-                    attempted_causes.insert(cause.clone());
+            match event.kind {
+                EventKind::Attempted(_) => {
+                    if let Some(cause) = &event.cause {
+                        attempted_causes.insert(cause.clone());
+                    }
                 }
+                EventKind::Expired(_) => {}
+                _ => continue,
             }
+            decisions_taken = decisions_taken.saturating_add(1);
         }
-        let buffered_replies = snapshot
-            .pending_window
-            .as_ref()
-            .map_or(0, |w| w.submitted_replies.len());
-        let decisions_taken = committed_attempts
-            .saturating_add(buffered_replies)
-            .min(u32::MAX as usize) as u32;
 
         let mut obligation_attempts: HashMap<ObligationId, u32> = HashMap::new();
         for event in &snapshot.events {
@@ -341,7 +347,7 @@ impl Runner {
             access,
             limits,
             active_dispatches: BTreeMap::new(),
-            window_opened_at: BTreeMap::new(),
+            window_deadlines: BTreeMap::new(),
             obligation_attempts,
             decisions_taken,
         })
@@ -409,11 +415,19 @@ impl Runner {
         // Invalidate any prior uncommitted dispatch for the same decision key.
         self.active_dispatches.retain(|_, p| p.key != key);
 
-        if is_optional_claim_phase(phase) {
-            self.window_opened_at
+        let response_deadline = is_optional_claim_phase(phase).then(|| {
+            *self
+                .window_deadlines
                 .entry((key.hand, key.branch, key.window))
-                .or_insert(now);
-        }
+                .or_insert_with(|| now.saturating_add(self.limits.response_limit))
+        });
+        let deadline = matches!(controller, Controller::Bot(_)).then(|| {
+            let watchdog = now.saturating_add(self.limits.bot_timeout);
+            match response_deadline {
+                Some(response) if response < watchdog => (response, Deadline::Response),
+                _ => (watchdog, Deadline::Watchdog),
+            }
+        });
 
         let id = DispatchId(NEXT_DISPATCH_ID.fetch_add(1, Ordering::Relaxed));
 
@@ -434,6 +448,7 @@ impl Runner {
                 seat: key.seat,
                 controller: controller.clone(),
                 dispatched_at: now,
+                deadline,
             },
         );
 
@@ -445,18 +460,11 @@ impl Runner {
         })
     }
 
-    fn window_opened_at_for(&self, pending: &PendingDispatch) -> Duration {
-        self.window_opened_at
-            .get(&(pending.key.hand, pending.key.branch, pending.key.window))
-            .copied()
-            .unwrap_or(pending.dispatched_at)
-    }
-
     fn prune_window_deadlines(&mut self, status: &GameStatus) {
         match status {
-            GameStatus::Finished(_) => self.window_opened_at.clear(),
+            GameStatus::Finished(_) => self.window_deadlines.clear(),
             GameStatus::Waiting(keys) => {
-                self.window_opened_at.retain(|&(h, b, w), _| {
+                self.window_deadlines.retain(|&(h, b, w), _| {
                     keys.iter()
                         .any(|k| k.hand == h && k.branch == b && k.window == w)
                 });
@@ -464,13 +472,8 @@ impl Runner {
         }
     }
 
-    /// Submit a reply for an active dispatch.
-    ///
-    /// - Rejects stale/unknown dispatch IDs with [`RunError::StaleDispatch`].
-    /// - Enforces [`RunLimits::bot_timeout`] without mutating [`Game`].
-    /// - Enforces [`RunLimits::response_limit`] on optional claim windows by submitting explicit
-    ///   `Command::Expire` (mapping to `Pass`) once the rules deadline has closed.
-    /// - Enforces [`RunLimits::max_attempts_per_obligation`] and [`RunLimits::max_decisions_per_game`].
+    /// Submit a reply, enforcing the earlier of the optional response deadline and
+    /// the bot watchdog. A watchdog timeout leaves the game untouched.
     pub fn reply(
         &mut self,
         id: DispatchId,
@@ -479,77 +482,14 @@ impl Runner {
     ) -> Result<Transition, RunError> {
         let pending = self
             .active_dispatches
-            .remove(&id)
+            .get(&id)
             .ok_or(RunError::StaleDispatch)?;
-
-        let elapsed = now.saturating_sub(pending.dispatched_at);
-        if let Controller::Bot(bot_id) = &pending.controller {
-            if elapsed > self.limits.bot_timeout {
-                return Err(RunError::BotDecisionTimeout(TimeoutInfo {
-                    seat: pending.seat,
-                    phase: pending.phase,
-                    dispatch_id: id,
-                    decision_key: pending.key,
-                    bot_id: Some(bot_id.clone()),
-                    elapsed,
-                    limit: self.limits.bot_timeout,
-                }));
-            }
-
-            if is_optional_claim_phase(pending.phase) {
-                let window_elapsed = now.saturating_sub(self.window_opened_at_for(&pending));
-                if window_elapsed > self.limits.response_limit {
-                    if self.decisions_taken >= self.limits.max_decisions_per_game {
-                        return Err(RunError::NoProgress);
-                    }
-                    let access = self
-                        .access
-                        .get(pending.seat)
-                        .ok_or(RunError::InvalidSeats)?;
-                    let transition = self.game.submit(
-                        access,
-                        Command::Expire {
-                            key: pending.key,
-                            obligation: pending.obligation,
-                        },
-                    )?;
-                    self.decisions_taken += 1;
-                    self.prune_window_deadlines(&transition.status);
-                    return Ok(transition);
-                }
+        if let Some((at, deadline)) = pending.deadline {
+            if now >= at {
+                return self.handle_deadline(id, deadline, now);
             }
         }
-
-        if self.decisions_taken >= self.limits.max_decisions_per_game {
-            return Err(RunError::NoProgress);
-        }
-
-        let attempts = self
-            .obligation_attempts
-            .entry(pending.obligation)
-            .or_insert(0);
-        *attempts += 1;
-        if *attempts > self.limits.max_attempts_per_obligation {
-            return Err(RunError::NoProgress);
-        }
-
-        let access = self
-            .access
-            .get(pending.seat)
-            .ok_or(RunError::InvalidSeats)?;
-        let transition = self.game.submit(
-            access,
-            Command::Attempt {
-                key: pending.key,
-                action: match pending.meld_projection {
-                    Some(projection) => projection.restore(action)?,
-                    None => action,
-                },
-            },
-        )?;
-        self.decisions_taken += 1;
-        self.prune_window_deadlines(&transition.status);
-        Ok(transition)
+        self.submit_decision(id, Some(action))
     }
 
     /// Submit a rules-deadline expiration (`Command::Expire`) for an active dispatch.
@@ -557,91 +497,98 @@ impl Runner {
     /// On a required discard turn, records `漏打` once per obligation and keeps the discard due.
     /// On an optional claim window, expires as `Pass`.
     pub fn expire(&mut self, id: DispatchId) -> Result<Transition, RunError> {
+        self.submit_decision(id, None)
+    }
+
+    fn submit_decision(
+        &mut self,
+        id: DispatchId,
+        action: Option<Action>,
+    ) -> Result<Transition, RunError> {
         let pending = self
             .active_dispatches
             .remove(&id)
             .ok_or(RunError::StaleDispatch)?;
+        if self.decisions_taken >= self.limits.max_decisions_per_game {
+            return Err(RunError::NoProgress);
+        }
+
+        let command = if let Some(action) = action {
+            let attempts = self
+                .obligation_attempts
+                .entry(pending.obligation)
+                .or_default();
+            if *attempts >= self.limits.max_attempts_per_obligation {
+                return Err(RunError::NoProgress);
+            }
+            *attempts += 1;
+            Command::Attempt {
+                key: pending.key,
+                action: match pending.meld_projection {
+                    Some(projection) => projection.restore(action)?,
+                    None => action,
+                },
+            }
+        } else {
+            Command::Expire {
+                key: pending.key,
+                obligation: pending.obligation,
+            }
+        };
         let access = self
             .access
             .get(pending.seat)
             .ok_or(RunError::InvalidSeats)?;
-        let transition = self.game.submit(
-            access,
-            Command::Expire {
-                key: pending.key,
-                obligation: pending.obligation,
-            },
-        )?;
+        let transition = self.game.submit(access, command)?;
+        self.decisions_taken += 1;
         self.prune_window_deadlines(&transition.status);
         Ok(transition)
     }
 
-    /// Check all active bot dispatches against [`RunLimits::bot_timeout`] and
-    /// [`RunLimits::response_limit`].
-    ///
-    /// - If any bot dispatch has exceeded `bot_timeout`, deterministically invalidates the earliest
-    ///   timed-out dispatch and returns [`RunError::BotDecisionTimeout`] without mutating [`Game`].
-    /// - Otherwise, if any bot optional-claim dispatch (`Phase::DiscardClaims` / `Phase::RobKong`)
-    ///   has exceeded `response_limit`, expires those dispatches in deterministic order via
-    ///   `Command::Expire` (mapping to `Pass`) and returns `Ok(())`.
+    fn handle_deadline(
+        &mut self,
+        id: DispatchId,
+        deadline: Deadline,
+        now: Duration,
+    ) -> Result<Transition, RunError> {
+        if matches!(deadline, Deadline::Response) {
+            return self.expire(id);
+        }
+        let pending = self
+            .active_dispatches
+            .remove(&id)
+            .ok_or(RunError::StaleDispatch)?;
+        let bot_id = match pending.controller {
+            Controller::Bot(bot_id) => Some(bot_id),
+            Controller::Human => None,
+        };
+        Err(RunError::BotDecisionTimeout(TimeoutInfo {
+            seat: pending.seat,
+            phase: pending.phase,
+            dispatch_id: id,
+            decision_key: pending.key,
+            bot_id,
+            elapsed: now
+                .saturating_sub(pending.dispatched_at)
+                .max(self.limits.bot_timeout),
+            limit: self.limits.bot_timeout,
+        }))
+    }
+
+    /// Process due bot deadlines in time order, breaking ties by dispatch ID.
+    /// Stop at the first watchdog failure, leaving its game decision pending.
     pub fn check_progress(&mut self, now: Duration) -> Result<(), RunError> {
-        let watchdog_expired = self
+        while let Some((_, id, deadline)) = self
             .active_dispatches
             .iter()
-            .filter(|(_, pending)| {
-                matches!(pending.controller, Controller::Bot(_))
-                    && now.saturating_sub(pending.dispatched_at) > self.limits.bot_timeout
+            .filter_map(|(&id, pending)| {
+                let (at, deadline) = pending.deadline?;
+                (now >= at).then_some((at, id, deadline))
             })
-            .min_by_key(|(&id, pending)| (pending.dispatched_at, id))
-            .map(|(&id, _)| id);
-
-        if let Some(id) = watchdog_expired {
-            if let Some(pending) = self.active_dispatches.remove(&id) {
-                let bot_id = match pending.controller {
-                    Controller::Bot(b) => Some(b),
-                    Controller::Human => None,
-                };
-                return Err(RunError::BotDecisionTimeout(TimeoutInfo {
-                    seat: pending.seat,
-                    phase: pending.phase,
-                    dispatch_id: id,
-                    decision_key: pending.key,
-                    bot_id,
-                    elapsed: now.saturating_sub(pending.dispatched_at),
-                    limit: self.limits.bot_timeout,
-                }));
-            }
+            .min_by_key(|&(at, id, _)| (at, id))
+        {
+            self.handle_deadline(id, deadline, now)?;
         }
-
-        let response_expired: Vec<DispatchId> = self
-            .active_dispatches
-            .iter()
-            .filter(|(_, pending)| {
-                matches!(pending.controller, Controller::Bot(_))
-                    && is_optional_claim_phase(pending.phase)
-                    && now.saturating_sub(self.window_opened_at_for(pending))
-                        > self.limits.response_limit
-            })
-            .map(|(&id, _)| id)
-            .collect();
-
-        for id in response_expired {
-            if let Some(pending) = self.active_dispatches.remove(&id) {
-                let access = self
-                    .access
-                    .get(pending.seat)
-                    .ok_or(RunError::InvalidSeats)?;
-                let transition = self.game.submit(
-                    access,
-                    Command::Expire {
-                        key: pending.key,
-                        obligation: pending.obligation,
-                    },
-                )?;
-                self.prune_window_deadlines(&transition.status);
-            }
-        }
-
         Ok(())
     }
 
@@ -676,20 +623,15 @@ impl Runner {
         Ok(())
     }
 
-    fn run_bot_game_with<S, FKind, FChoose, FBeat>(
+    fn run_bot_game_with<B>(
         &mut self,
-        state: &mut S,
+        bots: &SeatMap<B>,
         clock: &dyn Clock,
         verify_every_step: bool,
-        mut request_kind_for: FKind,
-        mut choose_action: FChoose,
-        mut on_decision: FBeat,
-    ) -> Result<GameRunSummary, RunError>
-    where
-        FKind: FnMut(&S, SeatId) -> Result<RequestKind, RunError>,
-        FChoose: FnMut(&mut S, &mut Self, &Dispatch, &dyn Clock) -> Result<Action, RunError>,
-        FBeat: FnMut(u64),
-    {
+        request_kind: impl Fn(&B) -> RequestKind,
+        drive_dispatch: impl Fn(&B, &mut Self, Dispatch, &dyn Clock) -> Result<Transition, RunError>,
+        mut on_decision: impl FnMut(u64),
+    ) -> Result<GameRunSummary, RunError> {
         let seat_count = self.game.ruleset().seat_count();
         let initial_snapshot = self.game.snapshot();
         let seed = self.game.full_record().deal_seed().map(|r| r.seed);
@@ -730,19 +672,18 @@ impl Runner {
                         return Err(RunError::NoProgress);
                     }
                     for key in keys {
-                        let kind = request_kind_for(state, key.seat)?;
-                        let start = clock.now();
-                        let dispatch = self.dispatch_with_kind(key, kind, start)?;
-                        let action = match choose_action(state, self, &dispatch, clock) {
-                            Ok(action) => action,
+                        let bot = bots.get(key.seat).ok_or(RunError::InvalidSeats)?;
+                        let dispatch =
+                            self.dispatch_with_kind(key, request_kind(bot), clock.now())?;
+                        let id = dispatch.id;
+                        let transition = match drive_dispatch(bot, self, dispatch, clock) {
+                            Ok(transition) => transition,
                             Err(err) => {
-                                // Ensure no orphaned dispatch remains active if bot invocation fails.
-                                self.active_dispatches.remove(&dispatch.id);
+                                // Bot failures can occur before reply or expiry consumes the dispatch.
+                                self.active_dispatches.remove(&id);
                                 return Err(err);
                             }
                         };
-                        let end = clock.now();
-                        let transition = self.reply(dispatch.id, action, end)?;
                         decisions += 1;
                         on_decision(decisions);
 
@@ -778,20 +719,14 @@ impl Runner {
         FBeat: FnMut(u64),
     {
         self.validate_bot_only_seats(|s| bots.contains_key(s), bots.len())?;
-        let mut bots_ref = bots;
         self.run_bot_game_with(
-            &mut bots_ref,
+            bots,
             clock,
             verify_every_step,
-            |bots, seat| {
-                bots.get(seat)
-                    .map(SeatBot::request_kind)
-                    .ok_or(RunError::InvalidSeats)
-            },
-            |bots, _runner, dispatch, _clock| {
-                let bot = bots.get(dispatch.key.seat).ok_or(RunError::InvalidSeats)?;
-                bot.choose_request(&dispatch.request)
-                    .map_err(RunError::BotFailed)
+            SeatBot::request_kind,
+            |bot, runner, dispatch, clock| {
+                let action = bot.choose_request(&dispatch.request)?;
+                runner.reply(dispatch.id, action, clock.now())
             },
             on_decision,
         )
@@ -815,71 +750,56 @@ impl Runner {
 
     /// Drive a full bot-only game to completion with preemptive per-decision timeout supervision.
     ///
-    /// Unlike [`Runner::run_bot_game`], which invokes bots synchronously on the caller's thread,
-    /// this driver moves each seat's [`SeatBot`] onto a worker thread for each decision and waits
-    /// with `recv_timeout(self.limits.bot_timeout)`. If a bot blocks beyond `bot_timeout` (or
-    /// panics/disconnects), the pending dispatch is invalidated without mutating [`Game`], the
-    /// channel is dropped so any late completion is silently ignored, and
-    /// [`RunError::BotDecisionTimeout`] is returned promptly.
+    /// Each seat owns a worker. Each dispatch has a separate reply channel so an expired
+    /// response cannot satisfy a later request. A rules deadline expires the claim, while
+    /// a watchdog failure or worker disconnect preserves the pending game decision.
     pub fn run_bot_game_supervised(
         &mut self,
-        mut bots: SeatMap<SeatBot>,
+        bots: SeatMap<SeatBot>,
         clock: &dyn Clock,
         verify_every_step: bool,
     ) -> Result<GameRunSummary, RunError> {
         self.validate_bot_only_seats(|s| bots.contains_key(s), bots.len())?;
+        let workers = bots.map_values(|_, bot| {
+            let kind = bot.request_kind();
+            let (tx, rx) = mpsc::channel::<(Request, mpsc::Sender<Result<Action, BotError>>)>();
+            std::thread::spawn(move || {
+                for (request, reply) in rx {
+                    let _ = reply.send(bot.choose_request(&request));
+                }
+            });
+            (kind, tx)
+        });
         self.run_bot_game_with(
-            &mut bots,
+            &workers,
             clock,
             verify_every_step,
-            |bots, seat| {
-                bots.get(seat)
-                    .map(SeatBot::request_kind)
-                    .ok_or(RunError::InvalidSeats)
-            },
-            |bots, runner, dispatch, clock| {
-                let seat = dispatch.key.seat;
-                let seat_bot = bots.remove(seat).ok_or(RunError::InvalidSeats)?;
-                let request = dispatch.request.clone();
+            |(kind, _)| *kind,
+            |(_, worker), runner, dispatch, clock| {
+                let id = dispatch.id;
+                let (at, deadline) = runner.active_dispatches[&id]
+                    .deadline
+                    .ok_or(RunError::InvalidSeats)?;
+                let now = clock.now();
+                if now >= at {
+                    return runner.handle_deadline(id, deadline, now);
+                }
 
-                let (tx, rx) = std::sync::mpsc::channel();
-                std::thread::spawn(move || {
-                    let result = seat_bot.choose_request(&request);
-                    let _ = tx.send((seat_bot, result));
-                });
-
-                match rx.recv_timeout(runner.limits.bot_timeout) {
-                    Ok((seat_bot, result)) => {
-                        bots.insert(seat, seat_bot);
-                        result.map_err(RunError::BotFailed)
+                let (tx, rx) = mpsc::channel();
+                if worker.send((dispatch.request, tx)).is_err() {
+                    return runner.handle_deadline(id, Deadline::Watchdog, clock.now());
+                }
+                let result = rx.recv_timeout(at.saturating_sub(clock.now()));
+                let end = clock.now();
+                match result {
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        runner.handle_deadline(id, deadline, end)
                     }
-                    Err(
-                        std::sync::mpsc::RecvTimeoutError::Timeout
-                        | std::sync::mpsc::RecvTimeoutError::Disconnected,
-                    ) => {
-                        drop(rx);
-                        let end = clock.now();
-                        let pending = runner
-                            .active_dispatches
-                            .remove(&dispatch.id)
-                            .ok_or(RunError::StaleDispatch)?;
-                        let bot_id = match pending.controller {
-                            Controller::Bot(b) => Some(b),
-                            Controller::Human => None,
-                        };
-                        let elapsed = end
-                            .saturating_sub(pending.dispatched_at)
-                            .max(runner.limits.bot_timeout);
-                        Err(RunError::BotDecisionTimeout(TimeoutInfo {
-                            seat: pending.seat,
-                            phase: pending.phase,
-                            dispatch_id: dispatch.id,
-                            decision_key: pending.key,
-                            bot_id,
-                            elapsed,
-                            limit: runner.limits.bot_timeout,
-                        }))
+                    _ if end >= at => runner.handle_deadline(id, deadline, end),
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        runner.handle_deadline(id, Deadline::Watchdog, end)
                     }
+                    Ok(action) => runner.reply(id, action?, end),
                 }
             },
             |_| {},
@@ -903,8 +823,7 @@ mod tests {
     use crate::controller::{DrawDiscardBot, FaultInjectingBot, FaultMode, SeatBot};
     use crate::watchdog::{MonotonicClock, RunLimits};
 
-    #[test]
-    fn supervised_watchdog_preempts_blocking_bot_without_mutating_game() {
+    fn test_runner(limits: RunLimits) -> Runner {
         let ruleset = resolve_ruleset(&sichuan_xuezhan(), &[]).expect("valid sichuan ruleset");
         let seat_count = ruleset.seat_count();
 
@@ -934,18 +853,145 @@ mod tests {
         };
 
         let (game, _initial_transition) = Game::start(game_config).expect("valid game");
-        let status_before = game.status();
 
         let seats: SeatMap<Controller> = seat_count
             .seats()
             .map(|s| (s, Controller::Bot(BotId::new(format!("bot_{}", s.0)))))
             .collect();
 
-        let limits = RunLimits {
+        Runner::new(game, RunMode::EngineTest, seats, limits).expect("runner")
+    }
+
+    fn first_claim_window(limits: RunLimits) -> (Runner, Vec<DecisionKey>) {
+        let mut runner = test_runner(limits);
+        let bot = SeatBot::draw_discard(DrawDiscardBot::new());
+        loop {
+            let GameStatus::Waiting(keys) = runner.game().status() else {
+                panic!("expected a claim window");
+            };
+            if runner.game().snapshot().phase == Phase::DiscardClaims {
+                return (runner, keys);
+            }
+            for key in keys {
+                let d = runner.dispatch(key, Duration::ZERO).unwrap();
+                let action = bot.choose_request(&d.request).unwrap();
+                runner.reply(d.id, action, Duration::ZERO).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn retry_keeps_the_original_window_deadline_on_poll_and_reply() {
+        for poll in [true, false] {
+            let (mut runner, keys) = first_claim_window(RunLimits {
+                bot_timeout: Duration::from_millis(60),
+                response_limit: Duration::from_millis(100),
+                ..RunLimits::default()
+            });
+            let key = keys[0].clone();
+            let first = runner.dispatch(key.clone(), Duration::ZERO).unwrap();
+            let late = Duration::from_millis(200);
+            let before = runner.game().snapshot();
+            assert!(matches!(
+                runner.reply(first.id, Action::Pass, late),
+                Err(RunError::BotDecisionTimeout(_))
+            ));
+            assert_eq!(runner.game().snapshot(), before);
+
+            // The watchdog starts over on retry. The shared window has already closed.
+            let retry = runner.retry(key.clone(), late).unwrap();
+            let after_both = late + Duration::from_millis(70);
+            if poll {
+                runner.check_progress(after_both).unwrap();
+            } else {
+                runner.reply(retry.id, Action::Pass, after_both).unwrap();
+            }
+            assert_eq!(
+                runner.game().status(),
+                GameStatus::Waiting(keys[1..].to_vec())
+            );
+            assert!(
+                runner
+                    .game()
+                    .snapshot()
+                    .events
+                    .iter()
+                    .any(|e| e.cause.as_ref() == Some(&key)
+                        && matches!(e.kind, EventKind::Expired(_)))
+            );
+            assert_eq!(
+                runner.reply(retry.id, Action::Pass, after_both),
+                Err(RunError::StaleDispatch)
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_expiry_and_polling_share_the_last_decision() {
+        let (mut runner, keys) = first_claim_window(RunLimits::default());
+        runner.limits.max_decisions_per_game = runner.decisions_taken + 1;
+        let first = runner.dispatch(keys[0].clone(), Duration::ZERO).unwrap();
+        let second = runner.dispatch(keys[1].clone(), Duration::ZERO).unwrap();
+        runner.expire(first.id).unwrap();
+        let after_first = runner.game().snapshot();
+        assert_eq!(
+            runner.check_progress(Duration::from_secs(1)),
+            Err(RunError::NoProgress)
+        );
+        let retry = runner.retry(second.key, Duration::from_secs(1)).unwrap();
+        assert_eq!(runner.expire(retry.id), Err(RunError::NoProgress));
+        assert_eq!(runner.game().snapshot(), after_first);
+    }
+
+    #[test]
+    fn supervised_expiry_discards_the_late_action_and_reuses_the_seat() {
+        let (mut runner, keys) = first_claim_window(RunLimits {
+            response_limit: Duration::from_millis(10),
+            ..RunLimits::default()
+        });
+        let first = &keys[0];
+        assert_eq!(first.seat, SeatId::SOUTH);
+        runner.limits.max_decisions_per_game = runner.decisions_taken + keys.len() as u32 + 1;
+        let bots = runner
+            .game()
+            .ruleset()
+            .seat_count()
+            .seats()
+            .map(|seat| {
+                let bot = if seat == first.seat {
+                    SeatBot::draw_discard(FaultInjectingBot::new(
+                        DrawDiscardBot::new(),
+                        FaultMode::Sleep(Duration::from_millis(60)),
+                        0,
+                    ))
+                } else {
+                    SeatBot::draw_discard(DrawDiscardBot::new())
+                };
+                (seat, bot)
+            })
+            .collect();
+        let result = runner.run_bot_game_supervised(bots, &MonotonicClock::new(), false);
+        assert_eq!(result, Err(RunError::NoProgress));
+        let snapshot = runner.game().snapshot();
+        assert!(snapshot
+            .events
+            .iter()
+            .any(|e| e.cause.as_ref() == Some(first) && matches!(e.kind, EventKind::Expired(_))));
+        assert!(snapshot.events.iter().any(|e| e
+            .cause
+            .as_ref()
+            .is_some_and(|key| key.seat == first.seat)
+            && matches!(e.kind, EventKind::Attempted(Action::Draw))));
+    }
+
+    #[test]
+    fn supervised_watchdog_preempts_blocking_bot_without_mutating_game() {
+        let mut runner = test_runner(RunLimits {
             bot_timeout: Duration::from_millis(20),
             ..RunLimits::default()
-        };
-        let mut runner = Runner::new(game, RunMode::EngineTest, seats, limits).expect("runner");
+        });
+        let seat_count = runner.game().ruleset().seat_count();
+        let status_before = runner.game().status();
 
         let bots: SeatMap<SeatBot> = seat_count
             .seats()
