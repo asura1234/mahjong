@@ -46,7 +46,7 @@ pub fn shanten_with_wildcards(
         return 99;
     };
     let shapes = &ruleset.winning.accepted_shapes;
-    let (physical_table, quad_wild) = table_stock(
+    let (physical_table, wilds) = table_stock(
         ruleset,
         &tiles,
         melds,
@@ -68,7 +68,7 @@ pub fn shanten_with_wildcards(
     };
     let estimate_for = |bag: &Bag| {
         interpretations().try_fold(99, |best, (locked, table)| {
-            Some(best.min(best_estimate(shapes, bag, locked, &quad_wild, &table)?))
+            Some(best.min(best_estimate(shapes, bag, locked, &wilds, &table)?))
         })
     };
     let estimate = estimate_for(&b);
@@ -122,7 +122,7 @@ pub fn shanten_with_wildcards(
             return 1;
         }
         let known_min = interpretations()
-            .filter_map(|(locked, table)| known_estimate(shapes, &b, locked, &quad_wild, &table))
+            .filter_map(|(locked, table)| known_estimate(shapes, &b, locked, &wilds, &table))
             .min();
         // A known sibling cannot rule out a closer unresolved alternative.
         // Only promote the lower bound after testing every replacement.
@@ -322,6 +322,31 @@ fn playable(ruleset: &ResolvedRuleset, t: TileKind, missing_suit: Option<Suit>) 
             .any(|b| b.auto_replace && b.bonus_tiles.contains(&t))
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TableWild {
+    wild: Wild,
+    cfg: Option<usize>,
+}
+
+#[derive(Clone)]
+struct WildSupply {
+    held: Vec<TableWild>,
+    deck: Vec<TableWild>,
+    limits: Vec<usize>,
+    quad_usable: Counts,
+}
+
+impl Default for WildSupply {
+    fn default() -> Self {
+        Self {
+            held: Vec::new(),
+            deck: Vec::new(),
+            limits: Vec::new(),
+            quad_usable: [0; 34],
+        }
+    }
+}
+
 fn table_stock(
     ruleset: &ResolvedRuleset,
     tiles: &[TileKind],
@@ -329,7 +354,7 @@ fn table_stock(
     missing_suit: Option<Suit>,
     dynamic: &[TileKind],
     has_quad: bool,
-) -> (TableStock, Vec<Wild>) {
+) -> (TableStock, WildSupply) {
     let setup = &ruleset.setup;
     let configs = &setup.wildcards;
     let mut table = TableStock {
@@ -345,16 +370,40 @@ fn table_stock(
         wild_supply: [0; 34],
         has_wildcards: !configs.is_empty() || !dynamic.is_empty(),
     };
-    let mut quad_wild = vec![];
     // A pong and a concealed singleton can also form a quad.
     let stock_required = ruleset.winning.accepted_shapes.iter().any(needs_stock);
     let need_quad = (has_quad || stock_required) && table.has_wildcards;
     if !need_quad && !stock_required {
-        return (table, quad_wild);
+        return (table, WildSupply::default());
     }
+    let mut wilds = WildSupply {
+        limits: configs
+            .iter()
+            .map(|c| c.max_per_hand.map_or(usize::MAX, usize::from))
+            .collect(),
+        ..WildSupply::default()
+    };
+    let table_wild = |t: TileKind| {
+        if let Some((k, wild)) = wild_config(t, configs, dynamic) {
+            Some(TableWild { wild, cfg: Some(k) })
+        } else {
+            dynamic.contains(&t.base_kind()).then_some(TableWild {
+                wild: Wild {
+                    rule: WildcardConstraint::AnyPlayable,
+                    slot: None,
+                },
+                cfg: None,
+            })
+        }
+    };
     let mut held_jokers = TileCounts::new();
     let mut joker_stock = TileCounts::new();
+    let mut held_counts = TileCounts::new();
     for &t in tiles {
+        if need_quad {
+            held_counts.add(t, 1);
+            wilds.held.extend(table_wild(t));
+        }
         if let Some(i) = index(t) {
             table.printed[i] += 1;
         } else if t.is_joker() {
@@ -369,7 +418,7 @@ fn table_stock(
     // Table stock includes calls. A fifth represented copy for a standard
     // set and pair can use only a joker outside those calls.
     let mut exposed = TileCounts::from_tiles(melds.iter().flat_map(|m| m.tiles.iter().copied()));
-    let mut used = vec![(0usize, 0usize); configs.len()];
+    let mut cfg_supply = vec![[0u8; 34]; configs.len()];
     for (_, t) in expand_inventory(&setup.tile_inventory) {
         if !playable(ruleset, t, missing_suit) {
             continue;
@@ -380,34 +429,55 @@ fn table_stock(
         } else if t.is_joker() {
             joker_stock.add(t, 1);
         }
-        let available = need_quad && !exposed.remove(t, 1);
-        let wild = if let Some((k, w)) = wild_config(t, configs, dynamic) {
-            let (total, free) = &mut used[k];
-            *total += 1;
-            *free += usize::from(available);
-            let limit = configs[k].max_per_hand.map_or(usize::MAX, usize::from);
-            if available && *free <= limit {
-                quad_wild.push(w);
-            }
-            if *total > limit {
-                continue;
-            }
-            w
-        } else if dynamic.contains(&t.base_kind()) {
-            let w = Wild {
-                rule: WildcardConstraint::AnyPlayable,
-                slot: None,
-            };
-            if available {
-                quad_wild.push(w);
-            }
-            w
-        } else {
+        let non_exposed = !exposed.remove(t, 1);
+        let in_deck = need_quad && non_exposed && !held_counts.remove(t, 1);
+        let Some(tw) = table_wild(t) else {
             continue;
         };
-        for (i, supply) in table.wild_supply.iter_mut().enumerate() {
-            if printed != Some(i) && wild.permits(i, false) {
-                *supply = supply.saturating_add(1);
+        // Slots sharing a limit can serve different faces. Cap each face
+        // independently and keep each distinct slot for the joint search.
+        let (supply, limit) = if let Some(k) = tw.cfg {
+            let limit = wilds.limits[k];
+            if in_deck && wilds.deck.iter().filter(|&&x| x == tw).count() < limit {
+                wilds.deck.push(tw);
+            }
+            (&mut cfg_supply[k], limit.min(u8::MAX as usize) as u8)
+        } else {
+            if in_deck {
+                wilds.deck.push(tw);
+            }
+            (&mut table.wild_supply, u8::MAX)
+        };
+        for (i, count) in supply.iter_mut().enumerate() {
+            if *count < limit && printed != Some(i) && tw.wild.permits(i, false) {
+                *count += 1;
+            }
+        }
+    }
+    for supply in cfg_supply {
+        for (count, n) in table.wild_supply.iter_mut().zip(supply) {
+            *count = count.saturating_add(n);
+        }
+    }
+    if need_quad {
+        // Four naturals can use at most two jokers to make two pungs.
+        let mut used = vec![0; configs.len()];
+        for (i, usable) in wilds.quad_usable.iter_mut().enumerate() {
+            used.fill(0);
+            for tw in wilds.held.iter().chain(&wilds.deck) {
+                if !tw.wild.permits(i, false) {
+                    continue;
+                }
+                if let Some(k) = tw.cfg {
+                    if used[k] >= wilds.limits[k] {
+                        continue;
+                    }
+                    used[k] += 1;
+                }
+                *usable += 1;
+                if *usable == 2 {
+                    break;
+                }
             }
         }
     }
@@ -420,7 +490,7 @@ fn table_stock(
             }
         }
     }
-    (table, quad_wild)
+    (table, wilds)
 }
 
 // An unestimated alternative could beat every known distance. Only prune
@@ -429,11 +499,11 @@ fn best_estimate(
     ps: &[HandPattern],
     b: &Bag,
     locked: &[SetGroup],
-    quad_wild: &[Wild],
+    wilds: &WildSupply,
     table: &TableStock,
 ) -> Option<i8> {
     ps.iter().try_fold(99, |best, p| {
-        Some(best.min(distance(p, b, locked, quad_wild, table)?))
+        Some(best.min(distance(p, b, locked, wilds, table)?))
     })
 }
 
@@ -442,13 +512,13 @@ fn known_estimate(
     ps: &[HandPattern],
     b: &Bag,
     locked: &[SetGroup],
-    quad_wild: &[Wild],
+    wilds: &WildSupply,
     table: &TableStock,
 ) -> Option<i8> {
     ps.iter()
         .filter_map(|p| match p {
-            HandPattern::AnyOf(ps) => known_estimate(ps, b, locked, quad_wild, table),
-            _ => distance(p, b, locked, quad_wild, table),
+            HandPattern::AnyOf(ps) => known_estimate(ps, b, locked, wilds, table),
+            _ => distance(p, b, locked, wilds, table),
         })
         .filter(|&k| k < 99)
         .min()
@@ -460,7 +530,7 @@ fn distance(
     p: &HandPattern,
     b: &Bag,
     locked: &[SetGroup],
-    quad_wild: &[Wild],
+    wilds: &WildSupply,
     table: &TableStock,
 ) -> Option<i8> {
     let wild = b.wild.len() as i8;
@@ -486,7 +556,7 @@ fn distance(
                 run: !*forbid_sequences,
                 pung: !*require_sequences,
                 pair_ranks: pair_ranks.as_deref(),
-                quad_wild,
+                wilds,
                 best: 0,
             };
             let left = *sets - locked.len() as u8;
@@ -525,12 +595,12 @@ fn distance(
             let pair = ORPHANS.iter().any(|&i| b.n[i] > 1);
             (13 - distinct - i8::from(pair) - wild).max(-1)
         }
-        HandPattern::AnyOf(ps) => return best_estimate(ps, b, locked, quad_wild, table),
-        HandPattern::AllOf(ps) => return conjunction_distance(ps, b, locked, quad_wild, table),
+        HandPattern::AnyOf(ps) => return best_estimate(ps, b, locked, wilds, table),
+        HandPattern::AllOf(ps) => return conjunction_distance(ps, b, locked, wilds, table),
         HandPattern::Custom(id)
             if matches!(id.as_str(), "qing_yi_se" | "hun_yi_se" | "jiang_jiang_hu") =>
         {
-            return conjunction_distance(std::slice::from_ref(p), b, locked, quad_wild, table)
+            return conjunction_distance(std::slice::from_ref(p), b, locked, wilds, table)
         }
         HandPattern::AllHonors => {
             if locked
@@ -551,7 +621,7 @@ fn distance(
                 .max(-1)
         }
         HandPattern::Custom(id) if id.as_str() == "zi_shun" => {
-            honor_distance(b, locked, 4, 0, quad_wild, table)
+            honor_distance(b, locked, 4, 0, wilds, table)
         }
         HandPattern::Custom(id) if id.as_str() == "san_jin_dao" => (2 - wild).max(-1),
         HandPattern::Custom(id) if id.as_str() == "si_hong_zhong" => (3 - wild).max(-1),
@@ -617,7 +687,7 @@ fn distance(
                         }
                         "zu_he_long" | "knitted_straight" if locked.len() <= 1 => {
                             9 - used
-                                + distance(&standard(1), &rest, locked, quad_wild, table)
+                                + distance(&standard(1), &rest, locked, wilds, table)
                                     .expect("standard distance")
                         }
                         _ => 99,
@@ -667,13 +737,13 @@ fn distance(
                     &[shape, HandPattern::Custom("qing_yi_se".into())],
                     b,
                     locked,
-                    quad_wild,
+                    wilds,
                     table,
                 );
             }
-            return distance(&shape, b, locked, quad_wild, table);
+            return distance(&shape, b, locked, wilds, table);
         }
-        HandPattern::Not(inner) => return negated_distance(inner, b, locked, quad_wild, table),
+        HandPattern::Not(inner) => return negated_distance(inner, b, locked, wilds, table),
         _ => 99,
     })
 }
@@ -690,6 +760,10 @@ struct QuadFace {
 struct QuadSearch<'a> {
     uncapped: &'a [QuadFace],
     wild_supply: &'a Counts,
+    limits: &'a [usize],
+    held_cfg: Vec<usize>,
+    used_cfg: Vec<usize>,
+    drawn_cfg: Vec<usize>,
     total_quads: usize,
     deficit: i8,
     best: i8,
@@ -702,13 +776,22 @@ impl QuadSearch<'_> {
         slots_left: usize,
         extended: usize,
         ext_draws: usize,
-        held_wild: &mut [Wild],
-        deck_wild: &mut [Wild],
+        held_wild: &mut [TableWild],
+        deck_wild: &mut [TableWild],
     ) {
         let Some(&q) = self.uncapped.get(idx) else {
             // One exchange can break a quad and extend another. The winning
             // draw can supply the last fifth without a prior exchange.
-            let removals = (self.total_quads - extended) as i8;
+            // A drawn extension can displace a held sibling from its
+            // allowance, even if that sibling extends no quad.
+            let evictions: usize = self
+                .held_cfg
+                .iter()
+                .zip(&self.drawn_cfg)
+                .zip(self.limits)
+                .map(|((&h, &d), &limit)| h.saturating_add(d).saturating_sub(limit))
+                .sum();
+            let removals = (self.total_quads - extended + evictions) as i8;
             let draw_bound = ext_draws as i8 - 1;
             self.best = self
                 .best
@@ -732,31 +815,46 @@ impl QuadSearch<'_> {
         // A locked face has no discard branch. Each successful path must
         // cover it with its own fifth or a distinct compatible wildcard.
         let deck_face = q.face.filter(|&i| self.wild_supply[i] > 0);
-        let mut extend = |held: &mut [Wild], deck: &mut [Wild], draws| {
-            self.search(idx + 1, slots, extended + 1, draws, held, deck);
-        };
+        let mut extend =
+            |held: &mut [TableWild], deck: &mut [TableWild], cfg: Option<usize>, draw| {
+                if let Some(k) = cfg {
+                    if self.used_cfg[k] >= self.limits[k] {
+                        return;
+                    }
+                    self.used_cfg[k] += 1;
+                    self.drawn_cfg[k] += draw;
+                }
+                self.search(idx + 1, slots, extended + 1, ext_draws + draw, held, deck);
+                if let Some(k) = cfg {
+                    self.used_cfg[k] -= 1;
+                    self.drawn_cfg[k] -= draw;
+                }
+            };
         if let Some(face) = q.face {
-            for_matching_wild(held_wild, face, |rest| extend(rest, deck_wild, ext_draws));
+            for_matching_wild(held_wild, face, |rest, cfg| extend(rest, deck_wild, cfg, 0));
         }
         if q.own_fifth {
-            extend(held_wild, deck_wild, ext_draws + 1);
+            extend(held_wild, deck_wild, None, 1);
         }
         if let Some(face) = deck_face {
-            for_matching_wild(deck_wild, face, |rest| {
-                extend(held_wild, rest, ext_draws + 1)
-            });
+            for_matching_wild(deck_wild, face, |rest, cfg| extend(held_wild, rest, cfg, 1));
         }
     }
 }
 
-// Try each eligible domain once, reserving that copy for this face.
-fn for_matching_wild(wilds: &mut [Wild], face: usize, mut visit: impl FnMut(&mut [Wild])) {
+// Try each eligible domain and allowance once, reserving that copy for this face.
+fn for_matching_wild(
+    wilds: &mut [TableWild],
+    face: usize,
+    mut visit: impl FnMut(&mut [TableWild], Option<usize>),
+) {
     for i in 0..wilds.len() {
-        if !wilds[i].permits(face, false) || wilds[..i].contains(&wilds[i]) {
+        let tw = wilds[i];
+        if !tw.wild.permits(face, false) || wilds[..i].contains(&tw) {
             continue;
         }
         wilds.swap(0, i);
-        visit(&mut wilds[1..]);
+        visit(&mut wilds[1..], tw.cfg);
         wilds.swap(0, i);
     }
 }
@@ -768,7 +866,7 @@ fn negated_distance(
     inner: &HandPattern,
     b: &Bag,
     locked: &[SetGroup],
-    quad_wild: &[Wild],
+    wilds: &WildSupply,
     table: &TableStock,
 ) -> Option<i8> {
     match inner {
@@ -822,25 +920,23 @@ fn negated_distance(
             }
             uncapped.sort_by_key(|q| !q.locked);
 
-            // The per-hand supply already includes held copies. Only those
-            // copies can extend a represented face without another draw.
-            let mut deck_wild = if table.in_conjunction {
-                quad_wild.to_vec()
+            let (mut held_wild, mut deck_wild) = if table.in_conjunction {
+                (wilds.held.clone(), wilds.deck.clone())
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
-            let mut held_wild = Vec::new();
-            if table.in_conjunction {
-                for &w in &b.wild {
-                    if let Some(pos) = deck_wild.iter().position(|x| *x == w) {
-                        deck_wild.swap_remove(pos);
-                        held_wild.push(w);
-                    }
-                }
+            // Conjunction filtering already charged discarded wildcards in the deficit.
+            let mut held_cfg = vec![0; wilds.limits.len()];
+            for k in held_wild.iter().filter_map(|tw| tw.cfg) {
+                held_cfg[k] += 1;
             }
             let mut search = QuadSearch {
                 uncapped: &uncapped,
                 wild_supply: &table.wild_supply,
+                limits: &wilds.limits,
+                held_cfg,
+                used_cfg: vec![0; wilds.limits.len()],
+                drawn_cfg: vec![0; wilds.limits.len()],
                 total_quads: capped_quads + uncapped.len(),
                 deficit: table.deficit(b, locked),
                 best: 99,
@@ -884,7 +980,7 @@ fn conjunction_distance(
     ps: &[HandPattern],
     b: &Bag,
     locked: &[SetGroup],
-    quad_wild: &[Wild],
+    wilds: &WildSupply,
     table: &TableStock,
 ) -> Option<i8> {
     // A conjunction needs at least as many draws as every required
@@ -935,9 +1031,10 @@ fn conjunction_distance(
                 table.wild_supply[i] = 0;
             }
         }
-        filtered
-            .wild
-            .retain(|w| (0..34).any(|i| allows(face(i)) && w.permits(i, false)));
+        let allowed_wild = |w: &Wild| (0..34).any(|i| allows(face(i)) && w.permits(i, false));
+        filtered.wild.retain(allowed_wild);
+        let mut filtered_wilds = wilds.clone();
+        filtered_wilds.held.retain(|tw| allowed_wild(&tw.wild));
         ps.iter()
             .filter_map(|q| match q {
                 HandPattern::Custom(id)
@@ -945,7 +1042,7 @@ fn conjunction_distance(
                 {
                     Some(table.deficit(&filtered, locked).max(-1))
                 }
-                _ => distance(q, &filtered, locked, quad_wild, &table),
+                _ => distance(q, &filtered, locked, &filtered_wilds, &table),
             })
             .max()
     };
@@ -963,7 +1060,7 @@ fn honor_distance(
     locked: &[SetGroup],
     sets: u8,
     offset: usize,
-    quad_wild: &[Wild],
+    wilds: &WildSupply,
     table: &TableStock,
 ) -> i8 {
     if sets as usize <= locked.len() {
@@ -984,11 +1081,11 @@ fn honor_distance(
         rest.wild.truncate(rest.wild.len() - used);
         let cost = (missing - used) as i8;
         best = best.min(
-            cost + distance(&standard(sets - 1), &rest, locked, quad_wild, table)
+            cost + distance(&standard(sets - 1), &rest, locked, wilds, table)
                 .expect("standard distance"),
         );
         if missing < 3 && cost <= best {
-            best = best.min(cost + honor_distance(&rest, locked, sets - 1, i, quad_wild, table));
+            best = best.min(cost + honor_distance(&rest, locked, sets - 1, i, wilds, table));
         }
     }
     best
@@ -1002,7 +1099,7 @@ struct Distance<'a> {
     pung: bool,
     pair_ranks: Option<&'a [u8]>,
     best: u8,
-    quad_wild: &'a [Wild],
+    wilds: &'a WildSupply,
 }
 impl Distance<'_> {
     // A set never straddles two suits or a suit and honors. Split the
@@ -1087,12 +1184,7 @@ impl Distance<'_> {
                 if copies == 4 {
                     // With one joker the four naturals can form a pair and
                     // a pung (even for SetsOnly). Two jokers permit two pungs.
-                    let usable = self
-                        .quad_wild
-                        .iter()
-                        .filter(|w| w.permits(i, false))
-                        .take(2)
-                        .count();
+                    let usable = self.wilds.quad_usable[i];
                     if pair && usable >= 1 {
                         self.walk(n, i + 1, sets - 1, false, kept + 4, singles);
                     }
@@ -1205,7 +1297,10 @@ mod tests {
         for id in ["kokushi", "shi_san_yao"] {
             let alias = HandPattern::Custom(id.into());
             // Six distinct orphans and no pair.
-            assert_eq!(distance(&alias, &b, &[], &[], &STANDARD_TABLE), Some(7));
+            assert_eq!(
+                distance(&alias, &b, &[], &WildSupply::default(), &STANDARD_TABLE),
+                Some(7)
+            );
             rules.winning.accepted_shapes = vec![standard(4), alias];
             assert_eq!(
                 (
@@ -1228,7 +1323,7 @@ mod tests {
                 &HandPattern::Custom(id.into()),
                 &hand,
                 &[],
-                &[],
+                &WildSupply::default(),
                 &STANDARD_TABLE,
             )
         };
@@ -1293,7 +1388,7 @@ mod tests {
             [jiang, AllHonors],
         ] {
             assert_eq!(
-                conjunction_distance(&pair, &hand, &[], &[], &STANDARD_TABLE),
+                conjunction_distance(&pair, &hand, &[], &WildSupply::default(), &STANDARD_TABLE),
                 Some(99)
             );
         }
@@ -1415,8 +1510,8 @@ mod tests {
         tiles[6] = face(1);
         let hand = &tiles[..13];
         let b = bag(hand, &[], &dynamic).unwrap();
-        let (table, _) = table_stock(&rules, hand, &[], None, &dynamic, false);
-        assert_eq!(distance(&yao, &b, &[], &[], &table), Some(0));
+        let (table, wilds) = table_stock(&rules, hand, &[], None, &dynamic, false);
+        assert_eq!(distance(&yao, &b, &[], &wilds, &table), Some(0));
         rules.winning.accepted_shapes = vec![AllOf(vec![yao.clone()])];
         assert_eq!(shanten_with_wildcards(&rules, hand, &[], None, &dynamic), 1);
         rules.setup.tile_inventory = TileInventorySpec::Standard136;
@@ -1453,21 +1548,25 @@ mod tests {
     #[test]
     fn an_unknown_alternative_cannot_force_an_honors_bound_or_hide_a_standard_wait() {
         use HandPattern::*;
+        let wilds = WildSupply::default();
         let mut tiles = [1, 2, 3, 4, 5, 6, 7, 8, 9, 5]
             .map(|n| TileKind::suited(Suit::Wan, n))
             .to_vec();
         tiles.extend([TileKind::Wind(Wind::East); 3]);
         let hand = bag(&tiles, &[], &[]).unwrap();
         let unknown = Not(Box::new(AllOf(vec![AllHonors])));
-        assert_eq!(distance(&unknown, &hand, &[], &[], &STANDARD_TABLE), None);
+        assert_eq!(
+            distance(&unknown, &hand, &[], &wilds, &STANDARD_TABLE),
+            None
+        );
         let alternatives = AnyOf(vec![AllHonors, unknown.clone()]);
         assert_eq!(
-            distance(&alternatives, &hand, &[], &[], &STANDARD_TABLE),
+            distance(&alternatives, &hand, &[], &wilds, &STANDARD_TABLE),
             None
         );
         let shapes = [AnyOf(vec![unknown.clone(), standard(4)])];
         assert_eq!(
-            best_estimate(&shapes, &hand, &[], &[], &STANDARD_TABLE),
+            best_estimate(&shapes, &hand, &[], &wilds, &STANDARD_TABLE),
             None
         );
 
@@ -1489,7 +1588,7 @@ mod tests {
             // The mixed flush alone supplies a zero lower bound, even
             // when an alternative inside the conjunction is unknown.
             assert_eq!(
-                best_estimate(&shapes, &hand, &[], &[], &STANDARD_TABLE),
+                best_estimate(&shapes, &hand, &[], &wilds, &STANDARD_TABLE),
                 Some(0)
             );
             rules.winning.accepted_shapes = shapes;
@@ -1567,8 +1666,8 @@ mod tests {
         assert_eq!(shanten(&rules, &hand[..8], &calls, None), -1);
         // Two exposed Fly leave only two physical wildcards.
         assert_eq!(shanten(&rules, &[fly; 3], &calls, None), 99);
-        let (_, quad_wild) = table_stock(&rules, &hand[..8], &calls, None, &[], true);
-        assert_eq!(quad_wild.len(), 2);
+        let (_, wilds) = table_stock(&rules, &hand[..8], &calls, None, &[], true);
+        assert_eq!(wilds.held.len() + wilds.deck.len(), 2);
     }
 
     #[test]
@@ -1685,11 +1784,11 @@ mod tests {
         hand[12] = wind;
         for (other, removals) in [(face(25), 1), (dragon, 2)] {
             hand[11] = other;
-            let (table, _) = table_stock(&rules, &hand[..13], &[], None, &[], false);
+            let (table, wilds) = table_stock(&rules, &hand[..13], &[], None, &[], false);
             let b = bag(&hand[..13], &rules.setup.wildcards, &[]).unwrap();
-            assert_eq!(distance(&simples, &b, &[], &[], &table), Some(0));
+            assert_eq!(distance(&simples, &b, &[], &wilds, &table), Some(0));
             assert_eq!(
-                conjunction_distance(std::slice::from_ref(&simples), &b, &[], &[], &table),
+                conjunction_distance(std::slice::from_ref(&simples), &b, &[], &wilds, &table),
                 Some(removals)
             );
             assert_eq!(shanten(&rules, &hand[..13], &[], None), 0);
@@ -1697,9 +1796,9 @@ mod tests {
         }
         // No natural simple in stock, but the printed wind joker is drawable.
         rules.setup.tile_inventory = TileInventorySpec::Custom(vec![(wind, 1)]);
-        let (table, _) = table_stock(&rules, &[], &[], None, &[], false);
+        let (table, wilds) = table_stock(&rules, &[], &[], None, &[], false);
         let empty = bag(&[], &[], &[]).unwrap();
-        assert_eq!(distance(&simples, &empty, &[], &[], &table), Some(13));
+        assert_eq!(distance(&simples, &empty, &[], &wilds, &table), Some(13));
     }
 
     #[test]
@@ -1741,6 +1840,7 @@ mod tests {
     #[test]
     fn negated_predicates_without_a_safe_bound_remain_unresolved() {
         use HandPattern::*;
+        let wilds = WildSupply::default();
         let hand = bag(&two_replacements(), &[], &[]).unwrap();
         for inner in [
             AllHonors,
@@ -1749,10 +1849,10 @@ mod tests {
             Not(Box::new(Custom("yao_jiu".into()))),
         ] {
             let shape = Not(Box::new(inner));
-            assert_eq!(distance(&shape, &hand, &[], &[], &STANDARD_TABLE), None);
+            assert_eq!(distance(&shape, &hand, &[], &wilds, &STANDARD_TABLE), None);
             let alternatives = [AnyOf(vec![standard(4), shape])];
             assert_eq!(
-                best_estimate(&alternatives, &hand, &[], &[], &STANDARD_TABLE),
+                best_estimate(&alternatives, &hand, &[], &wilds, &STANDARD_TABLE),
                 None
             );
         }
@@ -1843,6 +1943,121 @@ mod tests {
         let mut kong = call(MeldKind::OpenKong, [i; 3]);
         kong.tiles.push(face(i));
         kong
+    }
+
+    fn joker(slot: u8) -> TileKind {
+        TileKind::Joker(JokerSlot::Specific(slot))
+    }
+
+    fn no_gen_with_shared_jokers(
+        slots: [u8; 2],
+        constraint: WildcardConstraint,
+    ) -> ResolvedRuleset {
+        let mut rules = no_gen_with_suited_red(1);
+        rules.setup.tile_inventory = TileInventorySpec::Vietnamese160;
+        rules.setup.wildcards[0].wildcards = slots.map(joker).to_vec();
+        rules.setup.wildcards[0].constraint = constraint;
+        rules
+    }
+
+    #[test]
+    fn either_held_joker_needs_a_separate_allowance_for_the_second_kong() {
+        let shared = no_gen_with_shared_jokers([0, 1], WildcardConstraint::AnyPlayable);
+        let mut suited = shared.clone();
+        suited.setup.wildcards.push(WildcardConfig {
+            wildcards: vec![joker(4)],
+            constraint: WildcardConstraint::SuitedOnly,
+            ..shared.setup.wildcards[0].clone()
+        });
+        let calls = [10, 16].map(open_kong);
+        for held in [0, 1] {
+            let mut hand = [0, 4, 8, 19, 22, 25].map(face).to_vec();
+            hand.push(joker(held));
+            assert_eq!(shanten(&shared, &hand, &calls, None), 99);
+            let before = shanten(&suited, &hand, &calls, None);
+            hand.push(joker(4));
+            assert_eq!((before, shanten(&suited, &hand, &calls, None)), (0, -1));
+        }
+    }
+
+    #[test]
+    fn extending_east_requires_discarding_the_shared_dragon_joker() {
+        let rules = no_gen_with_shared_jokers([5, 6], WildcardConstraint::HonorOnly);
+        let calls = [open_kong(27)];
+        let mut hand = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map(face);
+        hand[9] = joker(5);
+        let score = |n| shanten(&rules, &hand[..n], &calls, None);
+        assert_eq!((score(10), score(11)), (1, 0));
+
+        // Check the eviction cost before the exact wait check can mask a zero bound.
+        let b = bag(&hand[..10], &rules.setup.wildcards, &[]).unwrap();
+        let (locked, declared) = declared_variants(&calls, false).unwrap().pop().unwrap();
+        let (mut table, wilds) = table_stock(&rules, &hand[..10], &calls, None, &[], false);
+        table.declared = declared;
+        assert_eq!(
+            best_estimate(&rules.winning.accepted_shapes, &b, &locked, &wilds, &table),
+            Some(1)
+        );
+    }
+
+    #[test]
+    fn east_and_red_cannot_both_draw_from_one_honor_allowance() {
+        let rules = no_gen_with_shared_jokers([5, 6], WildcardConstraint::HonorOnly);
+        let calls = [27, 31].map(open_kong);
+        let hand = [0, 1, 2, 3, 4, 5, 6].map(face);
+        assert_eq!(shanten(&rules, &hand, &calls, None), 99);
+    }
+
+    #[test]
+    fn the_later_wind_joker_can_extend_east() {
+        let rules = no_gen_with_shared_jokers([5, 6], WildcardConstraint::HonorOnly);
+        let calls = [open_kong(27)];
+        let hand = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9].map(face);
+        let (table, _) = table_stock(&rules, &hand, &calls, None, &[], false);
+        assert_eq!(table.wild_supply[27], 1);
+        assert!(winning_tiles(&rules, &hand, &calls, &[], None, None).contains(&joker(6)));
+        assert_eq!(shanten(&rules, &hand, &calls, None), 0);
+    }
+
+    #[test]
+    fn a_held_dynamic_wildcard_is_not_also_a_drawable_extension() {
+        use HandPattern::*;
+        let mut rules = rules();
+        rules.winning.accepted_shapes = vec![AllOf(vec![Not(Box::new(Custom("gen".into())))])];
+        let calls = [27, 31].map(open_kong);
+        let hand = [0, 1, 2, 3, 4, 5, 6].map(face);
+        let dynamic = [face(6)];
+        for (copies, expected) in [(1, 99), (2, 0)] {
+            let mut stock = vec![(face(27), 4), (face(31), 4), (dynamic[0], copies)];
+            stock.extend((0..6).map(|i| (face(i), 1)));
+            rules.setup.tile_inventory = TileInventorySpec::Custom(stock);
+            assert_eq!(
+                shanten_with_wildcards(&rules, &hand, &calls, None, &dynamic),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn standard_quads_count_each_shared_allowance_once_per_face() {
+        let supply = |slots, constraint, held: &[TileKind]| {
+            let mut rules = no_gen_with_shared_jokers(slots, constraint);
+            rules.winning.accepted_shapes = vec![standard(4)];
+            let mut hand = vec![face(27); 4];
+            hand.extend_from_slice(held);
+            table_stock(&rules, &hand, &[], None, &[], true)
+                .1
+                .quad_usable
+        };
+        for held in [&[][..], &[joker(0)], &[joker(1)]] {
+            assert_eq!(
+                supply([0, 1], WildcardConstraint::AnyPlayable, held),
+                [1; 34]
+            );
+        }
+        let honors = supply([5, 6], WildcardConstraint::HonorOnly, &[]);
+        assert_eq!((honors[27], honors[31]), (1, 1));
+        assert_eq!(honors[0], 0);
     }
 
     fn no_gen_with_red_and_green(green_limit: u8) -> ResolvedRuleset {
@@ -1959,11 +2174,11 @@ mod tests {
         let mut hand = [jokers[0]; 13];
         hand[4..8].fill(jokers[1]);
         hand[8..].copy_from_slice(&[0, 1, 2, 3, 4].map(face));
-        let (table, _) = table_stock(&rules, &hand, &[], None, &[], false);
+        let (table, wilds) = table_stock(&rules, &hand, &[], None, &[], false);
         assert_eq!(table.uncapped_joker_quads, 2);
         let b = bag(&hand, &rules.setup.wildcards, &[]).unwrap();
         assert_eq!(
-            best_estimate(&rules.winning.accepted_shapes, &b, &[], &[], &table),
+            best_estimate(&rules.winning.accepted_shapes, &b, &[], &wilds, &table),
             Some(1)
         );
         assert_eq!(shanten(&rules, &hand, &[], None), 1);
@@ -2040,10 +2255,10 @@ mod tests {
         hand[4] = face(16);
         let tiles = &hand[..13];
         let b = bag(tiles, &rules.setup.wildcards, &[]).unwrap();
-        let (table, _) = table_stock(&rules, tiles, &[], None, &[], false);
-        assert_eq!(distance(&no_gen, &b, &[], &[], &table), Some(1));
+        let (table, wilds) = table_stock(&rules, tiles, &[], None, &[], false);
+        assert_eq!(distance(&no_gen, &b, &[], &wilds, &table), Some(1));
         assert_eq!(
-            distance(&AllOf(vec![no_gen.clone()]), &b, &[], &[], &table),
+            distance(&AllOf(vec![no_gen.clone()]), &b, &[], &wilds, &table),
             Some(0)
         );
 
@@ -2052,8 +2267,8 @@ mod tests {
         stock.push((fly, 5));
         rules.setup.tile_inventory = TileInventorySpec::Custom(stock);
         rules.setup.wildcards[0].max_per_hand = None;
-        let (table, _) = table_stock(&rules, tiles, &[], None, &[], false);
-        assert_eq!(distance(&no_gen, &b, &[], &[], &table), None);
+        let (table, wilds) = table_stock(&rules, tiles, &[], None, &[], false);
+        assert_eq!(distance(&no_gen, &b, &[], &wilds, &table), None);
         assert_eq!(shanten(&rules, tiles, &[], None), 0);
         hand[13] = fly;
         assert_eq!(shanten(&rules, &hand, &[], None), -1);
@@ -2088,9 +2303,9 @@ mod tests {
         let hand = [31, 31, 31, 32, 32, 32, 33, 33, 33, 27, 27].map(face);
         let b = bag(&hand[..10], &[], &[]).unwrap();
         let (locked, declared) = declared_variants(&calls, true).unwrap().pop().unwrap();
-        let (mut table, _) = table_stock(&rules, &hand[..10], &calls, None, &[], false);
+        let (mut table, wilds) = table_stock(&rules, &hand[..10], &calls, None, &[], false);
         table.declared = declared;
-        assert_eq!(distance(&no_gen, &b, &locked, &[], &table), None);
+        assert_eq!(distance(&no_gen, &b, &locked, &wilds, &table), None);
         assert_eq!(shanten(&rules, &hand[..10], &calls, None), 0);
         assert_eq!(shanten(&rules, &hand, &calls, None), -1);
     }
@@ -2098,6 +2313,7 @@ mod tests {
     #[test]
     fn unresolved_negation_tests_replacement_waits_before_using_a_known_bound() {
         use HandPattern::*;
+        let wilds = WildSupply::default();
         let mut rules = rules();
         // This property is equivalent to all simples but has no direct estimate.
         let unknown = Not(Box::new(AllOf(vec![Custom("yao_jiu".into())])));
@@ -2106,9 +2322,12 @@ mod tests {
         let close = [1, 3, 5, 7, 10, 12, 14, 16, 19, 21, 23, 25, 27, 27].map(face);
         let b = bag(&close[..13], &[], &[]).unwrap();
         let shapes = &rules.winning.accepted_shapes;
-        assert_eq!(distance(&unknown, &b, &[], &[], &STANDARD_TABLE), None);
-        assert_eq!(best_estimate(shapes, &b, &[], &[], &STANDARD_TABLE), None);
-        assert!(known_estimate(shapes, &b, &[], &[], &STANDARD_TABLE).unwrap() >= 2);
+        assert_eq!(distance(&unknown, &b, &[], &wilds, &STANDARD_TABLE), None);
+        assert_eq!(
+            best_estimate(shapes, &b, &[], &wilds, &STANDARD_TABLE),
+            None
+        );
+        assert!(known_estimate(shapes, &b, &[], &wilds, &STANDARD_TABLE).unwrap() >= 2);
         let mut far = two_replacements().to_vec();
         far.push(face(29));
         for len in [13, 14] {
@@ -2139,7 +2358,7 @@ mod tests {
                 &[HandPattern::Custom(id.into())],
                 &hand,
                 &[],
-                &[],
+                &WildSupply::default(),
                 &STANDARD_TABLE,
             )
         };

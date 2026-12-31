@@ -745,3 +745,45 @@ fn extending_east_cannot_supply_a_second_locked_suited_kong() {
     hand.push(hand[0]);
     assert_eq!((before, shanten(&r, &hand, &calls, None)), (2, 1));
 }
+
+#[test]
+fn either_joker_in_a_shared_allowance_can_extend_a_locked_kong_from_hand() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let joker = |slot| TileKind::Joker(JokerSlot::Specific(slot));
+    let mut preset = preset_by_id("vietnam-160").unwrap();
+    // Slots 0 and 1 now share one AnyPlayable allowance. Slot 4 remains suited.
+    preset.rules.retain(|rule| rule.id.as_str() != "thung_dots");
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        match &mut clause.effect {
+            Effect::ConfigureWildcard(w) if w.wildcards == [joker(0)] => {
+                w.wildcards.push(joker(1));
+            }
+            Effect::AcceptShape(shape) => {
+                let no_gen = HandPattern::Not(Box::new(HandPattern::Custom("gen".into())));
+                *shape = HandPattern::AllOf(vec![no_gen]);
+            }
+            _ => {}
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let calls: Vec<_> = tiles("", "28", "")
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| Meld {
+            id: MeldId(i as _),
+            kind: MeldKind::OpenKong,
+            tiles: vec![t; 4],
+            from: Some(SeatId::WEST),
+            claimed_tile: Some(t),
+            concealed: false,
+        })
+        .collect();
+    for held in [0, 1] {
+        let mut hand = tiles("159", "", "258");
+        hand.push(joker(held));
+        let waits = winning_tiles(&r, &hand, &calls, &[], None, None);
+        assert!(!waits.contains(&joker(1 - held)));
+        check_wait(&r, hand, &calls, joker(4));
+    }
+}
