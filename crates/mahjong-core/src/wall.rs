@@ -222,17 +222,23 @@ impl Wall {
         Some(tile)
     }
 
+    /// Upper tile of a one-based stack counted from the tail.
+    fn upper_slot(end: usize, stack: usize, order: StackReadOrder) -> Option<usize> {
+        if stack == 0 {
+            return None;
+        }
+        Some(
+            end.checked_sub(stack.checked_mul(2)?)?
+                + usize::from(order == StackReadOrder::LowerThenUpper),
+        )
+    }
+
     /// Move a buried marker into the reserved slot, keeping the other
     /// tiles in draw order. The deal event retains the original stack order.
     pub(crate) fn protect_stack(&mut self, stack: usize) -> Option<(PhysicalTileId, TileKind)> {
         let end = self.cursor.dead_wall_end;
-        let slot = end.checked_sub(stack.checked_mul(2)?)?
-            + usize::from(self.procedure.stack_order == StackReadOrder::LowerThenUpper);
-        if stack == 0
-            || slot < self.cursor.head
-            || end != self.cursor.tail + 1
-            || self.protected_slot.is_some()
-        {
+        let slot = Self::upper_slot(end, stack, self.procedure.stack_order)?;
+        if slot < self.cursor.head || end != self.cursor.tail + 1 || self.protected_slot.is_some() {
             return None;
         }
         self.protected_slot = Some(slot);
@@ -500,10 +506,15 @@ impl Wall {
             }
         }
         if let Some(slot) = snap.protected_slot {
+            let opening_rolls = usize::from(procedure.dice.rolls_per_hand);
+            let Some([roll]) = snap.dice_rolls.get(opening_rolls..) else {
+                return Err(EngineError::InvalidRecord);
+            };
             if dead.reserved_tiles != 1
                 || c.dead_wall_end != total_tiles
-                || slot >= total_tiles
-                || slot % 2 != usize::from(procedure.stack_order == StackReadOrder::LowerThenUpper)
+                || !matches!(roll.dice(), [1..=6])
+                || Self::upper_slot(total_tiles, usize::from(roll.sum()), procedure.stack_order)
+                    != Some(slot)
             {
                 return Err(EngineError::InvalidRecord);
             }
@@ -627,7 +638,7 @@ impl Wall {
 
     /// Index into `wall_order` for the `n`-th (0-based) rinshan replacement tile in the dead wall.
     ///
-    /// Uses the tailmost stacks of the dead wall:
+    /// Offsets below assume upper-first storage. Lower-first reverses each pair.
     /// - `0`: tailmost stack upper (`end - 2`)
     /// - `1`: tailmost stack lower (`end - 1`)
     /// - `2`: 2nd-to-tailmost stack upper (`end - 4`)
@@ -644,10 +655,10 @@ impl Wall {
             return None;
         }
         let stack_from_tail = n / 2;
-        let is_lower =
+        let second_slot =
             (n % 2 == 1) ^ (self.procedure.stack_order == StackReadOrder::LowerThenUpper);
         let stack_base = end.checked_sub((stack_from_tail + 1) * 2)?;
-        let slot = if is_lower { stack_base + 1 } else { stack_base };
+        let slot = stack_base + usize::from(second_slot);
         if slot >= self.cursor.dead_wall_start && slot < end {
             Some(slot)
         } else {
@@ -855,6 +866,33 @@ mod tests {
             }
         }
         tiles
+    }
+
+    #[test]
+    fn lower_first_marker_requires_a_matching_post_deal_die() {
+        let mut proc = WallProcedure::standard_136();
+        proc.stack_order = StackReadOrder::LowerThenUpper;
+        proc.dead_wall.reserved_tiles = 1;
+        let mut wall = Wall::build_with_fixed_dice(
+            proc.clone(),
+            make_136_tiles(),
+            SeatId::EAST,
+            vec![DiceRoll::new(vec![4, 3])],
+        )
+        .unwrap();
+        wall.record_post_deal_die(DiceRoll::new(vec![2]));
+        let upper = wall.wall_order[133];
+        assert_eq!(wall.protect_stack(2), Some(upper));
+        let mut snap = wall.snapshot();
+        assert_eq!(snap.protected_slot, Some(133));
+        assert_eq!(Wall::restore(proc.clone(), snap.clone()), Ok(wall));
+        snap.dice_rolls.pop();
+        assert_eq!(
+            Wall::restore(proc.clone(), snap.clone()),
+            Err(EngineError::InvalidRecord)
+        );
+        snap.dice_rolls.push(DiceRoll::new(vec![1, 1]));
+        assert_eq!(Wall::restore(proc, snap), Err(EngineError::InvalidRecord));
     }
 
     #[test]
