@@ -221,7 +221,7 @@ Share one Rust library between installed apps and the Rust backend. Installed ap
 
 ### Teacher access to playing model decisions
 
-**Required.** Give the teacher LLM a read-only Rust tool to inspect selected internal decision data from the playing network. For the permitted seat and turn, expose candidate scores before action selection, the chosen action, the position value and any available opponent and risk estimates. Include the checkpoint, selection method and whether the result was recorded at play time or recomputed. A sampled move can differ from the highest-ranked one. Keep a stronger coaching model’s recommendation separate from the original bot’s choice.
+**Required.** Give the teacher LLM a read-only Rust tool to inspect selected internal decision data from the playing network. For the permitted seat and turn, expose candidate scores before action selection, the chosen action, the position value and only validated opponent and risk estimates. For earlier checkpoints such as 筑基, report untrained estimates as unavailable. Include the checkpoint, selection method and whether the result was recorded at play time or recomputed. A sampled move can differ from the highest-ranked one. Keep a stronger coaching model’s recommendation separate from the original bot’s choice.
 
 Apply [replay permissions](#teacher-replay-permissions) to these results and their caches. Live coaching can inspect the evaluation of the human’s view only. Another bot’s private scores could reveal its hand. In 四家复盘 each seat agent can inspect its own decision and the lead can compare their reports. If an output is unavailable, say so and allow [commentary](../product/teacher-agent.md#making-sense-of-神之一手) from the remaining clues.
 
@@ -243,6 +243,8 @@ Build seat results with the engine’s visibility rules before any model call. R
 **Permission check** — Give East and South the same decision and request `hands` from each. Verify that each sees only its own concealed tiles under ordinary rules. Repeat a lead’s successful `wall` request as South, including after warming the cache. It must fail. Reject a request for `after` when the cutoff is `before` the same discard.
 
 ### Four-seat review
+
+Use the original roster. A three-seat game supports ordinary review of three seats only. A retired winner retains a place in a four-seat review.
 
 For [四家复盘](../product/teacher-agent.md#四家复盘), the Rust teacher coordinates four independent seat agents and one lead. Bind the review to one game, hand, settled branch and decision. Check final settlement and the availability of a [full replay](game-history.md#file-format) on the device before granting any spectator access. The developer view toggle grants no agent permissions.
 
@@ -349,9 +351,11 @@ Keep voice selection separate from gameplay randomness. With the same deal, play
 
 ## Live tips and 复盘
 
-- Apply the [live tip thresholds](../product/teacher-agent.md#live-tip-thresholds) in shared Rust code on the device. Tag each claim as exact or estimated. Compare exact wait sets and counts directly, even when the evaluator is unavailable. Apply confidence checks to estimates. Keep the decision ID, evidence, threshold version and reason for offering or skipping a tip. Generate the topic locally. Check that the tip is still valid for the active branch before requesting an explanation.
+Keep the live path short. Run exact hand checks and at most one available policy evaluation for a new position. Reuse cached results. Never block the table on simulations. Precompute fixed assessments and defer expensive paired comparisons to 复盘 or idle desktop analysis. If a phone cannot finish a grade, mark it unresolved without suppressing a useful coaching opinion.
+
+- Apply the [live tip criteria](../product/teacher-agent.md#live-tip-thresholds) locally. Save the decision, observation, topic and basis for offering or skipping. Exact facts, grounded reads and confident subjective advice can qualify independently. Numerical grading runs separately. Recheck the branch and window before showing a notification and again on opening.
 - Test an isolated 三四六万 with the evaluator disabled. Verify the teacher’s deterministic analysis can trigger a narrower-wait tip without attaching a probability or grading the discard as a mistake. With the same visible evidence, changing opponents’ hidden tiles must leave that calculation unchanged.
-- Test values below, at and above each cutoff. Verify zero LLM requests for disabled, inconclusive, stale or ignored tips. Two taps on the same tip should start one request. Reopen saved explanations locally.
+- Test values below, at and above each cutoff. Verify zero LLM requests for disabled, generic, stale or ignored tips. Two taps on the same tip should start one request. Reopen saved explanations locally.
 - Store each [live estimate](../product/teacher-agent.md#live-estimates-and-post-game-facts) with the game, hand, branch, decision, observer, opponent, predicted event, probability when available, confidence, evidence and evaluator version. Preserve the original prediction even if the evaluator later changes.
 - After final settlement, use the local full replay to display all hands and compute exact facts for the same decision. Provide only the requested verified facts to post-game chat. Keep raw hands and wall order local. Isolate reveal messages and tool results from seat-only estimates, live chats, 悔棋 continuations, grading and the seat-only export.
 - Use one [structured response format](../product/teacher-agent.md#structured-analysis-and-open-conversation) across hosts. Bind each finding to its source decisions. Check tile references, actions and numerical claims against the visible evidence and tool results before display. Keep the selected finding with follow-up messages so “为什么？” still has a clear referent after reopening the thread.

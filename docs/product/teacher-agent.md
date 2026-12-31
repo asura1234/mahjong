@@ -50,7 +50,7 @@ Skip unnecessary calls. If the player asks “为什么少听一张？”, the t
 ## What the player experiences
 
 - The player acts first. The local model evaluates the same position in the background. A hint can reinforce a good choice or explain a costly mistake.
-- With 老师提示 enabled, offer a small topic such as “第 6 巡 · 搭子选择” only when the [local thresholds](#live-tip-thresholds) pass and the response window closes. Keep playing if ignored. Defer any offer that could reveal a live opportunity. Call prompts follow their own [settings](requirements.md#game-settings).
+- **Silence is normal.** With 老师提示 enabled, show a small topic notification only after the response window closes and the teacher has [a specific point worth making](#live-tip-thresholds). Never pop open chat, announce a live opportunity or interrupt play. An ignored notification costs no model call to the coaching service. A player may still ask a question at any time.
 - Tapping the tip pauses play and opens a chat popover with the teacher’s explanation. On close, keep the table paused and offer 继续游戏 or 悔棋 for the reviewed move. This choice works even if the teacher timed out. Puzzle and 复盘 chats return directly to their own screens.
 - Use plain language and one idea per message. A correct choice remains correct even if the next draw was unlucky.
 - **Example after a good discard** — “这次打六万，留下三万、四万，二万和五万都能接上。打三万留下四万、六万，就只能等五万。下次拆搭子，先数数哪边能接的牌更多。”
@@ -124,6 +124,8 @@ The puzzle shows 23456万 and 12355789筒. The player picked 一万 and 七万.
 
 ### 四家复盘
 
+Offer this only when four seats started the game. Retired winners retain their place in the replay. For three-seat games inspect the three real seats individually.
+
 When a move is hard to explain, the player or teacher can request a deeper review of that turn. Run it only with 复盘分析 enabled and a complete 牌谱 after final settlement. In 四川血战到底, the first 胡 can leave three seats playing. Ordinary tips and routine review do not need five agents.
 
 All five teachers use the same [turn lookup](../engineering/game-history.md#teacher-replay-tool). Ask for the discards in table order or by player, the hands at that moment or the remaining 牌山. The [permissions assigned by the app](../engineering/architecture.md#teacher-replay-permissions) determine what each teacher can see.
@@ -150,7 +152,7 @@ All five teachers use the same [turn lookup](../engineering/game-history.md#teac
 
 **当时视角.** Estimate only from the acting seat’s information before the decision. Present the read after the player commits and the response window closes. Name the opponent, event and evidence. Distinguish how likely an event is from how reliable the estimate is. The evaluator supplies probabilities and confidence backed by calibration on comparable held-out games. The LLM explains the clues. Use “证据不足” when support is inadequate.
 
-**神视角.** After the whole game settles, reveal all four hands at the selected turn. Use the Rust engine to check each prediction against the actual tiles and rules at that instant. In 血战到底 the first 胡 can leave others playing, so wait for final settlement. Keep the original estimate unchanged. If no live estimate exists, label a later seat-only reconstruction “复盘估算”.
+**神视角.** After the whole game settles, reveal each starting seat’s hand at the selected turn. Use the Rust engine to check each prediction against the actual tiles and rules at that instant. In 血战到底 the first 胡 can leave others playing, so wait for final settlement. Keep the original estimate unchanged. If no live estimate exists, label a later seat-only reconstruction “复盘估算”.
 
 Illustrative comparison just before a discard:
 
@@ -182,20 +184,23 @@ Keep the actual settlement alongside these estimates. Opponent choices, later pl
 
 ## Live tip thresholds
 
-**The local evaluator applies hard-coded thresholds before offering a live tip.** Generate a short topic from the turn number and lesson type locally. An ignored tip makes zero Jev or LLM calls. Request new coaching only when the player opens the tip.
+**Offer a lesson only when the teacher can state a clear view, explain why it matters here and give the player something to try.** Most decisions need no notification. A strong opinion can qualify on its own, even when the two plays have indistinguishable estimated returns. Confidence in a useful lesson and statistical confidence in a score difference answer different questions.
 
-Use two independent ways to qualify a tip. Label each claim by its evidence, even when one explanation contains both kinds.
+Generate the topic locally from a concrete observation and a teaching point. Suppress generic, repeated or stale advice. Keep the hand running until the player opens the notification. Request the LLM explanation only on open. No Jev or LLM call for an ignored topic.
 
-| Evidence | Local check | What the teacher can say |
+| Basis | What qualifies | Example |
 | --- | --- | --- |
-| 确定 · Exact | The teacher’s analysis enumerates candidate tiles after each discard and checks each win with the engine. Compare counts directly against a fixed threshold. No model estimate or confidence interval is needed. | “打三万只能胡五万。打六万能胡二万和五万。” |
-| 推测 · Estimated | The evaluator compares risks using only the player's evidence. Require a meaningful difference and adequate confidence. | “从对家的弃牌看，他可能在等六筒。” |
+| 确定 · Fact | The local checker verifies a rule, payment or change in waits. | “打三万只能胡五万。打六万能胡二万和五万。” |
+| 我的看法 · Coach’s judgment | The teacher has a clear preference grounded in this position, with a reason the player can use. No probability or significance test required. | “这手我会先把缺门放在第二排。下巡摸牌时，一眼就能看到还剩几张要打。” |
+| 推测 · Read | A visible clue supports a specific interpretation. Present uncertainty about hidden tiles or intent. | “对家连着摸切，我会开始防他听牌，但还看不出他在等哪张。” |
+
+A preference never changes a grade. A claim of measured superiority needs the [decision review](#proposed-decision-review). Never invent percentages or describe a guess as a revealed hand.
 
 **Illustrative exact threshold.** With three completed sets, a pair and an isolated 三四六万, assume both waits are legal and available under the ruleset. Discarding 三万 leaves 四六万. Discarding 六万 leaves 三四万. A threshold of one fewer winning tile type triggers a factual lesson here. Count distinct waits and unseen copies separately. Visible tiles tell us how many copies are unaccounted for. Some could be in other hands.
 
-An exact reduction in waits can justify a tip by itself. Calling the discard a strategic mistake requires the [decision review](#proposed-decision-review) below, since a narrower wait can be safer or worth more. Offer either kind of tip only after the response window closes. Follow-up questions and player-requested 复盘 remain available even for close decisions.
+An exact reduction in waits can justify a tip by itself. Calling the discard a strategic mistake requires the [decision review](#proposed-decision-review) below, since a narrower wait can be safer or worth more. Offer a tip only after the response window closes. Follow-up questions and player-requested 复盘 remain available even for close decisions.
 
-**Illustrative defensive threshold.** Suppose the minimum risk difference is 10 percentage points. A discard with 24% estimated 放铳 risk versus 8% for the alternative gives a 16 percentage point difference, above the cutoff. Offer the lesson only if the expected score comparison also supports it. A riskier discard may be worthwhile when it keeps a valuable hand alive.
+**Numerical example.** A 24% versus 8% estimated 放铳 risk is a 16 percentage point gap. That can support a discussion of danger. It cannot establish a costly mistake on its own because keeping 听牌 may save more than the extra risk costs.
 
 Set the constants per ruleset and lesson type in code. Test candidate values on recorded games before settling on them. Check how often tips appear, how often players open them and how many tokens they use. Keep tip thresholds independent of rating thresholds so changing tip frequency cannot change a player's grade.
 
@@ -203,10 +208,10 @@ Set the constants per ruleset and lesson type in code. Test candidate values on 
 
 1. **Freeze the evidence.** Save the rules, player’s hand, score, visible events and legal choices immediately before the action. Respect transparent tiles and the arrangement flag. Exclude actual hidden tiles, future draws, later reveals and opponent internals.
 2. **Rank distinct options locally.** A standard 14-tile discard presents at most 14 physical choices. Combine copies only when picking either produces the same outcome and visible information. Quickly score all distinct choices. Spend more simulation time on the player’s choice and plausible alternatives. Breaking a pair or sequence may be right for defense, overlapping groups or clearing a missing suit. Never remove a choice solely because it breaks a group.
-3. **Estimate the difference.** Sample possible hidden hands and walls consistent with the visible history. For each sample, simulate both moves from the same starting world with matched randomness and the same continuation policies. Each simulated seat gets only its own view. Compare expected score or placement utility chosen in advance for that ruleset.
-4. **Require meaningful evidence for strategic judgments.** Fix the comparison before a fresh batch of predetermined size. Estimate the player’s advantage over the alternative. For live tips, use the ruleset’s minimum useful gain δ_tip. Praise the specific trade-off only if the paired 95% interval lies above +δ_tip and correct only if it lies below −δ_tip. Otherwise withhold the strategic verdict. Adjust for multiple comparisons if testing several alternatives. Check calibration on held-out positions because the interval cannot detect systematic model bias.
-5. **Find a teachable reason.** Verify a concrete difference such as which draws complete the group, remaining possible copies or how a call changes eligibility. Label estimated risk as uncertain. Skip the strategic judgment if plausible opponent assumptions reverse the conclusion, the device runs out of time or the reason is unclear.
-6. **Explain on request.** When the player taps the tip, send the language, level, ruleset, two actions and verified facts to the Mac mini. Include a strategic verdict only when supported. Return one short explanation as the first message in the popover. Reject unsupported numbers, hidden-hand claims and contradictory advice. Save the thread with that decision on the device.
+3. **Estimate the difference.** Sample possible hidden hands and walls consistent with the visible history. For each sample, simulate both moves from the same starting world with matched randomness and the same continuation policies. Each simulated seat gets only its own view. Compare net 金豆 through final settlement for the initial trainer. Reserve placement utility for a separately defined match mode.
+4. **Grade only supported differences.** For formal judgments, fix the comparison, minimum useful gain and sample size before a fresh batch. Use paired 95% intervals with adjustments for multiple alternatives. Check calibration on held-out positions. Leave inconclusive grades unresolved. A coach can still confidently recommend a move and explain the trade-off as a personal judgment.
+5. **Find a teachable reason.** Explain a concrete trade-off. If reasonable assumptions reverse the result, name the assumption behind the preference. Stay quiet when there is no useful point.
+6. **Explain on request.** When the player taps the tip, send the language, level, ruleset, two actions and verified facts to the Mac mini. Distinguish a personal recommendation from a measured verdict. Return one short explanation as the first message in the popover. Reject unsupported numbers, hidden-hand claims and contradictory advice. Save the thread with that decision on the device.
 
 ## Private prototype
 
@@ -239,7 +244,7 @@ Set the constants per ruleset and lesson type in code. Test candidate values on 
 
 The [player assessment](requirements.md#player-evaluation-and-progress) and [checkpoint tests](../training/playing-model.md#decision-tests-during-training) ask the same question. Given what this seat could see, did the chosen action give up a meaningful advantage?
 
-Live tips may compare just two moves. For ordinary ratings, first check the most promising alternatives and stop if a costly mistake is established under the evidence rule. To mark a choice acceptable, account for all distinct alternatives. If time runs out, defer the remaining comparisons or mark the result unresolved. Precompute all alternatives for fixed assessments. Benchmark latency and coverage on the target phones before setting simulation budgets.
+A live tip may compare two moves using a quick position check. Defer intensive simulations to review. A subjective preference alone never assigns a grade. For ordinary ratings, first check the most promising alternatives and stop if a costly mistake is established under the evidence rule. To mark a choice acceptable, account for all distinct alternatives. If time runs out, defer the remaining comparisons or mark the result unresolved. Precompute all alternatives for fixed assessments. Benchmark latency and coverage on the target phones before setting simulation budgets.
 
 **Proposed implementation** — Prepare a versioned set of synthetic positions in Rust. For each position, store the visible history, ruleset, information settings, skill, difficulty and a private scoring table. Give the player or bot only the seat’s view. Keep the answer key out of model inputs and human controls. The scorer takes a position and an action. It never needs the player’s identity, model weights, final result or an LLM.
 
@@ -278,6 +283,8 @@ Compare proposed metrics on the same saved decisions. Check stability across fre
 
 ## How to judge success
 
+Freeze the minimum number of original scored decisions in each tested skill before comparing sessions. Ten games alone cannot establish improvement. Report missed and ungraded opportunities alongside each score. With five mistakes in 50 scored out of 100 eligible decisions, the scored rate is 10%, but the full rate could be 5–55%. Withhold promotion when coverage or skill mix cannot support the comparison. Keep published examples and their close variants out of the sealed test. Include ordinary non-callable discards among timed tests. A pass alone cannot show the player noticed a call.
+
 **Primary in-app metric** — Change in costly mistakes per 100 scored, unassisted decisions from baseline to a delayed follow-up. A lower rate indicates improvement under the tested conditions. Compute each rate as 100 × costly mistakes / (costly mistakes + acceptable decisions). If nothing was scored, show “insufficient evidence”. Report how many decisions were scored out of all eligible decisions.
 
 1. Offer a separate unassisted baseline under the family’s 四川麻将 rules before coaching starts. If Dylan opts in later, date that baseline from his first test. Reserve unseen hands for later tests with the same mix of skills and difficulty. Keep test hands out of practice.
@@ -309,6 +316,8 @@ Start with the [worked puzzle cases](../engineering/architecture.md#worked-test-
 | Ask why the leader risked dealing in, then replay with a smaller lead | Separates visible clues from guesses and checks whether the same payment would cost first place |
 | Ask whether 东家 deliberately fooled 南家 in 四家复盘 | Compares South’s visible clues with East’s actual hand, tests an alternative and leaves intent uncertain |
 | Ask whether passing was a mistake because the next tile would have won | Separates the fixed-wall replay from the decision estimate and preserves the original grade |
+| Replay a routine turn, a repeated topic and an unsupported hunch | No notification, pause or coaching request |
+| A useful subjective preference with no measurable score difference | One optional topic, a confident first-person explanation on tap and unchanged grade |
 | Ask “为什么？”, then “还是没懂”, then “那打六万呢？” from a live tip or a 复盘 finding | Keeps the selected decision in view, explains it another way and checks the requested alternative without repeating the whole review |
 
 Report failures by type, including missed legal answers, unsupported claims, stale context and failure to correct an error. Check whether a requested comparison actually ran. Save failing conversations as candidates for the next major benchmark. Keep response time and cost separate from correctness.
