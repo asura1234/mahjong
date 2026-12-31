@@ -742,38 +742,37 @@ impl Hand<'_> {
             vec![]
         }
     }
-    // Start with structural candidates, then evaluate all remaining tests
-    // on the faces chosen by that same candidate. Keep locked melds separate.
-    fn conjunction(&self, ps: &[HandPattern], d: Decomposition) -> Vec<Decomposition> {
-        // Flatten before selecting a candidate. A property-only child may
-        // bind its first satisfying joker assignment without forming groups.
-        fn flatten<'a>(ps: &'a [HandPattern], out: &mut Vec<&'a HandPattern>) {
-            for p in ps {
-                if let HandPattern::AllOf(inner) = p {
-                    flatten(inner, out);
-                } else {
-                    out.push(p);
+    // A conjunction needs one source of groups. An alternative can supply
+    // those groups only if every branch requires them. In particular, don't
+    // bind a nested property conjunction's jokers before choosing the groups.
+    fn structural_candidates(&self, p: &HandPattern) -> Option<Vec<Decomposition>> {
+        use HandPattern::*;
+        match p {
+            AllOf(ps) => ps.iter().find_map(|p| self.structural_candidates(p)),
+            AnyOf(ps) => {
+                let mut candidates = vec![];
+                for p in ps {
+                    candidates.extend(self.structural_candidates(p)?);
                 }
+                Some(candidates)
+            }
+            Not(_) => None,
+            // These tests inspect physical tiles until substitution. A
+            // joker can still supply the only terminal or fourth copy.
+            Custom(id) if !self.bag.wild.is_empty() && matches!(id.as_str(), "yao_jiu" | "gen") => {
+                None
+            }
+            _ => {
+                let ds = self.solutions(p);
+                ds.iter().all(|d| d.represented().is_some()).then_some(ds)
             }
         }
-        let mut conjuncts = vec![];
-        flatten(ps, &mut conjuncts);
-        let ps = conjuncts.as_slice();
-        let mut candidates = vec![];
-        for &p in ps {
-            if matches!(p, HandPattern::Not(_)) {
-                continue;
-            }
-            let ds = self.solutions(p);
-            if ds.is_empty() {
-                return vec![];
-            }
-            if ds.iter().all(|x| x.represented().is_some()) {
-                candidates = ds;
-                break;
-            }
-        }
-        if candidates.is_empty() {
+    }
+
+    // Evaluate every clause on the same represented faces, keeping locked
+    // melds separate from the concealed tiles.
+    fn conjunction(&self, ps: &[HandPattern], d: Decomposition) -> Vec<Decomposition> {
+        let Some(mut candidates) = ps.iter().find_map(|p| self.structural_candidates(p)) else {
             if self.bag.wild.is_empty() {
                 return if ps.iter().all(|p| !self.solutions(p).is_empty()) {
                     vec![d]
@@ -783,7 +782,7 @@ impl Hand<'_> {
             }
             // Property-only conjunctions have no group search to bind their wilds.
             return self.bind_properties(ps, &self.bag, d);
-        }
+        };
         candidates.retain(|candidate| {
             let mut tiles = candidate.represented().expect("complete interpretation");
             for t in self
@@ -818,7 +817,7 @@ impl Hand<'_> {
 
     fn bind_properties(
         &self,
-        ps: &[&HandPattern],
+        ps: &[HandPattern],
         b: &Bag,
         mut d: Decomposition,
     ) -> Vec<Decomposition> {
@@ -1258,4 +1257,29 @@ pub(crate) fn treasure_draw(
         represented_tiles: None,
         wildcards_used: 0,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_properties_share_the_only_wildcard_with_or_without_groups() {
+        use HandPattern::*;
+        let wild = TileKind::Joker(JokerSlot::General);
+        let mut hand = [2, 3, 4, 4, 4, 5, 5, 5, 6, 6, 6, 8, 8]
+            .map(|n| TileKind::suited(Suit::Tong, n))
+            .to_vec();
+        hand.push(wild);
+        let properties = AnyOf(vec![
+            AllOf(vec![Custom("yao_jiu".into()), Custom("qing_yi_se".into())]),
+            AllHonors,
+        ]);
+        let matches = |parts| matches_pattern(&AllOf(parts), &hand, &[], &[], &[wild]);
+        // Only representing the joker as 1-dot both completes 123 and supplies a terminal.
+        assert!(matches(vec![Custom("yao_jiu".into()), standard(4)]));
+        assert!(matches(vec![properties.clone(), standard(4)]));
+        assert!(matches(vec![properties.clone()]));
+        assert!(!matches(vec![properties, Custom("gen".into())]));
+    }
 }
