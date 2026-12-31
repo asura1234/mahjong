@@ -132,10 +132,13 @@ def _tool_environments(env, tool_bins):
         yield {**env, "PATH": prefix + os.pathsep + env["PATH"]}
 
 
-def _probe_version(command: str, cwd: Path, candidate: dict) -> tuple[bool, str]:
+def _probe_version(
+    command: str, cwd: Path, candidate: dict, extra_args=()
+) -> tuple[bool, str]:
+    argv = [command, *extra_args, "--version"]
     try:
         result = subprocess.run(
-            [command, "--version"],
+            argv,
             cwd=cwd,
             env=candidate,
             text=True,
@@ -153,7 +156,7 @@ def _probe_version(command: str, cwd: Path, candidate: dict) -> tuple[bool, str]
         reason = str(error)
     else:
         return True, result.stdout.strip()
-    return False, f"{command} --version (cwd={cwd}) {reason}"
+    return False, f"{' '.join(argv)} (cwd={cwd}) {reason}"
 
 
 def _check_node(resolved_cwd: Path, tool: dict, candidate: dict) -> tuple[bool, str]:
@@ -189,20 +192,20 @@ def _command_path(command: str, cwd: Path) -> str:
     return command
 
 
-def _rust_commands(argv, cwd: Path, env: dict) -> tuple[str | None, str]:
+def _rust_commands(argv, cwd: Path, env: dict) -> tuple[str | None, str | None]:
     command = _command_path(argv[0], cwd) if argv else "cargo"
-    if command != "rustc" and Path(command).name == "rustc":
-        return None, command
+    if Path(command).name == "rustc":
+        return ("cargo" if command == "rustc" else None), command
 
-    cargo = "cargo" if command == "rustc" else command
-    compiler = env.get("RUSTC")
+    compiler = env.get("RUSTC") or env.get("CARGO_BUILD_RUSTC")
     if compiler:
-        compiler = _command_path(compiler, cwd)
-    elif cargo != "cargo":
-        sibling = Path(cargo).with_name("rustc")
+        return command, _command_path(compiler, cwd)
+    if command != "cargo":
+        sibling = Path(command).with_name("rustc")
         if sibling.is_file():
-            compiler = str(sibling)
-    return cargo, compiler or "rustc"
+            return command, str(sibling)
+    # Distinguish rustup's default compiler from an explicit RUSTC=rustc.
+    return command, None
 
 
 def verify_rust(
@@ -214,39 +217,45 @@ def verify_rust(
     pin = tool["pin"] if tool else None
     required = pin.split(".") if numeric_pin(pin) else []
     cargo, compiler = _rust_commands(argv, resolved_cwd, env)
-    compilers = [compiler]
-    if argv and argv[0] == "rustc" and compiler != "rustc":
-        # A bare rustc step still executes PATH's rustc even when Cargo uses RUSTC.
-        compilers.append("rustc")
+    rustc_step = argv and Path(argv[0]).name == "rustc"
+    selector = argv[1] if argv and len(argv) > 1 and argv[1].startswith("+") else None
+    args = (selector,) if selector else ()
+    cargo_args = () if rustc_step else args
+    compiler_args = args if rustc_step or compiler is None else ()
     mismatch = conflict = None
     for candidate in _tool_environments(env, tool_bins):
         if cargo:
-            if compiler != "rustc":
-                # Make Cargo use the same sibling or override that we probe.
-                candidate["RUSTC"] = compiler
-            ok, output = _probe_version(cargo, resolved_cwd, candidate)
+            if not rustc_step:
+                # Bind the verified tool ahead of Cargo config, except when
+                # rustup itself must select the compiler for cargo +toolchain.
+                binding = compiler
+                if not selector and compiler in (None, "rustc"):
+                    binding = shutil.which("rustc", path=candidate["PATH"])
+                if binding:
+                    candidate["RUSTC"] = binding
+            ok, output = _probe_version(cargo, resolved_cwd, candidate, cargo_args)
             if not ok:
                 continue
-        for rustc in compilers:
-            ok, output = _probe_version(rustc, resolved_cwd, candidate)
+        ok, output = _probe_version(
+            compiler or "rustc", resolved_cwd, candidate, compiler_args
+        )
+        if not ok:
+            continue
+        if required:
+            tokens = output.split()
+            actual = tokens[1] if len(tokens) > 1 else "unavailable"
+            if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", actual) or (
+                actual.split(".")[: len(required)] != required
+            ):
+                mismatch = actual
+                continue
+        if node:
+            ok, actual = _check_node(resolved_cwd, node, candidate)
             if not ok:
-                break
-            if required:
-                tokens = output.split()
-                actual = tokens[1] if len(tokens) > 1 else "unavailable"
-                if not re.fullmatch(r"[0-9]+(?:\.[0-9]+){2}", actual) or (
-                    actual.split(".")[: len(required)] != required
-                ):
-                    mismatch = actual
-                    break
-        else:
-            if node:
-                ok, actual = _check_node(resolved_cwd, node, candidate)
-                if not ok:
-                    conflict = actual
-                    continue
-            env.update(candidate)
-            return
+                conflict = actual
+                continue
+        env.update(candidate)
+        return
     if conflict is not None:
         rust = f"{tool['path']} requires Rust {pin}" if pin else "Rust toolchain"
         raise ValueError(

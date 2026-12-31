@@ -56,6 +56,66 @@ class RustToolchainTests(Base):
         bindir = self.tools()
         self.verify(env, tool_bins=[bindir])
         self.assertEqual(env["PATH"].split(os.pathsep)[0], str(bindir.resolve()))
+        self.assertEqual(env["RUSTC"], str(bindir.resolve() / "rustc"))
+
+    def test_cargo_binds_verified_path_compiler(self):
+        bindir = self.tools()
+        env = {"PATH": str(bindir)}
+        self.verify(env, argv=["cargo", "build"])
+        self.assertEqual(env["RUSTC"], str(bindir / "rustc"))
+
+    def test_cargo_build_rustc_must_match_and_is_bound_for_execution(self):
+        self.write("rust-toolchain", "1.83.0\n")
+        compiler = self.write("compiler", "#!/bin/sh\necho rustc 1.82.0\n")
+        compiler.chmod(0o755)
+        env = {"PATH": str(self.tools()), "CARGO_BUILD_RUSTC": "./compiler"}
+        with self.assertRaisesRegex(ValueError, "found 1.82.0"):
+            self.verify(env, argv=["cargo", "build"])
+        self.assertNotIn("RUSTC", env)
+        compiler.write_text("#!/bin/sh\necho rustc 1.83.0\n")
+        self.verify(env, argv=["cargo", "build"])
+        self.assertEqual(env["RUSTC"], str(compiler.resolve()))
+
+    def test_rustup_selector_checks_selected_release_for_both_commands(self):
+        self.write("rust-toolchain", "1.83.0\n")
+        bindir = self.tool("cargo", 'echo "$*" > cargo-args\necho cargo 1.83.0\n')
+        self.tool(
+            "rustc",
+            'case "$*" in\n'
+            '  "+older --version") echo rustc 1.82.0 ;;\n'
+            '  "+1.83.0 --version") echo rustc 1.83.0 ;;\n'
+            '  *) exit 1 ;;\nesac\n',
+        )
+        for command, verb in (("cargo", "build"), ("rustc", "--version")):
+            with self.subTest(command=command):
+                env = {"PATH": str(bindir)}
+                with self.assertRaisesRegex(ValueError, "found 1.82.0"):
+                    self.verify(env, argv=[command, "+older", verb])
+                self.verify(env, argv=[command, "+1.83.0", verb])
+                self.assertNotIn("RUSTC", env)
+                self.assertEqual(
+                    (self.repo / "cargo-args").read_text().strip(),
+                    "+1.83.0 --version" if command == "cargo" else "--version",
+                )
+
+    def test_cargo_selector_keeps_explicit_compiler_and_rustc_precedence(self):
+        self.write("rust-toolchain", "1.83.0\n")
+        bindir = self.tools()
+        self.tool("cargo", 'test "$*" = "+older --version" || exit 1\n')
+        argv = ["cargo", "+older", "build"]
+        env = {"PATH": str(bindir), "CARGO_BUILD_RUSTC": "rustc"}
+        self.verify(env, argv=argv)
+        self.assertEqual(env["RUSTC"], "rustc")
+        compiler = self.write("compiler", "#!/bin/sh\necho rustc 1.82.0\n")
+        compiler.chmod(0o755)
+        env["RUSTC"] = "./compiler"
+        with self.assertRaisesRegex(ValueError, "found 1.82.0"):
+            self.verify(env, argv=argv)
+
+    def test_direct_rustc_ignores_cargo_compiler_override(self):
+        env = {"PATH": str(self.tools()), "CARGO_BUILD_RUSTC": "missing"}
+        self.verify(env, argv=["rustc", "--version"])
+        self.assertNotIn("RUSTC", env)
 
     def test_extensionless_pin_wins_at_equal_depth(self):
         self.write("rust-toolchain", "1.83\n")

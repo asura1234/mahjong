@@ -99,3 +99,30 @@ class RustCommandChecks(Base):
         )
         with self.assertRaisesRegex(ValueError, "interrupted by signal"):
             self.provision_step(["rustc", "--version"])
+
+    def test_compiler_selected_by_cargo_config_or_rustup_must_match_pin(self):
+        self.write("rust-toolchain", "1.83.0\n")
+        self.tool(
+            "cargo",
+            'if [ "$1" = --version ]; then echo cargo 1.83.0; exit; fi\n'
+            '"${RUSTC:-$CARGO_BUILD_RUSTC}" --version > compiler-used\n',
+        )
+        with self.subTest(selector="CARGO_BUILD_RUSTC"), patch.dict(os.environ):
+            os.environ.pop("RUSTC", None)
+            try:
+                self.provision_step(
+                    ["cargo", "build", "--locked"], CARGO_BUILD_RUSTC=str(self.other / "rustc")
+                )
+            except ValueError:
+                self.assertFalse((self.repo / "compiler-used").exists())
+            else:
+                self.assertEqual((self.repo / "compiler-used").read_text().strip(), "rustc 1.83.0")
+
+        with self.subTest(selector="+toolchain"):
+            self.tool(
+                "rustc",
+                f'if [ "$1" = +older ]; then shift; exec "{self.other / "rustc"}" "$@"; fi\n'
+                'echo rustc 1.83.0\n',
+            )
+            with self.assertRaises(ValueError):
+                self.provision_step(["rustc", "+older", "--version"])
