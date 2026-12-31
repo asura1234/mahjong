@@ -126,3 +126,46 @@ class RustCommandChecks(Base):
             )
             with self.assertRaises(ValueError):
                 self.provision_step(["rustc", "+older", "--version"])
+
+    def test_cargo_selector_applies_to_sibling_and_overridden_rustup_proxies(self):
+        import shutil
+
+        rustup = shutil.which("rustup")
+        if not rustup:
+            self.skipTest("requires rustup proxies")
+        self.write("rust-toolchain", "1.83.0\n")
+        home = self.root / "rustup"
+        for name, directory in (("current-fixture", self.bin), ("old-fixture", self.other)):
+            toolchain = home / "toolchains" / name
+            toolchain.mkdir(parents=True)
+            (toolchain / "bin").symlink_to(directory, target_is_directory=True)
+        for command in ("cargo", "rustc"):
+            (self.root / command).symlink_to(rustup)
+        cargo = self.other / "cargo"
+        cargo.write_text(
+            '#!/bin/sh\nif [ "$1" = --version ]; then echo cargo 1.82.0; exit; fi\n'
+            '"${RUSTC:-rustc}" --version > compiler-used\n'
+        )
+        cargo.chmod(0o755)
+        os.environ.pop("RUSTC", None)
+        os.environ.pop("CARGO_BUILD_RUSTC", None)
+        marker = self.repo / "compiler-used"
+        for command, overrides in (
+            (str(self.root / "cargo"), {}),
+            ("cargo", {"RUSTC": "rustc"}),
+            ("cargo", {"CARGO_BUILD_RUSTC": "rustc"}),
+        ):
+            with self.subTest(command=command, overrides=overrides):
+                marker.unlink(missing_ok=True)
+                try:
+                    self.provision_step(
+                        [command, "+old-fixture", "build", "--locked"],
+                        bins=[self.root],
+                        RUSTUP_HOME=str(home),
+                        RUSTUP_TOOLCHAIN="current-fixture",
+                        **overrides,
+                    )
+                except ValueError:
+                    self.assertFalse(marker.exists())
+                else:
+                    self.assertEqual(marker.read_text().strip(), "rustc 1.83.0")

@@ -1,8 +1,15 @@
 import json
 import os
+from pathlib import Path
+import shutil
+import subprocess
 from unittest.mock import patch
 
 from provision_policy_test import Base
+
+
+# The fixture replaces HOME, so remember where to look for installed toolchains.
+RUSTUP_HOME = os.environ.get("RUSTUP_HOME", str(Path.home() / ".rustup"))
 
 
 class RustToolchainTests(Base):
@@ -92,7 +99,10 @@ class RustToolchainTests(Base):
                 with self.assertRaisesRegex(ValueError, "found 1.82.0"):
                     self.verify(env, argv=[command, "+older", verb])
                 self.verify(env, argv=[command, "+1.83.0", verb])
-                self.assertNotIn("RUSTC", env)
+                if command == "cargo":
+                    self.assertEqual(env["RUSTC"], str(bindir / "rustc"))
+                else:
+                    self.assertNotIn("RUSTC", env)
                 self.assertEqual(
                     (self.repo / "cargo-args").read_text().strip(),
                     "+1.83.0 --version" if command == "cargo" else "--version",
@@ -105,12 +115,86 @@ class RustToolchainTests(Base):
         argv = ["cargo", "+older", "build"]
         env = {"PATH": str(bindir), "CARGO_BUILD_RUSTC": "rustc"}
         self.verify(env, argv=argv)
-        self.assertEqual(env["RUSTC"], "rustc")
+        self.assertEqual(env["RUSTC"], str(bindir / "rustc"))
         compiler = self.write("compiler", "#!/bin/sh\necho rustc 1.82.0\n")
         compiler.chmod(0o755)
         env["RUSTC"] = "./compiler"
         with self.assertRaisesRegex(ValueError, "found 1.82.0"):
             self.verify(env, argv=argv)
+
+    def rustup_proxies(self):
+        rustup = shutil.which("rustup")
+        if not rustup:
+            self.skipTest("requires rustup")
+        for name in ("cargo", "rustc"):
+            (self.root / name).symlink_to(rustup)
+
+    def test_cargo_selector_overrides_inherited_toolchain_for_bound_proxies(self):
+        self.rustup_proxies()
+        self.write("rust-toolchain", "1.83.0\n")
+        home = self.root / "rustup"
+        for name, version in (("current-fixture", "1.83.0"), ("old-fixture", "1.82.0")):
+            bindir = home / "toolchains" / name / "bin"
+            bindir.mkdir(parents=True)
+            for tool in ("cargo", "rustc"):
+                exe = bindir / tool
+                exe.write_text(f"#!/bin/sh\necho {tool} {version}\n")
+                exe.chmod(0o755)
+        for command, overrides in (
+            (str(self.root / "cargo"), {}),
+            ("cargo", {"RUSTC": "rustc"}),
+            ("cargo", {"CARGO_BUILD_RUSTC": "rustc"}),
+        ):
+            with self.subTest(command=command, overrides=overrides):
+                env = {
+                    "PATH": str(self.root),
+                    "RUSTUP_HOME": str(home),
+                    "RUSTUP_TOOLCHAIN": "old-fixture",
+                    **overrides,
+                }
+                self.verify(env, argv=[command, "+current-fixture", "build"])
+                self.assertEqual(env["RUSTC"], str(self.root / "rustc"))
+                self.assertEqual(env["RUSTUP_TOOLCHAIN"], "old-fixture")
+
+    def test_cargo_selector_does_not_pass_selector_to_standalone_compiler(self):
+        self.write("rust-toolchain", "1.83.0\n")
+        bindir = self.tool("cargo", 'test "$*" = "+older --version" || exit 1\n')
+        compiler = self.write(
+            "compiler", '#!/bin/sh\ntest "$*" = --version || exit 1\necho rustc 1.83.0\n'
+        )
+        compiler.chmod(0o755)
+        env = {"PATH": str(bindir), "RUSTC": "./compiler"}
+        self.verify(env, argv=["cargo", "+older", "build"])
+        self.assertEqual(env["RUSTC"], str(compiler.resolve()))
+        self.assertNotIn("RUSTUP_TOOLCHAIN", env)
+
+    def test_cargo_selector_binds_verified_proxy_ahead_of_build_rustc_config(self):
+        self.rustup_proxies()
+        env = {
+            "HOME": str(self.home),
+            "PATH": str(self.root) + os.pathsep + os.environ["PATH"],
+            "RUSTUP_HOME": RUSTUP_HOME,
+            "RUSTUP_AUTO_INSTALL": "0",
+        }
+        stable = subprocess.run(
+            ["rustup", "which", "--toolchain", "stable", "cargo"],
+            env=env,
+            capture_output=True,
+        )
+        if stable.returncode:
+            self.skipTest("requires an installed stable Cargo")
+        self.write(
+            "Cargo.toml", '[package]\nname="fixture"\nversion="0.1.0"\nedition="2021"\n'
+        )
+        self.write("src/lib.rs", "")
+        self.write(".cargo/config.toml", '[build]\nrustc="./missing-compiler"\n')
+        argv = ["cargo", "+stable", "check", "--offline"]
+        self.verify(env, argv=argv)
+        result = subprocess.run(
+            argv, cwd=self.repo, env=env, capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(env["RUSTC"], str(self.root / "rustc"))
 
     def test_direct_rustc_ignores_cargo_compiler_override(self):
         env = {"PATH": str(self.tools()), "CARGO_BUILD_RUSTC": "missing"}

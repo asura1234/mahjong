@@ -226,18 +226,23 @@ def verify_rust(
     for candidate in _tool_environments(env, tool_bins):
         if cargo:
             if not rustc_step:
-                # Bind the verified tool ahead of Cargo config, except when
-                # rustup itself must select the compiler for cargo +toolchain.
+                # Bind the verified compiler ahead of Cargo's build.rustc config.
                 binding = compiler
-                if not selector and compiler in (None, "rustc"):
+                if compiler in (None, "rustc"):
                     binding = shutil.which("rustc", path=candidate["PATH"])
                 if binding:
                     candidate["RUSTC"] = binding
             ok, output = _probe_version(cargo, resolved_cwd, candidate, cargo_args)
             if not ok:
                 continue
+        compiler_env = candidate
+        if not rustc_step and selector:
+            # Mirror rustup's environment for Cargo without passing +toolchain
+            # as an argument to a standalone compiler override.
+            compiler_env = candidate.copy()
+            compiler_env["RUSTUP_TOOLCHAIN"] = selector[1:]
         ok, output = _probe_version(
-            compiler or "rustc", resolved_cwd, candidate, compiler_args
+            compiler or "rustc", resolved_cwd, compiler_env, compiler_args
         )
         if not ok:
             continue
