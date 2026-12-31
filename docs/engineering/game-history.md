@@ -150,7 +150,7 @@ Illustrative disk usage for 18 million games in one run, using decimal units. Th
 
 **New game and resume.** Leave game A mid-turn. Open 开始对局, back out and verify that no record was created. Start game B with different settings and verify it has a distinct game ID. Restart offline, open 对局复盘 and browse an earlier turn of A. Choose 继续对局 and verify A resumes at its saved decision with its original opponents and wall. Confirm B remains independently resumable and the main button still reads 开始对局.
 
-1. Replay the same full game on web and macOS Electron. Verify every legal choice, observation, payment and settlement against the shared engine. Repeat with a recorded GPU game once self-play exists.
+1. Replay the same full game on web and macOS Electron. Verify every legal choice, observation, payment and settlement against the shared engine. Repeat with a recorded game from the CPU tables using batched GPU inference once self-play exists.
 2. Find a game by training run and game ID. Pause before a 碰, inspect the original tile arrangement in 神视角 and switch to the opponent's view. Verify that the opponent sees only permitted information.
 3. Restart after a missed call, use 悔棋 twice and reopen all three continuations. Delay a save across the second rewind. After pending writes finish, restart and verify that play resumes on the latest branch, the original history survives and no extra calibration credit is awarded.
 4. Export a player game. Check that its seat history joins to the correct decisions and coaching threads, and that no concealed tiles, wall order or reconstructible seed escaped.

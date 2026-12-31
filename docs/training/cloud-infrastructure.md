@@ -1,14 +1,14 @@
 # Cloud training infrastructure and budget
 
-**Hard ceiling — ¥10,000 total** across all playing-model training attempts, evaluation, storage, transfers, taxes and currency costs. Coaching and web hosting are separate operating costs. Use direct cloud providers only.
+**Plan for about ¥10,000 across the project.** Use this figure to forecast costs and report variance. Count all playing-model training attempts, evaluation, storage, transfers, taxes and currency costs. Coaching and web hosting are separate operating costs. Use direct cloud providers only.
 
-**Run limit — five training runs in total.** The three- and four-run scenarios below must fit within this limit and the cost ceiling. Count a pilot that trains a new model toward the limit. Saving checkpoints and running evaluation tournaments do not start new training runs. Budget for [four difficulty checkpoints](playing-model.md#difficulty-from-self-play-checkpoints) from one continuous run. Additional runs compare training strategies.
+**Set the workload in games.** Run as many pilots as needed. Each pilot must cover fewer games than the planned full run. Use game counts as the stopping rule. Track yuan as an outcome. The five-run limit applies only to full training runs. Restoring an interrupted run keeps its original count and remaining games.
 
 ## What the budget buys
 
 - [MahJax](https://huggingface.co/nissymorimori/mahjax-baselines) reports 18 million four-player riichi games in 16 hours on eight A100s. That is 128 GPU-hours at roughly 313 completed games per second across the node.
-- Its 5.6M parameters tell us little about end-to-end cost. Measure GPU simulation, feature encoding, inference, training updates and checkpointing together. Include time spent waiting for host coordination and data transfers.
-- Plan for [three or four generalist training runs](playing-model.md#training-run-comparison) if pilot throughput permits. Matching specialists across four rulesets remains unproven. Compare strength gained per yuan and cost per million completed games within each ruleset.
+- Its 5.6M parameters tell us little about end-to-end cost. Measure simulation, feature encoding, inference, training updates and checkpointing together. Include time spent waiting for host coordination and data transfers.
+- Compare strength per yuan and cost per million fresh learner decisions by stage and ruleset. Also report hands and complete matches separately. Do not count repeated optimizer passes as fresh decisions.
 - Run [routine benchmarks on the Mac mini](playing-model.md#mac-mini-benchmarks). Download selected checkpoints and release the training node without waiting for local tournaments. Cloud evaluation is a contingency if measured local throughput falls short.
 - Forecast archive size from measured compressed bytes per game and expected game counts. Budget for uploads, storage over the planned retention period and post-run retrieval and transfer to a local drive.
 
@@ -42,23 +42,28 @@ Estimates use ¥7.20 per US dollar for planning. The prices cover the specified 
 - **Preferred scale-up.** Try [Google Flex-start](https://docs.cloud.google.com/compute/docs/instances/about-flex-start-vms) if eligible. Capacity may take time or fail to allocate. Compare one and eight GPUs on identical workloads before choosing. Eight GPUs only help if the Rust trainer can use them.
 - **Alternatives.** AWS [prices vary and are prepaid](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-blocks-pricing-billing.html). The [minimum reservation is one day](https://docs.aws.amazon.com/AWSEC2/latest/UserGuide/capacity-blocks-how.html) and instance termination begins 30 minutes early. 火山’s [ML onboarding guide](https://docs.volcengine.com/docs/ml-platform/prerequisites-account-setup?lang=zh) lists enterprise verification and allowlisting for its public beta.
 
-## Three or four runs
+## Pilots and baseline
 
-These scenarios use the existing planning assumption of $16 per eight-GPU node-hour at ¥7.20 per dollar, or ¥115.20 per node-hour. The ¥6,000 training allocation excludes pilot, evaluation, retries and reserves. Reprice before booking. Each run starts training independently and saves multiple checkpoints.
+**The pilots should produce a [筑基 checkpoint](playing-model.md#qualifying-for-筑基) that consistently beats the playable tree-search bot.** A working training pipeline is the first milestone. Start full neural self-play only after the model qualifies. Keep the qualifying weights as the baseline and resume from the same optimizer state for stage 3.
 
-| Plan | Total node-hours | Training cost | Training allocation left |
-| --- | ---: | ---: | ---: |
-| 4 × 12 h, three schedules and a repeat, or two fixed mixes with two seeds each | 48 | ¥5,529.60 | ¥470.40 |
-| 3 × 16 h, mixed baseline, 四川 first and reverse order | 48 | ¥5,529.60 | ¥470.40 |
-| 4 × 16 h | 64 | ¥7,372.80 | ¥1,372.80 over |
+Do the [engine checks](../engineering/tree-search-bot.md#before-training) and a hand-checked optimizer update locally before renting anything. Use [CPU tables and GPU learning](playing-model.md#cpu-simulation-and-gpu-learning) with the same four-head architecture throughout. Start small and measure GPU idle time, CPU bottlenecks, throughput and cost per million fresh learner decisions.
 
-Use the pilot to measure billable setup time, games per second by ruleset and strength over time. Prefer four runs if 12 hours including setup and checkpointing produces useful comparisons. If progress needs longer, use three 16-hour runs. If neither works, reduce the experiment scope or run count. The published riichi workload does not establish how long our shared model needs.
+| Pilot objective | Evidence to collect |
+| --- | --- |
+| Verify the pipeline | Match known hands and payments on Linux. Teach obvious choices without leaking legality labels. Interrupt and restore the next update. Verify archive integrity and local export. Test stage 3 losses on a disposable batch and discard those weights. |
+| Learn hand building | Train on saved positions against 摸啥打啥. Measure progress on unseen wins, 多面听 and payout choices before moving to stage 2. |
+| Beat 初学者 | Continue against the frozen tree-search bots. Introduce earlier starts and full deals across all four families. Verify claims, payments and penalties. Benchmark each candidate on the Mac mini. |
 
-## Proposed spending controls
+These objectives can span any number of pilots. After each pilot, release cloud resources and review progress by ruleset. Continue from a clean checkpoint when the model is improving. Investigate plateaus or regressions before adding games. Choose the next pilot size from the learning curve and the question it needs to answer. A pilot ending at its game limit does not qualify the model for promotion.
 
-- Allocate ¥500 for pilot runs and ¥6,000 for training. Hold ¥1,500 in reserve for retries or exceptional cloud evaluation and ¥2,000 for overhead and price changes. Routine evaluation has no cloud GPU allocation.
-- For a workload the size of the MahJax run, ¥6,000 buys about 52 hours on the Google Flex-start eight-GPU node. That requires at least 96 completed games/s to reach 18 million games. At half that rate the same workload would exceed the entire budget. Game count alone cannot predict strength.
-- Before each job, add settled charges, pending usage, active reservations and the maximum new commitment. Refuse jobs that could exceed the remaining allocation. Bound disk size, transfer and retries. Checkpoint before the [automatic VM deletion deadline](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime), then verify resources were released. [Alerts alone](https://docs.cloud.google.com/billing/docs/how-to/budgets) do not stop charges.
+## Game limits and cost tracking
+
+- Before launch, record the planned full-run game count and the smaller pilot count. For each run, split the count into games starting from the deal and games resumed from a scenario. Give each group its own quota. A scenario-only pilot can have zero fresh deals. Choose actual counts after local measurements.
+- Count one completed training game per table through final settlement, including draws. A scenario played to settlement consumes one scenario slot. Record the two totals separately alongside hands and fresh learner decisions. Only fresh deals in stage 3 advance the [difficulty counter](playing-model.md#difficulty-from-self-play-checkpoints).
+- Reserve a slot before starting a table so parallel workers cannot overshoot. Preserve game IDs, outstanding slots and completed counts across recovery. Exclude duplicate replays, repeated optimizer passes and evaluation matches. Stop at the planned count or earlier if the objective is met.
+- Estimate time and cost from the planned games, measured throughput, minimum bookings, storage, transfer and taxes. Track actual and pending costs across attempts. Use an independent [expiry](https://docs.cloud.google.com/compute/docs/instances/limit-vm-runtime) for stalled jobs, disable automatic paid fallback and retries, and verify resource cleanup.
+- Save recoverable state at least every five minutes during pilots. Stop immediately for inconsistent replay or payments, a hidden-information leak, invalid numbers or a failed recovery check. Pause to diagnose sustained throughput below 70% of rehearsal for two measurement windows or three consecutive checks without the predefined useful improvement. Freeze measurement intervals before launch.
+- Save the parent checkpoint, seed, engine and rules versions, inputs, action schema, objective, optimizer, training mix, code revision, evaluation set and actual costs. Resume interruptions exactly. For a changed recipe, fork a new run and collect fresh decisions. Quarantine examples and descendants affected by a leak or incorrect rewards. Restart from the last verified clean state.
 
 ## Overseas eligibility
 

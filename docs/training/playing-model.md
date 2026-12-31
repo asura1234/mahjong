@@ -8,8 +8,8 @@
 
 | Responsibility | Choice |
 | --- | --- |
-| Game simulation | One Rust rules engine. Use CubeCL for batched GPU execution on NVIDIA CUDA. |
-| Network | [One shared residual network](../engineering/architecture.md#playing-model-architecture) with policy and value heads. Test two auxiliary heads for opponent prediction and discard risk. Share weights across seats and supply the active rules as input. |
+| Game simulation | Parallel CPU tables run the shared Rust engine. Batch neural inference and PPO updates on the GPU during cloud training. |
+| Network | [One shared residual network](../engineering/architecture.md#playing-model-architecture) with four heads from initialization through export. Policy chooses the action, value estimates net 金豆, opponent prediction estimates each seat’s chance of claiming 胡, and risk estimates the chance and cost of paying out. |
 | Learning | Implement the clipped PPO update in Rust with Burn autodiff and [Adam](https://docs.rs/crate/burn-optim/0.22.1). Own the Mahjong-specific rollout and scoring logic. |
 | Checkpoints | Use [Burnpack](https://docs.rs/crate/burn-store/0.22.1) for model weights. Save optimizer state, training step, random state and run configuration for recovery. Ship only inference weights and the matching model description. |
 | Inference | Reuse the Burn model with Flex on CPU, including browser WebAssembly. Benchmark WGPU for accelerated evaluation on the Mac mini. Check device latency before selecting accelerated client paths. |
@@ -17,6 +17,18 @@
 Using Burn for both training and inference keeps the model definition in one place and avoids a required ONNX conversion. Keep CUDA, optimizer and training dependencies out of client builds. The [Burn backend matrix](https://docs.rs/crate/burn/0.22.1) describes the available execution targets. Actual speed, numerical agreement and app footprint still need testing.
 
 ### Self-play references
+
+**Design context.** The number of outputs and the hardware running the game rules are independent decisions. A head is an output from the shared network trained to answer one question. Auxiliary predictions can help the shared network learn, but only the policy chooses moves.
+
+| System | What it learns | Where the game runs |
+| --- | --- | --- |
+| [AlphaGo Zero, Methods](https://gwern.net/doc/reinforcement-learning/model/alphago/2017-silver.pdf) | A policy learns from search visit counts and a value learns from the winner. One network has two heads. | Search threads queue groups of positions for network evaluation. The paper reports TPUs for tournament play and GPUs for training. It does not establish that Go rules ran on accelerators. |
+| [KataGo](https://arxiv.org/pdf/1902.10565) | Additional targets include the opponent’s reply, final territory and score. | The value of auxiliary tasks can be tested independently of simulation hardware. |
+| [Mortal training](https://github.com/Equim-chan/Mortal/blob/main/mortal/train.py) | Shared features feed action values and an auxiliary rank prediction. | CPU Rust simulator with separate neural processing. |
+| [MahJax simulator](https://arxiv.org/abs/2605.20577) and [baseline](https://huggingface.co/nissymorimori/mahjax-baselines) | One policy and one value head learn through PPO self-play without search. | JAX advances many riichi tables on GPU. Simulator steps and full training throughput are different measurements. |
+| [OpenAI Five](https://arxiv.org/pdf/1912.06680) | PPO on self-play experience. | CPU game workers, GPU inference and separate GPU training workers. |
+
+For this trainer, test the two extra predictions on held-out decisions with real claims. Measure whether they improve play or support accurate explanations. Never give an untrained estimate to the teacher. Measure simulation throughput separately from network quality.
 
 | Project | What to use here |
 | --- | --- |
@@ -29,15 +41,22 @@ The published MahJax specialist has 5.6M parameters. Its authors report about 18
 
 [Kuaishou](https://developer.cloud.tencent.com.cn/news/758453) reused one Mahjong framework but trained separate weights per variant. [KataGo](https://github.com/lightvector/KataGo/blob/master/cpp/configs/training/selfplay1.cfg) varies rules during Go self-play. Whether one Mahjong model can play all four families well remains an open question.
 
-### Shared rules on the GPU
+### CPU simulation and GPU learning
 
-CubeCL compiles specially marked kernel functions. The playable engine will also handle inputs, replay files and other work that stays on the host. Keep the rule transitions independent of those services. Aim to share the transition logic and rule tables directly between the playable engine and GPU batches. Avoid a separately maintained GPU ruleset.
+**Decision.** Use this split for the pilots and the first full training run.
 
-After the game passes its tests, validate one end-to-end batch with competing calls, scoring and continued play after a 四川 win. Compare each step with the CPU replay, then repeat for all training rulesets. Benchmark the same deals with CPU simulation and batched GPU inference as a control. If a transition cannot yet run from the shared source on GPU, retain the verified Rust path for that transition and report its cost. Full GPU simulation remains a performance goal to verify.
+1. CPU workers advance independent Rust tables, run the algorithmic opponents and resolve all rules, deadlines, tile movements, payments and replay events.
+2. When a neural seat needs to act, the runner batches seat-filtered inputs across tables using the same frozen weights. Keep routing keys private. Dispatch partial batches before the response budget runs out. A stalled table must not stall the others.
+3. Burn runs batched inference on the GPU. Route each result to its original decision. Reject stale results and keep simultaneous replies private until resolution. CPU workers apply the actions and produce training examples.
+4. Burn updates the network on the GPU using completed learning trajectories. Publish the new weights between rollout batches. Local games keep their existing on-device inference options.
+
+**When to revisit simulation.** Measure CPU time per table step, queue waits, batch sizes, GPU idle time, transfers and accepted fresh learner decisions per yuan for each training stage. Separate slow tree search and archive writes from time spent in the rules engine. Tune CPU worker count and batching first. Consider CubeCL simulation only if advancing tables still leaves the GPU waiting for inputs. Burn’s use of CubeCL for neural computation does not require a GPU rules implementation.
+
+Before adopting an accelerator path, require better end-to-end throughput per yuan and exact agreement with Rust on the same walls and actions. Check private observations, claims, payments, retirement, mixed table sizes, reused batch slots and replay after each transition. Reject mismatched batches. Keep one authoritative rules definition.
 
 ## Training coverage
 
-Follow the [game-first testing sequence](../engineering/methodology.md#play-and-test-the-game-before-training). Run batched self-play on the GPU using the [same Rust engine](../engineering/architecture.md#shared-rust-engine) as the clients. Before the first model update, verify each training ruleset against the game's reference hands both alone and in mixed batches. Changing a game's position in a batch must preserve its results for the same wall and actions.
+Follow the [game-first testing sequence](../engineering/methodology.md#play-and-test-the-game-before-training). Run batched self-play using the [same Rust engine](../engineering/architecture.md#shared-rust-engine) as the clients. Before the first model update, verify each training ruleset against the game's reference hands both alone and in mixed batches. Changing a game's position in a batch must preserve its results for the same wall and actions.
 
 Pilot all four families. Verify that every complete run includes all four and log the actual mix at each phase. Measure [coverage by distinct rule](../product/rulesets.md#how-to-count-coverage) across the training and evaluation sets, including rules learned through configurations that have no separate menu entry.
 
@@ -65,9 +84,21 @@ For 三人局 use two 摸啥打啥 opponents, then two tree-search bots, then th
 
 **Stage 2 · `TreeSearchBot` (树搜索).** Reuse the same deterministic bot that powers 初学者 and the engine tests. It searches for winning hands, considers calls and takes legal wins. Both algorithmic bots run without learned weights.
 
-**Learning signal.** In stages 1 and 2, only the learner’s fresh decisions enter PPO. Keep all seats’ actions in the 牌谱. In stage 1 train policy and value only. Disable opponent-prediction and discard-risk losses because scripted passes would teach the model that every discard is safe. Begin training those heads against the tree-search bot in stage 2. In stage 3, collect independent trajectories from every neural seat using its own observation and returns. Refresh the shared snapshot between rollout batches.
+**Head training schedule.** Initialize all four heads once. Keep the same architecture across stages and difficulty checkpoints. Only fresh neural decisions enter PPO. Record all seats’ actions for replay.
 
-**Pilot checks.** First measure whether the learner improves net 金豆 on unseen saved positions compared with its initial checkpoint. Then test full deals against fixed tree-search opponents, tracking score, 点炮 losses and procedural penalties. In stage 3 compare against frozen earlier checkpoints on fresh deals. Choose stage lengths from pilot results. Compare time and total cost to reach the same held-out strength against starting with four neural seats. Include search cost and count learner decisions per second, since a game against three algorithmic opponents supplies only one seat’s training examples.
+| Stage | Policy and value | Opponent prediction and discard risk |
+| --- | --- | --- |
+| 1 · 摸啥打啥 | Train on the learner’s decisions | Disable both losses. Scripted passes give no evidence of safe discards. |
+| 2 · Tree search | Continue training the learner | Evaluate the training data. Verify observed claims, payments and sample coverage against Rust. Keep both losses at zero and withhold untrained predictions. |
+| 3 · Neural self-play | Train on each active neural seat’s own trajectory | Train both heads jointly with policy and value from observed outcomes. Validate each estimate separately on held-out games. |
+
+Save the stage, active losses, weights and validation status with each checkpoint. Continue from 筑基 without resetting the shared network. Refresh the shared snapshot between rollout batches.
+
+**Graduation tests.** Freeze held-out shapes and minimum progress criteria before each assessment. Set a [game count for each run](cloud-infrastructure.md#game-limits-and-cost-tracking). If a test fails, diagnose and retain the last verified checkpoint.
+
+1. **Stage 1.** Beat the untrained starting point on unseen beneficial wins, reaching 听牌, 多面听 and payout choices, with positive net improvement on matched starts. Exclude exercises solved by a legal-action label alone. Do not infer defensive ability from opponents that never win.
+2. **Stage 2.** Return to mostly full deals. Require a [high tournament win rate against tree search](#qualifying-for-筑基) on every supported edition. Check independent defensive situations and penalty frequency before advancing.
+3. **Stage 3.** Beat the previous accepted level on fresh rotated deals per edition, meet [arrangement requirements](#routine-arrangement-and-occasional-bluffing) and reject regressions on obvious wins, repeated fines and inappropriate calls. Apply a separate external standard to 鬼神.
 
 ### Stage 1 hand-building exercises
 
@@ -126,6 +157,7 @@ Feed these fields into the shared backbone alongside the seat observation. All f
 | --- | --- |
 | Ruleset | Public features compiled from the active DSL rules, including penalties and scoring |
 | Current hand | The learner’s tiles, known draw, declared sets and restrictions such as 定缺 |
+| [理牌](#tile-arrangement-input-and-output) | Own layout and the permitted view of each opponent’s layout and movements |
 | Discards, exactly one view | Ordered lists by seat **or** a single unordered count per tile kind |
 | Decision context | Phase, current offer if any, visible melds, other known table facts and the engine’s ordered attempts |
 
@@ -149,7 +181,7 @@ Keep the current offer separate from the pile. For a 碰 or 胡 decision, confir
 The encoder accepts only `PolicyInput`. Give every head the same seat-relative frame. Put the observer first, then the other assigned seats in turn order. Retain dealer, winds and actor relative to the observer. Keep a stable slot for a retired winner and mark it inactive. A padded fourth slot in a three-player batch has no observations, actions or targets. Keep separate masks for assigned seats and active seats. Rotating the observer never changes the engine’s seat IDs.
 
 - **Tile availability.** For each tile kind, subtract distinct copies currently accounted for by the observer from the ruleset inventory. Use its hand, visible melds, unclaimed discards and other known locations. An offered discard moving to a 碰 counts once throughout. Never subtract opponents’ concealed tiles or inspect the wall. Treat the result as an upper bound on unseen copies, including those held by opponents. Keep this feature out of [the tree-search bot’s hand-only search](../engineering/tree-search-bot.md#searching-the-next-draws).
-- **Action encoding.** Score the engine’s ordered attempts. A slot maps back to one concrete action in that decision, including arguments, tile variants and choice of meld. Use separate masks for valid attempt slots and the legal subset. Only the first gates sampling. Keep penalizable mistakes selectable. Reject a batch that would truncate a candidate. At settlement, retain reward targets and omit action sampling.
+- **Action encoding.** Score the engine’s ordered attempts. A slot maps back to one concrete action in that decision, including arguments, tile variants and choice of meld. Expose only the possible attempt slots to the neural policy. Keep the legal subset out of all network inputs, including auxiliary heads. Rust retains it for adjudication and diagnostics. Group equivalent copies once when their retained hand, future effects and visible movements agree. Preserve distinct red tiles and observable choices. Select a stable representative for equivalent executions. Keep penalizable mistakes selectable. Reject a batch that would truncate a candidate. At settlement, retain reward targets and omit action sampling.
 - **Private features.** Never feed actual opposing waits, original missing-suit counts or true 清缺 progress to a head. Estimate them from permitted history. Even a single count or flag can leak private state. See the [counterexample from the source review](../engineering/engine-source-review.md#when-a-count-reveals-a-hidden-tile).
 
 ### Test for hidden information leaks
@@ -160,7 +192,7 @@ Before training and when validating a checkpoint, run these checks on CPU and ba
 2. With the same weights and decision randomness, require identical encoded observations, candidate order and masks, matching outputs from every enabled head within numerical tolerance, and the same chosen action. Repeat with different batch neighbours, after a saved-position restore and with 神视角 toggled. Hold a simultaneous claim window open and vary another seat’s still-private response. The remaining seat’s input must stay identical.
 3. Force the 三万 discard in both test hands. Verify that the engine resolves the two outcomes correctly. The bot may react once the difference becomes observable. On fresh held-out deals, measure playing strength by [tournament results](#tournament-scoring).
 
-## Proposed shared model
+## Shared playing model
 
 - **Rules engine** — Each versioned ruleset defines tiles, setup, legal actions, scoring and when play ends. Produce an observation for the acting seat containing only its hand and public information.
 - **Hand analysis** — The player and teacher own [hand analysis](../engineering/architecture.md#scoring-and-hand-analysis). Compute waits, 向听数 and improving tiles from permitted observations when needed. The engine scores individual winning hands.
@@ -193,8 +225,8 @@ Expose a read-only evaluation call that the [online teacher](../product/teacher-
 | --- | --- |
 | Policy | Rank the seat’s candidates for the current decision window. |
 | Value | Estimate the seat’s expected return from the current position. Use [paired simulations](../product/teacher-agent.md#proposed-decision-review) to estimate the difference between two actions. |
-| Opponent prediction (pilot) | Estimate the probability of each opponent publicly claiming 胡 given each candidate discard. Several tiles can be dangerous to the same opponent. Their probabilities need not sum to one. |
-| Discard risk (pilot) | Estimate the probability of paying at least one winner and the mean total 金豆 paid for that discard, including zero when nobody wins on it. Resolve multiple winners under the active ruleset. |
+| Opponent prediction | Estimate the probability of each opponent publicly claiming 胡 given each candidate discard. Several tiles can be dangerous to the same opponent. Their probabilities need not sum to one. |
+| Discard risk | Estimate the probability of paying at least one winner and the mean total 金豆 paid for that discard, including zero when nobody wins on it. Resolve multiple winners under the active ruleset. |
 
 **Can 团子 win on 三万?** A player may decline a winning tile or lose priority to another player. To estimate legal waits, sample plausible hands from the acting seat’s evidence and check each with Rust. Label this estimate separately from the chance of an observed claim. Keep exact concealed hands out of training. Use the actual hand only for authorized replay checks.
 
@@ -202,11 +234,13 @@ Keep exact facts, action preferences and outcome estimates distinct. A policy pr
 
 ### Testing the auxiliary heads
 
-- During the pilot, compare policy and value alone with all four heads using matched training budgets, ruleset mixes and opponents. Use short trials within the [existing run budget](#training-run-comparison). If the extra heads hurt play or duplicate each other, test removing one before considering a separate network.
+- Check one batch per stage. Confirm that the two auxiliary heads receive no parameter updates in stages 1 and 2, then verify both learn from eligible stage 3 examples. Verify the same four outputs survive save, restore and export.
 - Train auxiliary predictions on the actual discard and public resolution. Mask unplayed alternatives and unobserved responses. A pass gives no proof that a tile was safe. Check rarely played discards separately in controlled self-play before quoting probabilities for them.
-- On held-out games, compare tournament results, probability calibration by ruleset, error in expected 金豆 loss, device latency and peak memory. Compare the risk head with payments estimated from joint simulations. Retain an auxiliary head only if it improves play or yields reliable coaching evidence within device limits and without a material loss of playing strength.
+- On held-out games, compare tournament results, probability calibration by ruleset, error in expected 金豆 loss, device latency and peak memory. Compare the risk head with payments estimated from joint simulations. Keep all four heads. Expose an auxiliary estimate to coaching only for a checkpoint, ruleset and observation mode where its calibration has passed review. Report unavailable outputs as unknown. Never convert them to zero risk.
 
 ## Tournament scoring
+
+**Initial objective.** For each seat learn the undiscounted net change in 金豆 from its decision through final hand settlement. Count every transfer exactly once, including refunds and payments after retirement. Reconcile each seat’s total with final minus initial balance and all seats plus the pot to zero. A resumed exercise starts at its saved balance. Count only subsequent changes. Keep tournament placement separate from training rewards and practice grades. A future placement objective needs the match state and a defined terminal prize.
 
 **Rank models by their final standings after a fixed number of rounds.** Use the standard tournament format for the selected [ruleset](../product/rulesets.md#ruleset-selection) where available. Record the format, round count, scoring and tiebreakers before play.
 
@@ -218,25 +252,42 @@ For example, in 四川血战到底 a model can 胡 more often yet finish behind 
 
 ## Difficulty from self-play checkpoints
 
+A **checkpoint** is a saved version of the network at a specific point in training. Keep the training state for resuming work. A device only needs the weights and input description for each level it runs. Measure actual download size, cold-start time and peak memory with several different opponents before deciding what to bundle or download. Share loaded weights across equal levels and recheck strength after compression.
+
 **Train one generalist through the [three stages](#three-stage-opponent-curriculum).** Freeze a copy of the weights at the end of stage 2 for 筑基. Continue stage 3 from that exact checkpoint with the same optimizer state. The four neural opponents are saved versions of this one model. Each remains selectable after training moves on.
 
 | Difficulty | Source | Completed stage 3 self-play games |
 | --- | --- | --- |
 | [初学者](../engineering/tree-search-bot.md) | Fixed hand-only tree search | No neural training |
-| 筑基 | End of stage 2 after playing against tree-search bots | 0 |
+| 筑基 | Stage 2 checkpoint that [qualifies against tree search](#qualifying-for-筑基) | 0 |
 | 心转手 | First validated step above 筑基 | N₁ |
 | 上层 | Later checkpoint that beats 心转手 | N₂ > N₁ |
 | 鬼神 | Strongest validated checkpoint above 上层, with demonstrated expert strength | N₃ > N₂ |
 
 **Count games once per table.** Start the counter at zero when neural self-play begins. Count each completed game from a fresh deal once, regardless of seat count or the number of winners in 血战到底. Track mid-game scenario completions separately. Exclude evaluation games and duplicate replays. Preserve both counters on resume and record the run ID, parent checkpoint, update step and ruleset mix with every snapshot.
 
-- **Collect candidates.** Save the stage 2 boundary even if it falls between periodic saves. For the stage 3 pilot, try saving at 1,000, 2,000, 4,000, 8,000 completed games and so on, plus the final checkpoint. Choose N₁, N₂ and N₃ after measuring the learning curve. More games can produce a plateau or regression.
+- **Collect candidates.** Save the stage 2 boundary even if it falls between periodic saves. Early in stage 3, try saving at 1,000, 2,000, 4,000, 8,000 completed games and so on, plus the final checkpoint. Choose N₁, N₂ and N₃ after measuring the learning curve. More games can produce a plateau or regression.
 - **Rank by play.** Compare [tournament scores](#tournament-scoring) against the same frozen opponents on each ruleset. Separately check that opponents are suitable for practice. Reject snapshots that routinely miss obvious wins or repeat nonsensical moves. Watch weaker bots play to see whether they make plausible beginner mistakes.
-- **Verify the gaps.** First test 筑基 against the fixed 初学者 bot on every supported ruleset. If it falls short, continue stage 2 before advancing. Test adjacent levels on fresh deals with seats rotated and lineups reversed. Require a meaningful score advantage with a 95% confidence interval above zero for each ruleset. Skip flat or regressed checkpoints. If the run cannot establish a distinct higher level, leave that level unassigned.
+- **Verify the gaps.** Apply the [筑基 benchmark](#qualifying-for-筑基) on every supported ruleset. If it falls short, continue stage 2 before advancing. Test adjacent levels on fresh deals with seats rotated and lineups reversed. Require a meaningful score advantage with a 95% confidence interval above zero for each ruleset. Skip flat or regressed checkpoints. If the run cannot establish a distinct higher level, leave that level unassigned.
 - **Export only selected weights.** Use one shared checkpoint per trained level (筑基, 心转手, 上层 and 鬼神) across all supported rulesets. Switching rulesets leaves the checkpoint unchanged. Keep optimizer state and unused snapshots out of the game. Measure total download size and peak memory with coaching enabled.
-- **Check offline strength on each target.** Benchmark decision latency and memory with three local opponents. Snapshots of the same network can differ in strength while costing the same to run. If local inference is too expensive, test a smaller search budget where applicable or a quantized export and recheck its strength. The [offline difficulty ceiling](../product/requirements.md#opponent-difficulty-required-from-the-first-playable-version) can vary without a separate training run per platform.
+- **Check offline strength on each target.** Benchmark decision latency and memory with two or three local opponents, including the largest mixed lineup. Snapshots of the same network can differ in strength while costing the same to run. If local inference is too expensive, test a smaller search budget where applicable or a quantized export and recheck its strength. The [offline difficulty ceiling](../product/requirements.md#opponent-difficulty-required-from-the-first-playable-version) can vary without a separate training run per platform.
+
+### Qualifying for 筑基
+
+**A high tournament win rate against the frozen 初学者 bot is required before stage 3.** Finishing a pilot or winning more individual hands is insufficient. Use the same generalist checkpoint on every supported ruleset edition. Score each edition independently.
+
+- Play one candidate against three copies of [`TreeSearchBot`](../engineering/tree-search-bot.md#training-opponent), or two for 三人局. Pin the bot version, search budget and tie-breaking. Use fresh full games with normal settlement. Rotate the candidate and the bots through all starting positions on the same deals. Track each bot’s score across rotations.
+- Count a tournament as won if the candidate finishes strictly first on total [tournament points](#tournament-scoring) across the rotations. Keep ties in the denominator. Freeze the number of games per tournament, scoring and sample size before testing. Use independent deals across tournaments.
+- **Proposed starting target.** Win at least 70% of tournaments on each edition. Also require a meaningful positive average score margin over the bots with a 95% confidence interval above zero, grouping rotations together by tournament. Report results with reversed lineups separately.
+- Use validation deals to decide whether to continue a pilot. Confirm the chosen checkpoint on unseen tournaments, check for missed wins and repeated penalties, then freeze 筑基. If the model needs more work, continue stage 2 and use fresh confirmation deals after tuning.
 
 ## Mac mini benchmarks
+
+**鬼神 requires a high tournament win rate against existing open-source Mahjong models.** Pin the opponent version, rules, scoring, match length, sample size and required high win rate before testing. The exact target is still open. Start with matching four-seat riichi editions of [MahJax](https://huggingface.co/nissymorimori/mahjax-baselines) and [Mortal](https://github.com/Equim-chan/Mortal) where weights and rules allow. Never relabel a red-five benchmark as WRC. Report unsupported families as untested.
+
+- One paired block uses the same sequence of walls and dealers. Rotate one candidate against three references through four seats and reverse the lineup for another four matches. Use six matches at three seats. Compare per-seat tournament points across rotations. Define a tournament as a fixed group of blocks. Report the fraction of independent tournaments won, ties separately, point margin and uncertainty. Require the predeclared high win rate and a positive score advantage. A single winning match cannot qualify.
+- Run two tracks. The **matched track** hides movements for both sides. The **table track** gives our model permitted observations of the reference’s simulated automatic arrangement. Insert locally into existing suit blocks, vary initial block order and hold out sorting patterns. Keep the reference model’s actions unchanged. Report the two results separately. Distinguish the value of reading layouts from underlying strength. Estimate reading accuracy on held-out hands after settlement. Never assume the arrangement uniquely reveals tiles.
+- Test grading quality separately from playing strength. Changing an opponent cannot change historical grades. Use fresh test deals after any tuning.
 
 Use the Mac mini by default for checkpoint tournaments, decision tests and repeatable regression checks. Run the shared Rust engine without the UI, timers, teacher or LLM. Load exported weights and disable learning. Queue each checkpoint as it arrives so cloud training can continue or shut down independently.
 
@@ -255,13 +306,13 @@ Use the Mac mini by default for checkpoint tournaments, decision tests and repea
 
 ## Training run comparison
 
-**Limit training to five runs in total.** Use comparison runs to test training choices. Select one run for the [difficulty ladder](#difficulty-from-self-play-checkpoints) and keep its stage 2 checkpoint and stage 3 descendants together. No level needs a dedicated training run.
+Use [as many pilots as needed](cloud-infrastructure.md#pilots-and-baseline) to reach 筑基. Set each pilot’s game count below the planned full run. Review the Mac mini results before scaling up. Keep the qualifying stage 2 checkpoint and its stage 3 descendants together for the [difficulty ladder](#difficulty-from-self-play-checkpoints). No level needs a dedicated training run.
 
 Select checkpoints by playing strength across supported rulesets. Do not train, condition or select models for different playing styles. Decisions to push or defend depend on the current position, rules and scoring objective. Exclude cross-hand opponent profiles and character identity from model inputs.
 
 **Hypothesis** — 四川血战到底 may be easier to learn and faster to simulate. A hand can produce three distinct winners before the wall runs out, which may give more seats experience completing a hand. Does increasing its share of self-play help the generalist learn faster across all four families?
 
-Two experiments address different questions. Choose one for the [initial training budget](cloud-infrastructure.md#three-or-four-runs). Keep the opponent curriculum, rule mix within each family, architecture, optimizer, batch size, rewards and evaluation protocol fixed. Count only learning-seat decisions toward the sample budget.
+The schedules below are optional full-run comparisons. Choose follow-ups based on the benchmarks. Test one change against the baseline, hold the remaining conditions fixed and count fresh learning-seat decisions.
 
 ### Experiment 1 — Does the order matter?
 
@@ -273,7 +324,7 @@ Compare three generalist runs starting from the same initialization. The propose
 | 四川 first | 四川血战到底 → 广东 → 国标 → 日本立直 |
 | Reverse | 日本立直 → 国标 → 广东 → 四川血战到底 |
 
-Keep previously introduced rules in rotation. Use one network and optimizer throughout. Match total training examples per family so the earlier rules do not automatically receive more training. Finish every run with the same balanced mix. The following example allocates 100 equal units of decision samples across the whole run. Columns follow the order of introduction in either staged run.
+Keep previously introduced rules in rotation. Use one network and optimizer throughout. Match total games per family so the earlier rules do not automatically receive more games. Finish every run with the same balanced mix. The following example allocates 100 equal shares of the game count across the whole run. Columns follow the order of introduction in either staged run.
 
 | Phase | First | Second | Third | Fourth | Total |
 | --- | ---: | ---: | ---: | ---: | ---: |
@@ -284,7 +335,7 @@ Keep previously introduced rules in rotation. Use one network and optimizer thro
 | Balanced finish | 5 | 5 | 5 | 5 | 20 |
 | Total | 25 | 25 | 25 | 25 | 100 |
 
-Evaluate all four at every boundary, including immediately before introducing a new ruleset. Compare how quickly it learns after introduction, how much earlier skills decline, and whether differences persist after the balanced finish. Compare each family at matched exposure as well as matched total compute. This tests whole schedules. A fourth run can check sensitivity to a new seed, but a single repeat cannot establish a winner.
+Evaluate all four at every boundary, including immediately before introducing a new ruleset. Compare how quickly it learns after introduction, how much earlier skills decline, and whether differences persist after the balanced finish. Compare each family at matched exposure as well as matched total games. This tests whole schedules. A fourth run can check sensitivity to a new seed, but a single repeat cannot establish a winner.
 
 ### Experiment 2 — Does the overall mix matter?
 
@@ -302,11 +353,11 @@ Use constant sampling probabilities throughout each run. These shares of self-pl
 | A2 | Repeat A1 | 2 | Measure variation in the baseline |
 | B2 | Repeat B1 if the fourth run fits | 2 | Check whether the effect repeats |
 
-Hold target update count and compute cap fixed. Examples per ruleset are expected to change. With three runs, treat B1 as exploratory. Even two paired seeds give only preliminary evidence.
+Hold the total game count and starting-position mix fixed. Report differences in learner decisions and updates. With three runs, treat B1 as exploratory. Even two paired seeds give only preliminary evidence.
 
 ### What to measure
 
-For either experiment, compare checkpoints at matched updates and at matched spend. Use the same unseen deals, opponents and seat rotations within each ruleset.
+For either experiment, compare checkpoints at equal numbers of completed games. Report updates, elapsed time and cost alongside strength. Use the same unseen deals, opponents and seat rotations within each ruleset.
 
 - **Pace** — Record decisions per hand, time to first 和牌, time to final settlement, hands per second and decisions per second. Play continues after a win in 血战到底. An early first win can coexist with a long hand.
 - **Winning opportunities** — Count hands with zero, one, two or three distinct winners. Measure the share reaching three winners and winning seats per 1,000 decisions at early and late checkpoints. Track the first and subsequent winners separately because fewer opponents remain.
@@ -338,19 +389,44 @@ In the first case, count the discarded 四万 as visible. In the second, choose 
 - From stage 2 onward, mix these starts with fresh deals and other situations such as defending while already 听牌. Keep every continuation of a deal in the same split. Limit reuse per source deal and measure coverage by ruleset, starting player count and active seats.
 - Compare fresh-only training with mixed starts at equal total cost, including extraction and loading. Track decisions of each kind per GPU-hour and time to reach the same 金豆 results on unseen full games. Check opening play separately. Earlier choices have a longer delay before settlement, so keep measuring how well the model reaches strong positions from the deal.
 
-## Optional tile arrangement input
+## Tile arrangement input and output
+
+**理牌 is a policy action.** The existing policy head can return [`Action::Arrange`](../engineering/game-engine.md#tile-arrangement) with a specific tile insertion, split or merge. For example, after drawing 八筒, 团子 can move it between two concealed tiles. Rust commits that move and asks 团子 again for the outstanding play. Discarding 三万 directly is also an option. Other bots see permitted evidence at their next decision and stay idle meanwhile.
+
+**Proposed limit.** Offer one optional neural edit just after an ordinary or replacement draw, before discarding. A 碰 without a draw does not trigger this step. The engine separately permits all active seats to arrange off turn. Never offer it in a simultaneous response, a forced transition, a photo recommendation or a fixed discard exercise. Use one probability for choosing to arrange versus playing directly, then score the concrete edits conditional on arranging. This prevents hundreds of possible insertions from crowding out 胡 and 打牌. Return one action per inference. Record the combined probability of the chosen edit for training. Keep both decisions linked to the same obligation. No immediate reward for movement, extra turn, extra time or duplicate settlement credit.
+
+### Routine arrangement and occasional bluffing
+
+**Routine 理牌 is a skill we train and require for release.** A model that wins while leaving every retained draw at the far right fails this requirement. The [runner’s automatic sorter](../engineering/game-engine.md#runner-and-bot-interface) groups the opening hand for every bot and preserves local suit order thereafter. Avoid a fixed 万、条、筒 convention. Both algorithmic bots continue with automatic sorting. Neural seats learn to organize their own hands during play.
+
+| Controller | Normal behavior | Deliberately misleading placement |
+| --- | --- | --- |
+| 摸啥打啥 and 初学者 | Automatic throughout play | Never |
+| 筑基 and 心转手 | Policy chooses useful grouping or direct play | Disabled |
+| 上层 and 鬼神 (proposed cutoff) | Same routine behavior on most turns | Occasionally eligible after separate validation |
+
+**Teach the action directly.** Alongside normal play, train the existing policy head on examples of routine edits from the acting seat’s evidence. Include several sensible arrangements, such as inserting 五万 between 四万 and 六万, grouping a pair or separating suits into two rows. Include direct play when the tile is discarded immediately, already fits at the edge or wins the hand. Give the set of reasonable actions strong weight in this exercise. Never award 金豆 for moving a tile. Keep scripted examples and automatic fallback edits out of the learner’s self-play action records.
+
+**Limit trickery.** For ordinary play, restrict edits to the routine choices generated for the seat. Only validated advanced checkpoints may occasionally choose a wider set of placements. Keep this opportunity sparse and optional, with no required bluff count. Use the same policy and visible movement format. Never signal an exception to observers. Train these alternatives in advanced self-play against opponents that can actually observe positions.
+
+**Check behavior before promotion.** On unseen hands, count how often the policy itself makes a useful edit when a retained draw needs insertion. Report automatic fallback separately. Require a clear majority of these opportunities to be handled by the policy itself. Check unnecessary moves on already organized hands, direct 摸切, missed wins and repeated shuffling separately. A policy that always skips or always rearranges fails. Measure bluff effectiveness separately from the frequency of movement.
+
+### Observing arrangements
+
+The bot always knows its own layout. Its ability to arrange and its access to opponent movement are independent.
 
 - Use one flag, `observe_tile_arrangements` (default `false`), for the game setting and evaluation runs. Train the same model with and without these observations.
 - This flag controls the evidence supplied to the bot. Players control sorting animations separately. For direct benchmarks, use matched movement histories or static positions with no movement evidence for either subject.
-- Include visible row and position changes only when enabled and the [discard view](#two-ways-to-observe-discards) supports those links. Omit movement history in pooled mode. Never expose concealed faces, internal tile IDs or the bot’s sorting strategy.
+- Select hidden, current layout only, or layout with observed movement. A single photo may show two rows without revealing any moves. With pooled discards, retain visible positions and only independent edits that cannot recover discard ownership or order. Fall back to layout only when necessary. Exclude concealed faces, tracking IDs, private sorting choices and movement metadata from other input channels.
 - For imported bots, simulate one-row and two-row sorting independently of their move selection. Vary sorting habits and reserve some for testing.
 - Run specialist comparisons with the flag off. Measure the feature separately by toggling it for the same checkpoint on matched deals, opponents and sorting habits. Report simulated results separately from human play.
+- Test action selection separately from observation. Force an edit followed by a discard and verify one payment history and one discard decision for grading. With opponent observation disabled, changing only another seat’s layout must leave the actor’s inputs and scores identical. Keep the actor’s own layout fixed in this test.
 
 ### Can a model learn to bluff by arranging tiles?
 
 Use [神视角](../product/requirements.md#developer-view-神视角) to inspect a suspected bluff. Switch to the opponent’s seat to see exactly which movements were visible. A useful example comes from a [player’s account of 理牌読ませ](https://note.com/lot_of/n/ne1aa4dca5ad6). At the right edge of the hand, rearranging 8筒 8筒 9筒 into 9筒 8筒 8筒 before calling 碰 on 8筒 makes the remaining 9筒 less conspicuous.
 
-First test whether opponents change their discards when only the visible arrangement changes. Then let the model choose how to arrange its hand during self-play. Compare its results against normal sorting and random rearrangement on matched deals. Does it induce more favorable discards and earn more points against unfamiliar opponents who read positions? Repeat with position reading disabled. A scripted trick can test the setup, but only a model that chooses its own movements can demonstrate learned behavior.
+First test whether opponents change their discards when only the visible arrangement changes. Then compare the advanced policy’s occasional alternative placements with routine sorting and random edits on matched deals. Does it induce more favorable discards and earn more points against unfamiliar opponents who read positions? Repeat with position reading disabled. A scripted trick can test the setup, but only a model that chooses its own movements can demonstrate learned behavior.
 
 ## Transparent tiles experiment
 
@@ -361,10 +437,10 @@ First test whether opponents change their discards when only the visible arrange
 ## First experiments
 
 1. **Validate the Rust trainer.** After replay parity, check a fixed PPO batch against reference losses, gradients and updated weights. Verify that masked inputs have zero probability, a defined procedural violation incurs its penalty exactly once, and resuming a checkpoint preserves the next update within numerical tolerance.
-2. **Verify the three stages.** Run one batch with each opponent lineup. Check that neither algorithmic bot contributes actions to PPO and stage 1 supplies no risk or opponent targets. Freeze the initial rulesets for all four families and test their distinctive rules. For 四川血战到底, check 定缺, any enabled 换三张, continuation after a win and final settlement. Train a small mixed checkpoint and play it locally across all four families.
-3. **Test one variable.** Choose training order or overall mix. Track each ruleset as the shared model develops.
-4. **Measure strength per ruleset.** Play one candidate against three frozen opponents, then reverse the lineup. Rotate seats on the same deals. Report final standings and 95% confidence intervals for tournament score differences grouped by deal seed. Compare with a specialist and a rule-based bot under matching rules.
-5. **Test unseen settings.** Train with and without red fives and with two placement schedules, withholding one of the four combinations. Evaluate that combination without updating weights. New mechanics still require engine support and separate validation.
+2. **Verify the three stages.** Run one disposable test batch with each opponent lineup. Keep test updates out of the training checkpoints. Check that neither algorithmic bot contributes actions to PPO and stage 1 supplies no risk or opponent targets. Freeze the initial rulesets for all four families and test their distinctive rules. For 四川血战到底, check 定缺, any enabled 换三张, continuation after a win and final settlement. Train a small mixed checkpoint and play it locally across all four families.
+3. **Pilot through 筑基.** Train through the first two stages in [game-limited pilots](cloud-infrastructure.md#pilots-and-baseline). Continue the qualifying checkpoint into full neural self-play. Track each ruleset, then decide on further work using the measured results.
+4. **Measure strength per ruleset.** Play one candidate against the remaining two or three frozen opponents, then reverse the lineup. Rotate seats on the same deals. Report final standings and 95% confidence intervals for tournament score differences grouped by deal seed. Compare with a specialist and a rule-based bot under matching rules.
+5. **Test unseen settings.** Within the baseline, vary red fives and one other supported rule while withholding one combination. Evaluate that combination without updating weights. New mechanics still require engine support and separate validation.
 6. **Check local play.** Compare exported decisions against the reference. Measure latency, memory and model size in both the standalone browser and macOS Electron before scaling up training. Repeat on other platforms as each becomes playable.
 
 ## Reuse candidates by ruleset
@@ -377,5 +453,5 @@ First test whether opponents change their discards when only the visible arrange
 ## Budget and release
 
 - Check code, weights, training data and redistribution rights separately before adopting a dependency. Track required notices under licenses such as [Apache-2.0](https://www.apache.org/licenses/LICENSE-2.0.html).
-- Cap total [cloud training and evaluation](cloud-infrastructure.md) at ¥10,000 across providers and attempts. Track hosting and [paid coaching](../product/teacher-agent.md) separately.
+- Set [training limits in games](cloud-infrastructure.md#game-limits-and-cost-tracking) and report the total cost across providers and attempts. Track hosting and [paid coaching](../product/teacher-agent.md) separately.
 - Treat 鬼神 as a target. Report performance per ruleset against frozen opponents before claiming expert strength. Validate the playing model’s decision estimates separately before using them for coaching.
