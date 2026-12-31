@@ -232,3 +232,41 @@ fn allowing_seven_pairs_preserves_the_standard_mixed_flush_wait() {
     hand.extend([TileKind::Wind(Wind::East); 3]);
     check_wait(&r, hand, &[], TileKind::suited(Suit::Wan, 5));
 }
+
+#[test]
+fn kokushi_alias_preserves_two_replacements_to_a_standard_wait() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let mut preset = preset_by_id("riichi-wrc-2025").unwrap();
+    let original = resolve_ruleset(&preset, &[]).unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        if let Effect::AcceptShape(HandPattern::ThirteenOrphans) = &clause.effect {
+            clause.effect = Effect::AcceptShape(HandPattern::Custom("kokushi".into()));
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let mut hand = tiles("123456789", "1", "9");
+    hand.extend([TileKind::Wind(Wind::East), TileKind::Wind(Wind::South)]);
+    assert_eq!(shanten(&original, &hand, &[], None), 2);
+
+    // No single replacement reaches tenpai. Replacing both winds with 1-tong does.
+    let faces: std::collections::BTreeSet<_> =
+        mahjong_rules_core::expand_inventory(&r.setup.tile_inventory)
+            .into_iter()
+            .map(|(_, tile)| tile)
+            .collect();
+    for i in 0..hand.len() {
+        for &tile in &faces {
+            let mut after = hand.clone();
+            after[i] = tile;
+            assert!(winning_tiles(&r, &after, &[], &[], None, None).is_empty());
+        }
+    }
+    let ready = tiles("123456789", "111", "9");
+    assert!(
+        winning_tiles(&r, &ready, &[], &[], None, None).contains(&TileKind::suited(Suit::Tiao, 9))
+    );
+    let before = shanten(&r, &hand, &[], None);
+    hand.push(TileKind::suited(Suit::Tong, 1));
+    assert_eq!((before, shanten(&r, &hand, &[], None)), (2, 1));
+}
