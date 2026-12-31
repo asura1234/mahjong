@@ -105,6 +105,21 @@ pub struct TableFacts {
     pub remaining: u16,
 }
 
+impl TableFacts {
+    // A claimed discard leaves the pool. The public meld does not identify
+    // which of its visible tiles was the discard, so consider every face.
+    fn could_have_claimed(&self, face: TileKind) -> bool {
+        self.melds.values().flatten().any(|meld| {
+            meld.from.is_some()
+                && meld
+                    .tiles
+                    .iter()
+                    .flatten()
+                    .any(|tile| tile.base_kind() == face.base_kind())
+        })
+    }
+}
+
 /// Minimal hand-only scoring facts permitted for `TreeSearchBot`.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SeatScoringContext {
@@ -341,7 +356,8 @@ impl Decision {
                     .settlement_rules
                     .iter()
                     .any(|r| matches!(r, SettlementRule::JiPingHuCap { .. }))
-                    && check_pooled_ambiguity(counts, *coverage, &[face], &own)
+                    && (check_pooled_ambiguity(counts, *coverage, &[face], &own)
+                        || table.could_have_claimed(face))
                 {
                     attempts.retain(|a| *a != Action::Win);
                 }
@@ -627,6 +643,29 @@ mod tests {
 
         // The pending discard alone does not establish a previous pass.
         decision.view.table[0].discards.remove(0);
+        assert!(project(&decision, DiscardMode::Pooled).contains(&Action::Win));
+
+        // Only visible faces in an open meld supply evidence of a past claim.
+        decision.view.table[0].melds.push(VisibleMeld {
+            id: MeldId(0),
+            kind: crate::MeldKind::ConcealedKong,
+            tiles: vec![Some(face); 4],
+            from: None,
+        });
+        assert!(project(&decision, DiscardMode::Pooled).contains(&Action::Win));
+        decision.view.table[0].melds[0] = VisibleMeld {
+            id: MeldId(0),
+            kind: crate::MeldKind::Chi,
+            tiles: vec![
+                Some(TileKind::suited(Suit::Wan, 4)),
+                Some(TileKind::red_five(Suit::Wan)),
+                Some(TileKind::suited(Suit::Wan, 6)),
+            ],
+            from: Some(SeatId::NORTH),
+        };
+        assert_eq!(project(&decision, DiscardMode::Pooled), [Action::Pass]);
+        assert_eq!(project(&decision, DiscardMode::OrderedBySeat), attempts);
+        decision.rule_features.settlement_rules.clear();
         assert!(project(&decision, DiscardMode::Pooled).contains(&Action::Win));
     }
 
