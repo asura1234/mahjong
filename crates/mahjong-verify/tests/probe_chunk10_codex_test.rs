@@ -431,3 +431,66 @@ fn a_standalone_negated_terminal_check_keeps_the_wait_with_a_wind_joker() {
     let r = resolve_ruleset(&preset, &[]).unwrap();
     check_wait(&r, hand, &[], draw);
 }
+
+#[test]
+fn two_natural_quads_need_two_replacements_for_a_negated_gen_wait() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let mut preset = preset_by_id("singapore").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        if let Effect::AcceptShape(shape) = &mut clause.effect {
+            *shape = HandPattern::Not(Box::new(HandPattern::Custom("gen".into())));
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let mut hand = tiles("1111222234567", "", "");
+    assert!(winning_tiles(&r, &hand, &[], &[], None, None).is_empty());
+
+    // No draw can supply a fifth natural copy. One exchange leaves at least one quad.
+    for rank in [1, 2] {
+        let mut after = hand.clone();
+        let discard = after
+            .iter()
+            .position(|&t| t == TileKind::suited(Suit::Wan, rank))
+            .unwrap();
+        for (_, draw) in mahjong_rules_core::expand_inventory(&r.setup.tile_inventory) {
+            if draw.is_bonus() || hand.iter().filter(|&&t| t == draw).count() == 4 {
+                continue;
+            }
+            after[discard] = draw;
+            assert!(winning_tiles(&r, &after, &[], &[], None, None).is_empty());
+        }
+    }
+    let ready = tiles("1112223456789", "", "");
+    check_wait(&r, ready, &[], TileKind::suited(Suit::Wan, 3));
+    let before = shanten(&r, &hand, &[], None);
+    hand.push(TileKind::suited(Suit::Wan, 8));
+    assert_eq!((before, shanten(&r, &hand, &[], None)), (2, 1));
+}
+
+#[test]
+fn a_joker_cannot_remove_two_natural_terminals_from_an_all_simples_hand() {
+    use mahjong_types::{Effect, HandPattern};
+
+    let mut preset = preset_by_id("vietnam-160").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        if let Effect::AcceptShape(shape) = &mut clause.effect {
+            let simples = HandPattern::Not(Box::new(HandPattern::Custom("yao_jiu".into())));
+            *shape = HandPattern::AllOf(vec![shape.clone(), simples]);
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let mut hand = tiles("123456789", "234", "");
+    hand.push(TileKind::Joker(JokerSlot::Specific(0)));
+    assert!(winning_tiles(&r, &hand, &[], &[], None, None).is_empty());
+
+    // Both 1 and 9 must leave. Replacing them with 4 and 6 makes 234, 456, 678.
+    let mut ready = hand.clone();
+    ready[0] = TileKind::suited(Suit::Wan, 4);
+    assert!(winning_tiles(&r, &ready, &[], &[], None, None).is_empty());
+    ready[8] = TileKind::suited(Suit::Wan, 6);
+    check_wait(&r, ready, &[], TileKind::suited(Suit::Tong, 5));
+    let before = shanten(&r, &hand, &[], None);
+    hand.push(TileKind::suited(Suit::Wan, 4));
+    assert_eq!((before, shanten(&r, &hand, &[], None)), (2, 1));
+}
