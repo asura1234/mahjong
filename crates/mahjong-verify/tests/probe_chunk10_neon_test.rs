@@ -357,3 +357,50 @@ fn standalone_negated_gen_counts_printed_fly_joker_quad_as_removal() {
         "drawing a singleton must reduce shanten from 2 to 1 when both a natural quad and a printed Fly quad must be broken"
     );
 }
+
+#[test]
+fn negated_gen_locked_kongs_require_matching_wildcard_domains() {
+    let mut r = rules("guangdong-hongzhong-wang");
+    r.setup.wildcards[0].constraint = WildcardConstraint::SuitedOnly;
+    r.setup.wildcards[0].max_per_hand = Some(1);
+    r.setup.wildcards.push(WildcardConfig {
+        wildcards: vec![TileKind::Dragon(Dragon::Green)],
+        constraint: WildcardConstraint::HonorOnly,
+        ..r.setup.wildcards[0].clone()
+    });
+    r.winning.accepted_shapes = vec![HandPattern::AllOf(vec![HandPattern::Not(Box::new(
+        HandPattern::Custom("gen".into()),
+    ))])];
+
+    // Two locked honor kongs compete for a single HonorOnly wildcard (Green Dragon).
+    // A concealed suited quad (1111 Wan) plus a SuitedOnly wildcard (Red Dragon) cannot
+    // extend either locked honor kong, so no winning hand is reachable from these melds.
+    let melds = [
+        meld(MeldKind::OpenKong, vec![TileKind::Wind(Wind::East); 4]),
+        meld(MeldKind::OpenKong, vec![TileKind::Wind(Wind::South); 4]),
+    ];
+    let hand = {
+        let mut h = suited(Wan, "1111");
+        h.extend(suited(Tong, "258"));
+        h
+    };
+    assert_eq!(hand.len(), 7);
+
+    // Even after breaking 1111 Wan and holding the sole HonorOnly wildcard, no draw can win.
+    let best_possible = vec![
+        TileKind::Dragon(Dragon::Green),
+        TileKind::suited(Tong, 1),
+        TileKind::suited(Tong, 2),
+        TileKind::suited(Tong, 3),
+        TileKind::suited(Tong, 5),
+        TileKind::suited(Tong, 7),
+        TileKind::suited(Tong, 8),
+    ];
+    assert!(winning_tiles(&r, &best_possible, &melds, &[], None, None).is_empty());
+
+    assert_eq!(
+        shanten(&r, &hand, &melds, None),
+        99,
+        "two locked honor kongs with only one HonorOnly wildcard are impossible even when a concealed suited quad has a SuitedOnly wildcard"
+    );
+}

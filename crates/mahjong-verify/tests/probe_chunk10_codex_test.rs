@@ -671,3 +671,77 @@ fn one_red_dragon_cannot_extend_two_suited_quads_after_breaking_east() {
     hand.push(draw);
     assert_eq!((before, shanten(&r, &hand, &[], None)), (2, 1));
 }
+
+#[test]
+fn extending_east_cannot_supply_a_second_locked_suited_kong() {
+    use mahjong_types::{Effect, HandPattern, WildcardConstraint};
+
+    let mut preset = preset_by_id("guangdong-hongzhong-wang").unwrap();
+    let green = TileKind::Dragon(Dragon::Green);
+    for rule in &mut preset.rules {
+        let mut extra = None;
+        for clause in &mut rule.clauses {
+            match &mut clause.effect {
+                Effect::ConfigureWildcard(w) => {
+                    w.constraint = WildcardConstraint::SuitedOnly;
+                    w.max_per_hand = Some(1);
+                    let mut honor = w.clone();
+                    honor.wildcards = vec![green];
+                    honor.constraint = WildcardConstraint::HonorOnly;
+                    extra = Some(mahjong_types::Clause {
+                        effect: Effect::ConfigureWildcard(honor),
+                        ..clause.clone()
+                    });
+                }
+                Effect::AcceptShape(shape @ HandPattern::SevenPairs { .. }) => {
+                    let no_gen = HandPattern::Not(Box::new(HandPattern::Custom("gen".into())));
+                    *shape = HandPattern::AllOf(vec![no_gen]);
+                }
+                _ => {}
+            }
+        }
+        rule.clauses.extend(extra);
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let calls: Vec<_> = tiles("", "28", "")
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| Meld {
+            id: MeldId(i as _),
+            kind: MeldKind::OpenKong,
+            tiles: vec![t; 4],
+            from: Some(SeatId::WEST),
+            claimed_tile: Some(t),
+            concealed: false,
+        })
+        .collect();
+    let mut hand = tiles("159", "", "");
+    hand.extend([TileKind::Wind(Wind::East); 4]);
+    let mut standard = r.clone();
+    standard
+        .winning
+        .accepted_shapes
+        .retain(|p| matches!(p, HandPattern::SetsAndPair { .. }));
+    assert_eq!(shanten(&standard, &hand, &calls, None), 2);
+    assert!(winning_tiles(&r, &hand, &calls, &[], None, None).is_empty());
+
+    // Only Red can extend a suited kong. Green can extend East, but both
+    // kongs must stay, so the only route to a wait is the standard shape.
+    for i in 0..4 {
+        let mut after = hand.clone();
+        for (_, draw) in mahjong_rules_core::expand_inventory(&r.setup.tile_inventory) {
+            if draw == hand[3] || calls.iter().any(|m| m.tiles.contains(&draw)) {
+                continue;
+            }
+            after[i] = draw;
+            assert!(winning_tiles(&r, &after, &calls, &[], None, None).is_empty());
+        }
+    }
+    let mut ready = hand.clone();
+    ready[1] = hand[0];
+    ready[2] = hand[0];
+    check_wait(&r, ready, &calls, green);
+    let before = shanten(&r, &hand, &calls, None);
+    hand.push(hand[0]);
+    assert_eq!((before, shanten(&r, &hand, &calls, None)), (2, 1));
+}

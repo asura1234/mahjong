@@ -270,7 +270,7 @@ struct TableStock {
     printed: Counts,
     in_conjunction: bool,
     capped_joker_quads: i8,
-    has_uncapped_joker_quad: bool,
+    uncapped_joker_quads: u8,
     physical_declared: Counts,
     declared: Counts,
     stock: Counts,
@@ -338,7 +338,7 @@ fn table_stock(
         printed: [0; 34],
         in_conjunction: false,
         capped_joker_quads: 0,
-        has_uncapped_joker_quad: false,
+        uncapped_joker_quads: 0,
         physical_declared: [0; 34],
         declared: [0; 34],
         stock: [0; 34],
@@ -416,7 +416,7 @@ fn table_stock(
             if joker_stock.get(joker) <= 4 {
                 table.capped_joker_quads += 1;
             } else {
-                table.has_uncapped_joker_quad = true;
+                table.uncapped_joker_quads += 1;
             }
         }
     }
@@ -678,32 +678,87 @@ fn distance(
     })
 }
 
-// One wildcard can extend at most one quad. Try each distinct assignment
-// because a broader wildcard may be the only match for a later face.
-fn max_wild_extensions(wilds: &[Wild], faces: &[usize]) -> usize {
-    fn search(wilds: &mut [Wild], faces: &[usize]) -> usize {
-        let Some((&face, rest)) = faces.split_first() else {
-            return 0;
-        };
-        let mut best = 0;
-        for i in 0..wilds.len() {
-            if !wilds[i].permits(face, false) || wilds[..i].contains(&wilds[i]) {
-                continue;
-            }
-            wilds.swap(0, i);
-            best = best.max(1 + search(&mut wilds[1..], rest));
-            wilds.swap(0, i);
-            if best == faces.len() {
-                return best;
-            }
-        }
-        best.max(search(wilds, rest))
-    }
+#[derive(Clone, Copy)]
+struct QuadFace {
+    // Printed jokers have no natural face and can only use their own fifth.
+    face: Option<usize>,
+    locked: bool,
+    own_fifth: bool,
+    need_slots: usize,
+}
 
-    if wilds.is_empty() || faces.is_empty() {
-        return 0;
+struct QuadSearch<'a> {
+    uncapped: &'a [QuadFace],
+    wild_supply: &'a Counts,
+    total_quads: usize,
+    deficit: i8,
+    best: i8,
+}
+
+impl QuadSearch<'_> {
+    fn search(
+        &mut self,
+        idx: usize,
+        slots_left: usize,
+        extended: usize,
+        ext_draws: usize,
+        held_wild: &mut [Wild],
+        deck_wild: &mut [Wild],
+    ) {
+        let Some(&q) = self.uncapped.get(idx) else {
+            // One exchange can break a quad and extend another. The winning
+            // draw can supply the last fifth without a prior exchange.
+            let removals = (self.total_quads - extended) as i8;
+            let draw_bound = ext_draws as i8 - 1;
+            self.best = self
+                .best
+                .min((self.deficit + removals).max(draw_bound).max(-1));
+            return;
+        };
+        if !q.locked {
+            self.search(
+                idx + 1,
+                slots_left,
+                extended,
+                ext_draws,
+                held_wild,
+                deck_wild,
+            );
+        }
+        let Some(slots) = slots_left.checked_sub(q.need_slots) else {
+            return;
+        };
+
+        // A locked face has no discard branch. Each successful path must
+        // cover it with its own fifth or a distinct compatible wildcard.
+        let deck_face = q.face.filter(|&i| self.wild_supply[i] > 0);
+        let mut extend = |held: &mut [Wild], deck: &mut [Wild], draws| {
+            self.search(idx + 1, slots, extended + 1, draws, held, deck);
+        };
+        if let Some(face) = q.face {
+            for_matching_wild(held_wild, face, |rest| extend(rest, deck_wild, ext_draws));
+        }
+        if q.own_fifth {
+            extend(held_wild, deck_wild, ext_draws + 1);
+        }
+        if let Some(face) = deck_face {
+            for_matching_wild(deck_wild, face, |rest| {
+                extend(held_wild, rest, ext_draws + 1)
+            });
+        }
     }
-    search(&mut wilds.to_vec(), faces)
+}
+
+// Try each eligible domain once, reserving that copy for this face.
+fn for_matching_wild(wilds: &mut [Wild], face: usize, mut visit: impl FnMut(&mut [Wild])) {
+    for i in 0..wilds.len() {
+        if !wilds[i].permits(face, false) || wilds[..i].contains(&wilds[i]) {
+            continue;
+        }
+        wilds.swap(0, i);
+        visit(&mut wilds[1..]);
+        wilds.swap(0, i);
+    }
 }
 
 // Standalone predicates can inspect printed jokers, while conjunctions
@@ -737,70 +792,62 @@ fn negated_distance(
                 return Some(99);
             }
             let mut capped_quads = 0;
-            let mut uncapped_faces = Vec::new();
-            let mut wild_only = Vec::new();
-            let mut own_fifth = 0;
-            let mut locked_uncapped = 0;
+            let mut uncapped = Vec::new();
             for (i, &held) in concealed.iter().enumerate() {
                 if held + table.declared[i] != 4 {
                     continue;
                 }
                 if capped(i) {
                     capped_quads += 1;
-                    continue;
-                }
-                uncapped_faces.push(i);
-                if table.stock[i].saturating_add(fly_bonus(i)) > 4 {
-                    own_fifth += 1;
                 } else {
-                    wild_only.push(i);
-                }
-                if table.declared[i] == 4 {
-                    locked_uncapped += 1;
+                    uncapped.push(QuadFace {
+                        face: Some(i),
+                        locked: table.declared[i] == 4,
+                        own_fifth: table.stock[i].saturating_add(fly_bonus(i)) > 4,
+                        need_slots: 5 - usize::from(table.declared[i]),
+                    });
                 }
             }
             if !table.in_conjunction {
                 capped_quads += table.capped_joker_quads as usize;
+                uncapped.extend(std::iter::repeat_n(
+                    QuadFace {
+                        face: None,
+                        locked: false,
+                        own_fifth: true,
+                        need_slots: 5,
+                    },
+                    usize::from(table.uncapped_joker_quads),
+                ));
             }
-            let total_quads = capped_quads + uncapped_faces.len();
-            let has_uncapped_quad = !uncapped_faces.is_empty()
-                || (!table.in_conjunction && table.has_uncapped_joker_quad);
-            let max_wild_ext = if table.in_conjunction {
-                max_wild_extensions(quad_wild, &wild_only)
+            uncapped.sort_by_key(|q| !q.locked);
+
+            // The per-hand supply already includes held copies. Only those
+            // copies can extend a represented face without another draw.
+            let mut deck_wild = if table.in_conjunction {
+                quad_wild.to_vec()
             } else {
-                0
+                Vec::new()
             };
-            // Each extended face occupies five slots. A kong adds one slot
-            // to the finished hand and cannot be broken by discarding.
-            let hand_cap = (usize::from(table.start)
-                + 1
-                + locked
-                    .iter()
-                    .filter(|g| matches!(g, SetGroup::Kong(_)))
-                    .count())
-                / 5;
-            let max_ext = (own_fifth + max_wild_ext).min(hand_cap);
-            if locked_uncapped > max_ext {
-                return Some(99);
+            let mut held_wild = Vec::new();
+            if table.in_conjunction {
+                for &w in &b.wild {
+                    if let Some(pos) = deck_wild.iter().position(|x| *x == w) {
+                        deck_wild.swap_remove(pos);
+                        held_wild.push(w);
+                    }
+                }
             }
-            let held_ext = if table.in_conjunction {
-                max_wild_extensions(&b.wild, &uncapped_faces)
-            } else {
-                0
+            let mut search = QuadSearch {
+                uncapped: &uncapped,
+                wild_supply: &table.wild_supply,
+                total_quads: capped_quads + uncapped.len(),
+                deficit: table.deficit(b, locked),
+                best: 99,
             };
-            // A replacement can both break one quad and extend another.
-            // The last extension can come from the winning draw.
-            let deficit = table.deficit(b, locked);
-            let needed = (locked_uncapped..=max_ext)
-                .map(|e| {
-                    let removals = (total_quads - e) as i8;
-                    let ext_draws = (e as i8 - held_ext as i8).max(0) - 1;
-                    (deficit + removals).max(ext_draws).max(-1)
-                })
-                .min()
-                .unwrap_or(99);
-            if needed > 0 || !has_uncapped_quad {
-                Some(needed)
+            search.search(0, table.slots(locked), 0, 0, &mut held_wild, &mut deck_wild);
+            if search.best > 0 || uncapped.is_empty() {
+                Some(search.best)
             } else {
                 None
             }
@@ -1135,7 +1182,7 @@ mod tests {
         printed: [0; 34],
         in_conjunction: false,
         capped_joker_quads: 0,
-        has_uncapped_joker_quad: false,
+        uncapped_joker_quads: 0,
         physical_declared: [0; 34],
         declared: [0; 34],
         stock: [4; 34],
@@ -1792,18 +1839,134 @@ mod tests {
         assert_eq!((score(13), score(14)), (2, 1));
     }
 
+    fn open_kong(i: usize) -> Meld {
+        let mut kong = call(MeldKind::OpenKong, [i; 3]);
+        kong.tiles.push(face(i));
+        kong
+    }
+
+    fn no_gen_with_red_and_green(green_limit: u8) -> ResolvedRuleset {
+        let mut rules = no_gen_with_suited_red(1);
+        rules.setup.wildcards.push(WildcardConfig {
+            wildcards: vec![TileKind::Dragon(Dragon::Green)],
+            constraint: WildcardConstraint::HonorOnly,
+            max_per_hand: Some(green_limit),
+            ..rules.setup.wildcards[0].clone()
+        });
+        rules
+    }
+
     #[test]
     fn quad_extensions_reserve_the_flexible_wildcard_for_an_honor() {
-        let any = Wild {
-            rule: WildcardConstraint::AnyPlayable,
-            slot: None,
-        };
-        let suited = Wild {
-            rule: WildcardConstraint::SuitedOnly,
-            slot: None,
-        };
-        assert_eq!(max_wild_extensions(&[any, suited], &[0, 27]), 2);
-        assert_eq!(max_wild_extensions(&[suited, suited], &[27, 0, 8]), 2);
+        let mut rules = no_gen_with_red_and_green(1);
+        rules.setup.wildcards[0].constraint = WildcardConstraint::AnyPlayable;
+        rules.setup.wildcards[1].constraint = WildcardConstraint::SuitedOnly;
+        let calls = [0, 27].map(open_kong);
+        let hand = [1, 2, 3, 4, 5, 6, 7].map(face);
+        // Green must extend 1-wan so Red stays available for East.
+        assert_eq!(shanten(&rules, &hand, &calls, None), 1);
+    }
+
+    #[test]
+    fn negated_gen_cannot_extend_east_in_place_of_a_locked_suited_kong() {
+        use HandPattern::*;
+        let mut rules = no_gen_with_red_and_green(1);
+        let calls = [10, 16].map(open_kong);
+        let hand = [0, 4, 8, 27, 27, 27, 27, 0].map(face);
+        let no_gen = Not(Box::new(Custom("gen".into())));
+        for shape in [no_gen.clone(), AllOf(vec![no_gen.clone()])] {
+            rules.winning.accepted_shapes = vec![shape];
+            assert_eq!(shanten(&rules, &hand[..7], &calls, None), 99);
+        }
+        rules.winning.accepted_shapes = vec![AnyOf(vec![standard(4), AllOf(vec![no_gen])])];
+        let score = |n| shanten(&rules, &hand[..n], &calls, None);
+        assert_eq!((score(7), score(8)), (2, 1));
+    }
+
+    #[test]
+    fn negated_gen_cannot_extend_wan_in_place_of_a_locked_honor_kong() {
+        let rules = no_gen_with_red_and_green(1);
+        let calls = [27, 28].map(open_kong);
+        let hand = [0, 0, 0, 0, 10, 13, 16].map(face);
+        assert_eq!(shanten(&rules, &hand, &calls, None), 99);
+    }
+
+    #[test]
+    fn negated_gen_held_suited_wildcard_cannot_save_an_honor_draw() {
+        let rules = no_gen_with_red_and_green(2);
+        let calls = [27, 28].map(open_kong);
+        let mut hand = [0, 0, 0, 0, 10, 13, 16, 0].map(face);
+        hand[7] = TileKind::Dragon(Dragon::Red);
+        // Check the bound itself. Falling back to the wait check can also give 1.
+        let b = bag(&hand, &rules.setup.wildcards, &[]).unwrap();
+        let (locked, declared) = declared_variants(&calls, false).unwrap().pop().unwrap();
+        let (mut table, wild) = table_stock(&rules, &hand, &calls, None, &[], true);
+        table.declared = declared;
+        assert_eq!(
+            best_estimate(&rules.winning.accepted_shapes, &b, &locked, &wild, &table),
+            Some(1)
+        );
+        assert_eq!(shanten(&rules, &hand, &calls, None), 1);
+    }
+
+    #[test]
+    fn negated_gen_extensions_must_fit_beside_declared_sets() {
+        let mut rules = no_gen_with_suited_red(2);
+        let pongs = [27, 28].map(|i| call(MeldKind::Pong, [i; 3]));
+        let hand = [0, 0, 0, 0, 8, 8, 8, 8].map(face);
+        // Eight slots can fit one extended quad and one broken quad.
+        assert_eq!(shanten(&rules, &hand, &pongs, None), 0);
+        rules.setup.wildcards[0].constraint = WildcardConstraint::AnyPlayable;
+        rules.setup.wildcards[0].max_per_hand = Some(4);
+        let mut calls = [0, 8, 27, 28].map(open_kong);
+        assert_eq!(shanten(&rules, &[face(5)], &calls, None), 99);
+        // Even three mandatory fifths exceed the two remaining slots.
+        calls[3] = call(MeldKind::Pong, [28; 3]);
+        assert_eq!(shanten(&rules, &[face(5)], &calls, None), 99);
+    }
+
+    #[test]
+    fn negated_gen_reserves_the_held_wildcard_for_the_kong_without_a_fifth() {
+        let mut rules = no_gen_with_suited_red(1);
+        let red = TileKind::Dragon(Dragon::Red);
+        let mut stock: Vec<_> = (0..=8).map(|i| (face(i), 4)).collect();
+        stock[0].1 = 5;
+        stock.push((red, 1));
+        rules.setup.tile_inventory = TileInventorySpec::Custom(stock);
+        let calls = [0, 8].map(open_kong);
+        let mut hand = [1, 2, 3, 4, 5, 6, 7].map(face);
+        hand[6] = red;
+        // Drawing the fifth 1-wan frees the only Red to represent 9-wan.
+        assert_eq!(shanten(&rules, &hand, &calls, None), 0);
+        assert!(winning_tiles(&rules, &hand, &calls, &[], None, None).contains(&face(0)));
+    }
+
+    #[test]
+    fn standalone_negated_gen_counts_each_extendable_printed_joker_quad() {
+        use HandPattern::*;
+        let mut rules = fly_rules();
+        let jokers = [JokerSlot::General, JokerSlot::Specific(1)].map(TileKind::Joker);
+        rules.setup.wildcards[0].wildcards = jokers.to_vec();
+        rules.setup.wildcards[0].max_per_hand = None;
+        rules.setup.tile_inventory = TileInventorySpec::Custom(
+            jokers
+                .into_iter()
+                .map(|t| (t, 5))
+                .chain((0..5).map(|i| (face(i), 4)))
+                .collect(),
+        );
+        rules.winning.accepted_shapes = vec![Not(Box::new(Custom("gen".into())))];
+        let mut hand = [jokers[0]; 13];
+        hand[4..8].fill(jokers[1]);
+        hand[8..].copy_from_slice(&[0, 1, 2, 3, 4].map(face));
+        let (table, _) = table_stock(&rules, &hand, &[], None, &[], false);
+        assert_eq!(table.uncapped_joker_quads, 2);
+        let b = bag(&hand, &rules.setup.wildcards, &[]).unwrap();
+        assert_eq!(
+            best_estimate(&rules.winning.accepted_shapes, &b, &[], &[], &table),
+            Some(1)
+        );
+        assert_eq!(shanten(&rules, &hand, &[], None), 1);
     }
 
     fn no_gen_with_suited_red(limit: u8) -> ResolvedRuleset {
@@ -1837,12 +2000,7 @@ mod tests {
 
     #[test]
     fn negated_gen_limits_suited_and_honor_extensions_separately() {
-        let mut rules = no_gen_with_suited_red(1);
-        rules.setup.wildcards.push(WildcardConfig {
-            wildcards: vec![TileKind::Dragon(Dragon::Green)],
-            constraint: WildcardConstraint::HonorOnly,
-            ..rules.setup.wildcards[0].clone()
-        });
+        let mut rules = no_gen_with_red_and_green(1);
         let hand = [0, 0, 0, 0, 8, 8, 8, 8, 27, 27, 27, 27, 28, 28, 28, 28, 14].map(face);
         for (start, expected) in [(13, (1, 1)), (16, (2, 1))] {
             rules.setup.starting_hand_size = start;
@@ -1854,11 +2012,7 @@ mod tests {
 
     #[test]
     fn negated_gen_requires_a_distinct_extension_for_each_locked_kong() {
-        let calls = [0, 8].map(|i| {
-            let mut kong = call(MeldKind::OpenKong, [i; 3]);
-            kong.tiles.push(face(i));
-            kong
-        });
+        let calls = [0, 8].map(open_kong);
         let mut hand = [1, 3, 5, 7, 9, 11, 13].map(face);
         let score = |limit, tiles: &[TileKind]| {
             shanten(&no_gen_with_suited_red(limit), tiles, &calls, None)
