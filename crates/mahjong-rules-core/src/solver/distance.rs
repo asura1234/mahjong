@@ -269,7 +269,9 @@ struct TableStock {
     printed_simples: i8,
     printed: Counts,
     in_conjunction: bool,
-    has_fly_melds: bool,
+    capped_joker_quads: i8,
+    has_uncapped_joker_quad: bool,
+    physical_declared: Counts,
     declared: Counts,
     stock: Counts,
     wild_supply: Counts,
@@ -330,28 +332,37 @@ fn table_stock(
 ) -> (TableStock, Vec<Wild>) {
     let setup = &ruleset.setup;
     let configs = &setup.wildcards;
-    let fly = setup.tile_inventory == TileInventorySpec::Malaysian3p84;
     let mut table = TableStock {
         start: setup.starting_hand_size,
         printed_simples: tiles.iter().filter(|t| !t.is_terminal_or_honor()).count() as i8,
         printed: [0; 34],
         in_conjunction: false,
-        has_fly_melds: fly
-            && melds
-                .iter()
-                .any(|m| ordinary(m) && m.tiles.contains(&TileKind::Joker(JokerSlot::General))),
+        capped_joker_quads: 0,
+        has_uncapped_joker_quad: false,
+        physical_declared: [0; 34],
         declared: [0; 34],
         stock: [0; 34],
         wild_supply: [0; 34],
         has_wildcards: !configs.is_empty() || !dynamic.is_empty(),
     };
-    for i in tiles.iter().filter_map(|&t| index(t)) {
-        table.printed[i] += 1;
-    }
     let mut quad_wild = vec![];
     let need_quad = has_quad && table.has_wildcards;
     if !need_quad && !ruleset.winning.accepted_shapes.iter().any(needs_stock) {
         return (table, quad_wild);
+    }
+    let mut held_jokers = TileCounts::new();
+    let mut joker_stock = TileCounts::new();
+    for &t in tiles {
+        if let Some(i) = index(t) {
+            table.printed[i] += 1;
+        } else if t.is_joker() {
+            held_jokers.add(t, 1);
+        }
+    }
+    for &t in melds.iter().filter(|m| ordinary(m)).flat_map(|m| &m.tiles) {
+        if let Some(i) = index(t) {
+            table.physical_declared[i] += 1;
+        }
     }
     // Table stock includes calls. A fifth represented copy for a standard
     // set and pair can use only a joker outside those calls.
@@ -364,6 +375,8 @@ fn table_stock(
         let printed = index(t);
         if let Some(i) = printed {
             table.stock[i] = table.stock[i].saturating_add(1);
+        } else if t.is_joker() {
+            joker_stock.add(t, 1);
         }
         let available = need_quad && !exposed.remove(t, 1);
         let wild = if let Some((k, w)) = wild_config(t, configs, dynamic) {
@@ -393,6 +406,15 @@ fn table_stock(
         for (i, supply) in table.wild_supply.iter_mut().enumerate() {
             if printed != Some(i) && wild.permits(i, false) {
                 *supply = supply.saturating_add(1);
+            }
+        }
+    }
+    for (joker, held) in held_jokers.iter() {
+        if held == 4 {
+            if joker_stock.get(joker) <= 4 {
+                table.capped_joker_quads += 1;
+            } else {
+                table.has_uncapped_joker_quad = true;
             }
         }
     }
@@ -665,12 +687,14 @@ fn negated_distance(
 ) -> Option<i8> {
     match inner {
         HandPattern::Custom(id) if id.as_str() == "gen" => {
-            // Only a fifth copy could break a root without a discard.
+            // A called Fly adds a copy only to the face it represents.
+            let fly_bonus = |i: usize| table.declared[i].saturating_sub(table.physical_declared[i]);
             let capped = |i: usize| {
+                let supply = table.stock[i].saturating_add(fly_bonus(i));
                 if table.in_conjunction {
-                    table.stock[i].saturating_add(table.wild_supply[i]) <= 4
+                    supply.saturating_add(table.wild_supply[i]) <= 4
                 } else {
-                    !table.has_fly_melds && table.stock[i] <= 4
+                    supply <= 4
                 }
             };
             let concealed = if table.in_conjunction {
@@ -678,15 +702,31 @@ fn negated_distance(
             } else {
                 &table.printed
             };
-            let quad = |i: usize| concealed[i] + table.declared[i] == 4;
             if (0..34).any(|i| table.declared[i] == 4 && capped(i)) {
                 return Some(99);
             }
-            if (0..34).any(|i| quad(i) && !capped(i)) {
-                return None;
+            let mut forced_removals = 0;
+            let mut has_uncapped_quad = false;
+            for (i, &held) in concealed.iter().enumerate() {
+                if held + table.declared[i] == 4 {
+                    if capped(i) {
+                        forced_removals += 1;
+                    } else {
+                        has_uncapped_quad = true;
+                    }
+                }
             }
-            let forced_removals = (0..34).filter(|&i| quad(i) && capped(i)).count() as i8;
-            Some((table.deficit(b, locked) + forced_removals).max(-1))
+            if !table.in_conjunction {
+                forced_removals += table.capped_joker_quads;
+                has_uncapped_quad |= table.has_uncapped_joker_quad;
+            }
+            // A possible fifth copy cannot undo discards forced by other faces.
+            let needed = (table.deficit(b, locked) + forced_removals).max(-1);
+            if needed > 0 || !has_uncapped_quad {
+                Some(needed)
+            } else {
+                None
+            }
         }
         HandPattern::Custom(id) if id.as_str() == "yao_jiu" => {
             if ORPHANS.iter().any(|&i| table.declared[i] > 0) {
@@ -1017,7 +1057,9 @@ mod tests {
         printed_simples: 0,
         printed: [0; 34],
         in_conjunction: false,
-        has_fly_melds: false,
+        capped_joker_quads: 0,
+        has_uncapped_joker_quad: false,
+        physical_declared: [0; 34],
         declared: [0; 34],
         stock: [4; 34],
         wild_supply: [0; 34],
@@ -1658,6 +1700,71 @@ mod tests {
         hand[9] = face(6);
         assert_eq!(shanten(&rules, &hand[..13], &[], None), 0);
         assert_eq!(shanten(&rules, &hand, &[], None), -1);
+    }
+
+    #[test]
+    fn negated_gen_counts_both_wind_quads_despite_a_fifth_suited_copy() {
+        use HandPattern::*;
+        let mut rules = red_dragon_rules();
+        rules.setup.wildcards[0].constraint = WildcardConstraint::SuitedOnly;
+        let no_gen = Not(Box::new(Custom("gen".into())));
+        rules.winning.accepted_shapes = vec![AllOf(vec![no_gen])];
+        // Red can extend the suited quad to five. Both winds must lose a copy.
+        let hand = [0, 0, 0, 0, 27, 27, 27, 27, 28, 28, 28, 28, 1, 1].map(face);
+        let score = |n| shanten(&rules, &hand[..n], &[], None);
+        assert_eq!((score(13), score(14)), (2, 1));
+    }
+
+    #[test]
+    fn standalone_negated_gen_counts_a_printed_fly_quad_until_a_fifth_is_available() {
+        use HandPattern::*;
+        let mut rules = fly_rules();
+        let no_gen = Not(Box::new(Custom("gen".into())));
+        rules.winning.accepted_shapes = vec![no_gen.clone()];
+        let fly = TileKind::Joker(JokerSlot::General);
+        let mut hand = [fly; 14];
+        hand[4..].copy_from_slice(&[9, 9, 9, 9, 10, 11, 12, 13, 14, 15].map(face));
+        let score = |n| shanten(&rules, &hand[..n], &[], None);
+        assert_eq!((score(13), score(14)), (2, 1));
+
+        // Leave only the Fly quad. A conjunction can substitute those jokers.
+        hand[4] = face(16);
+        let tiles = &hand[..13];
+        let b = bag(tiles, &rules.setup.wildcards, &[]).unwrap();
+        let (table, _) = table_stock(&rules, tiles, &[], None, &[], false);
+        assert_eq!(distance(&no_gen, &b, &[], &[], &table), Some(1));
+        assert_eq!(
+            distance(&AllOf(vec![no_gen.clone()]), &b, &[], &[], &table),
+            Some(0)
+        );
+
+        // A custom wall with a fifth printed Fly gives the exact solver a live wait.
+        let mut stock: Vec<_> = (9..18).map(|i| (face(i), 4)).collect();
+        stock.push((fly, 5));
+        rules.setup.tile_inventory = TileInventorySpec::Custom(stock);
+        rules.setup.wildcards[0].max_per_hand = None;
+        let (table, _) = table_stock(&rules, tiles, &[], None, &[], false);
+        assert_eq!(distance(&no_gen, &b, &[], &[], &table), None);
+        assert_eq!(shanten(&rules, tiles, &[], None), 0);
+        hand[13] = fly;
+        assert_eq!(shanten(&rules, &hand, &[], None), -1);
+    }
+
+    #[test]
+    fn standalone_negated_gen_only_uncaps_the_face_of_a_called_fly() {
+        use HandPattern::*;
+        let mut rules = fly_rules();
+        rules.winning.accepted_shapes = vec![Not(Box::new(Custom("gen".into())))];
+        let mut pong = call(MeldKind::Pong, [27; 3]);
+        pong.tiles[2] = TileKind::Joker(JokerSlot::General);
+        let calls = [pong];
+        // The fourth physical East is still drawable. Both Tong quads need discards.
+        let mut hand = [9, 9, 9, 9, 10, 10, 10, 10, 11, 27, 27].map(face);
+        let score = |hand: &[TileKind]| shanten(&rules, hand, &calls, None);
+        assert_eq!((score(&hand[..10]), score(&hand)), (2, 1));
+        hand[0] = face(12);
+        hand[4] = face(13);
+        assert_eq!((score(&hand[..10]), score(&hand)), (0, -1));
     }
 
     #[test]

@@ -563,3 +563,60 @@ fn negated_gen_needs_separate_discards_for_a_quad_and_the_missing_suit() {
     hand.push(draw);
     assert_eq!((before, shanten(&r, &hand, &[], missing)), (2, 1));
 }
+
+#[test]
+fn a_fifth_suited_copy_cannot_break_either_wind_quad() {
+    use mahjong_types::{Effect, HandPattern, WildcardConstraint};
+
+    let mut preset = preset_by_id("guangdong-hongzhong-wang").unwrap();
+    for clause in preset.rules.iter_mut().flat_map(|r| &mut r.clauses) {
+        match &mut clause.effect {
+            Effect::ConfigureWildcard(w) => w.constraint = WildcardConstraint::SuitedOnly,
+            Effect::AcceptShape(shape) => {
+                let no_gen = HandPattern::Not(Box::new(HandPattern::Custom("gen".into())));
+                *shape = HandPattern::AllOf(vec![shape.clone(), no_gen]);
+            }
+            _ => {}
+        }
+    }
+    let r = resolve_ruleset(&preset, &[]).unwrap();
+    let winds = [Wind::East, Wind::South].map(TileKind::Wind);
+    let calls: Vec<_> = winds
+        .into_iter()
+        .enumerate()
+        .map(|(i, t)| Meld {
+            id: MeldId(i as _),
+            kind: MeldKind::Pong,
+            tiles: vec![t; 3],
+            from: Some(SeatId::WEST),
+            claimed_tile: Some(t),
+            concealed: false,
+        })
+        .collect();
+    let mut hand = tiles("11112", "", "");
+    hand.extend(winds);
+    assert!(winning_tiles(&r, &hand, &calls, &[], None, None).is_empty());
+
+    // Each exchange can break only one wind quad. Red can supply a fifth 1-wan,
+    // but it cannot represent the East or South that survives the exchange.
+    let two = TileKind::suited(Suit::Wan, 2);
+    for i in [5, 6] {
+        let mut after = hand.clone();
+        for (_, draw) in mahjong_rules_core::expand_inventory(&r.setup.tile_inventory) {
+            if winds.contains(&draw) || draw == hand[0] {
+                continue;
+            }
+            after[i] = draw;
+            assert!(winning_tiles(&r, &after, &calls, &[], None, None).is_empty());
+        }
+    }
+    check_wait(
+        &r,
+        tiles("1111222", "", ""),
+        &calls,
+        TileKind::Dragon(Dragon::Red),
+    );
+    let before = shanten(&r, &hand, &calls, None);
+    hand.push(two);
+    assert_eq!((before, shanten(&r, &hand, &calls, None)), (2, 1));
+}

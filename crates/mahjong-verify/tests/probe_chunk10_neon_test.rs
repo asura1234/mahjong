@@ -317,3 +317,43 @@ fn standalone_negated_yao_jiu_counts_printed_honor_wildcards_as_removals() {
         "drawing a simple tile must reduce shanten from 2 to 1 when two printed honor wildcards must be discarded"
     );
 }
+
+#[test]
+fn standalone_negated_gen_counts_printed_fly_joker_quad_as_removal() {
+    let mut r = rules("malaysia-3p");
+    r.winning.accepted_shapes = vec![HandPattern::Not(Box::new(HandPattern::Custom(
+        "gen".into(),
+    )))];
+    let fly = TileKind::Joker(JokerSlot::General);
+
+    // 13-tile hand: 4x 1-Tong + 4x Fly + 5 singletons (2..6-Tong).
+    // Standalone Not(gen) inspects printed TileCounts, so both 4-of-a-kind roots must be broken.
+    let mut hand = suited(Tong, "111123456");
+    hand.extend([fly; 4]);
+    assert_eq!(hand.len(), 13);
+    assert!(winning_tiles(&r, &hand, &[], &[], None, None).is_empty());
+
+    // Breaking only the 1-Tong quad leaves 4x Fly, so no single exchange can wait.
+    let mut break_tong = hand.clone();
+    break_tong[0] = TileKind::suited(Tong, 7);
+    assert!(winning_tiles(&r, &break_tong, &[], &[], None, None).is_empty());
+
+    // Breaking only the Fly quad leaves 4x 1-Tong, so no single exchange can wait.
+    let mut break_fly = hand.clone();
+    break_fly[9] = TileKind::suited(Tong, 7);
+    assert!(winning_tiles(&r, &break_fly, &[], &[], None, None).is_empty());
+
+    // Breaking both quads yields a live wait.
+    let mut break_both = break_tong;
+    break_both[9] = TileKind::suited(Tong, 8);
+    assert!(!winning_tiles(&r, &break_both, &[], &[], None, None).is_empty());
+
+    let before = shanten(&r, &hand, &[], None);
+    hand.push(TileKind::suited(Tong, 7));
+    let after = shanten(&r, &hand, &[], None);
+    assert_eq!(
+        (before, after),
+        (2, 1),
+        "drawing a singleton must reduce shanten from 2 to 1 when both a natural quad and a printed Fly quad must be broken"
+    );
+}
