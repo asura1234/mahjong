@@ -4,6 +4,7 @@ members = [
     "crates/mahjong-types",
     "crates/mahjong-rules-core",
     "crates/mahjong-rules-presets",
+    "crates/mahjong-core",
 ]
 
 [workspace.package]
@@ -20,3 +21,4 @@ thiserror = "2"
 mahjong-types = { path = "crates/mahjong-types" }
 mahjong-rules-core = { path = "crates/mahjong-rules-core" }
 mahjong-rules-presets = { path = "crates/mahjong-rules-presets" }
+mahjong-core = { path = "crates/mahjong-core" }
