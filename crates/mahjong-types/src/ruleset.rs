@@ -10,7 +10,7 @@ use crate::rule::{
     DeclarationConfig, ExchangeDirection, HandPattern, KongPaymentRule, PatternAwardSpec,
     ReferenceWinSpec, Rule, SelfDrawPaymentRule, SettlementRule, TileInventorySpec, WildcardConfig,
 };
-use crate::wall::WallProcedure;
+use crate::wall::{DealOrder, SavedWall, WallProcedure};
 use crate::{BlockReason, BonusRole, Clause, Effect, NativeAmount, Predicate};
 
 /// Bounded override applied to a base [`Ruleset`] before dealing.
@@ -38,8 +38,8 @@ pub enum EditionStatus {
 
 /// Named, versioned collection of reusable [`Rule`]s.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "SavedDefinition")]
 pub struct Ruleset {
-    #[serde(default)]
     pub edition_status: EditionStatus,
     pub id: RulesetId,
     pub version: RulesetVersion,
@@ -133,13 +133,161 @@ pub struct ResolvedRuleset {
     pub edition_note: String,
 }
 
+// Before deal_order was recorded, only Botzone used private segments.
+// Restrict that ID-based decision to migration of omitted fields.
+fn legacy_order(id: &RulesetId) -> DealOrder {
+    if id.as_str() == "mcr-botzone-136" {
+        DealOrder::PrivateReverseSegments
+    } else {
+        DealOrder::SharedHead
+    }
+}
+
+#[derive(Deserialize)]
+struct SavedDefinition {
+    #[serde(default)]
+    edition_status: EditionStatus,
+    id: RulesetId,
+    version: RulesetVersion,
+    name: String,
+    rules: Vec<SavedRule>,
+    allowed_changes: ChangePolicy,
+}
+
+impl From<SavedDefinition> for Ruleset {
+    fn from(saved: SavedDefinition) -> Self {
+        Self {
+            rules: restore_rules(saved.rules, legacy_order(&saved.id)),
+            id: saved.id,
+            version: saved.version,
+            name: saved.name,
+            edition_status: saved.edition_status,
+            allowed_changes: saved.allowed_changes,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct SavedRule {
+    id: RuleId,
+    clauses: Vec<SavedClause>,
+}
+
+#[derive(Deserialize)]
+struct SavedClause {
+    hook: crate::Hook,
+    when: Predicate,
+    effect: SavedEffect,
+}
+
+enum SavedEffect {
+    Wall(SavedWall),
+    Other(Effect),
+}
+
+// Read only the tag before delegating non-wall payloads to Effect. Buffering
+// them as JSON values or untagged variants would lose full-width i128 scores.
+impl<'de> Deserialize<'de> for SavedEffect {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        use serde::de::{
+            value::EnumAccessDeserializer, DeserializeSeed, EnumAccess, IntoDeserializer,
+            VariantAccess, Visitor,
+        };
+
+        struct Tagged<V>(String, V);
+
+        impl<'de, V: VariantAccess<'de>> EnumAccess<'de> for Tagged<V> {
+            type Error = V::Error;
+            type Variant = V;
+
+            fn variant_seed<T: DeserializeSeed<'de>>(
+                self,
+                seed: T,
+            ) -> Result<(T::Value, V), V::Error> {
+                Ok((seed.deserialize(self.0.into_deserializer())?, self.1))
+            }
+        }
+
+        struct EffectVisitor;
+
+        impl<'de> Visitor<'de> for EffectVisitor {
+            type Value = SavedEffect;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("a saved rule effect")
+            }
+
+            fn visit_enum<A: EnumAccess<'de>>(self, data: A) -> Result<Self::Value, A::Error> {
+                let (tag, payload) = data.variant::<String>()?;
+                if tag == "SetWallProcedure" {
+                    return payload.newtype_variant().map(SavedEffect::Wall);
+                }
+                Effect::deserialize(EnumAccessDeserializer::new(Tagged(tag, payload)))
+                    .map(SavedEffect::Other)
+            }
+        }
+
+        d.deserialize_enum("Effect", &[], EffectVisitor)
+    }
+}
+
+fn restore_rules(rules: Vec<SavedRule>, order: DealOrder) -> Vec<Rule> {
+    rules
+        .into_iter()
+        .map(|rule| Rule {
+            id: rule.id,
+            clauses: rule
+                .clauses
+                .into_iter()
+                .map(|clause| Clause {
+                    hook: clause.hook,
+                    when: clause.when,
+                    effect: match clause.effect {
+                        SavedEffect::Wall(saved) => {
+                            Effect::SetWallProcedure(saved.into_wall(order))
+                        }
+                        SavedEffect::Other(effect) => effect,
+                    },
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+#[derive(Deserialize)]
+struct SavedSetup {
+    seat_count: SeatCount,
+    starting_hand_size: u8,
+    tile_inventory: TileInventorySpec,
+    wall_procedure: SavedWall,
+    exchange: Option<ExchangeSpec>,
+    require_missing_suit: bool,
+    bonuses: Vec<BonusConfig>,
+    wildcards: Vec<WildcardConfig>,
+}
+
+impl SavedSetup {
+    fn into_setup(self, order: DealOrder) -> SetupRules {
+        SetupRules {
+            seat_count: self.seat_count,
+            starting_hand_size: self.starting_hand_size,
+            tile_inventory: self.tile_inventory,
+            wall_procedure: self.wall_procedure.into_wall(order),
+            exchange: self.exchange,
+            require_missing_suit: self.require_missing_suit,
+            bonuses: self.bonuses,
+            wildcards: self.wildcards,
+        }
+    }
+}
+
 // Validate the cached rate before a saved definition reaches any consumer.
 #[derive(Deserialize)]
 struct SavedRuleset {
     id: RulesetId,
     version: RulesetVersion,
-    rules: Vec<Rule>,
-    setup: SetupRules,
+    rules: Vec<SavedRule>,
+    setup: SavedSetup,
     actions: ActionRules,
     winning: WinRules,
     scoring: ScoringRules,
@@ -154,11 +302,12 @@ impl TryFrom<SavedRuleset> for ResolvedRuleset {
     type Error = RuleError;
 
     fn try_from(saved: SavedRuleset) -> Result<Self, Self::Error> {
+        let order = legacy_order(&saved.id);
         let rules = Self {
             id: saved.id,
             version: saved.version,
-            rules: saved.rules,
-            setup: saved.setup,
+            rules: restore_rules(saved.rules, order),
+            setup: saved.setup.into_setup(order),
             actions: saved.actions,
             winning: saved.winning,
             scoring: saved.scoring,
@@ -494,6 +643,54 @@ pub enum RuleError {
 mod tests {
     use super::*;
     use crate::{Dragon, IndicatorSpec, Suit, TileKind, WildcardConstraint};
+
+    #[test]
+    fn stored_wall_effects_migrate_only_omitted_orders_by_id() {
+        let wall = WallProcedure::standard_136();
+        let mut legacy = serde_json::to_value(&wall).unwrap();
+        legacy.as_object_mut().unwrap().remove("deal_order");
+        let clause = |wall| {
+            serde_json::json!({
+                "hook": "Setup", "when": "Always", "effect": {"SetWallProcedure": wall}
+            })
+        };
+        let mut private = wall.clone();
+        private.deal_order = DealOrder::PrivateReverseSegments;
+        let mut saved = serde_json::json!({
+            "version": "1", "name": "custom", "allowed_changes": "Locked",
+            "rules": [{"id": "table", "clauses": [
+                clause(legacy), clause(serde_json::to_value(&wall).unwrap()),
+                clause(serde_json::to_value(&private).unwrap())
+            ]}]
+        });
+        for (id, expected) in [("mcr-botzone-136", &private), ("other", &wall)] {
+            saved["id"] = id.into();
+            let rules: Ruleset = serde_json::from_value(saved.clone()).unwrap();
+            let clauses = &rules.rules[0].clauses;
+            assert_eq!(
+                clauses[0].effect,
+                Effect::SetWallProcedure(expected.clone())
+            );
+            assert_eq!(clauses[1].effect, Effect::SetWallProcedure(wall.clone()));
+            assert_eq!(clauses[2].effect, Effect::SetWallProcedure(private.clone()));
+        }
+        saved["rules"][0]["clauses"][0]["effect"]["SetWallProcedure"]["deal_order"] =
+            serde_json::Value::Null;
+        assert!(serde_json::from_value::<Ruleset>(saved).is_err());
+    }
+
+    #[test]
+    fn saved_effects_preserve_full_width_scores() {
+        let effect = Effect::SetMinScore {
+            points: i128::MAX,
+            excludes_bonus: true,
+        };
+        let json = serde_json::to_string(&effect).unwrap();
+        let SavedEffect::Other(restored) = serde_json::from_str(&json).unwrap() else {
+            panic!("score decoded as a wall")
+        };
+        assert_eq!(restored, effect);
+    }
 
     #[test]
     fn independent_wildcards_can_move_across_overlapping_rules() {

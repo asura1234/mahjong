@@ -196,8 +196,9 @@ pub enum DealOrder {
 }
 
 /// Complete declarative wall and draw procedure for a ruleset.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct WallProcedure {
+    #[serde(default)]
     pub deal_order: DealOrder,
     pub seat_stacks: Vec<u8>,
     pub dice: DiceSpec,
@@ -213,62 +214,25 @@ pub struct WallProcedure {
     pub reveal_wall_break_seed_in_full_record: bool,
 }
 
-impl<'de> Deserialize<'de> for WallProcedure {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        // Only an omitted field is legacy. An explicit null is still invalid.
-        fn present_order<'de, D: serde::Deserializer<'de>>(
-            d: D,
-        ) -> Result<Option<DealOrder>, D::Error> {
-            DealOrder::deserialize(d).map(Some)
-        }
+/// Keep absence distinct from an explicit SharedHead until the enclosing
+/// ruleset ID is known. A standalone wall has the ordinary shared default.
+#[derive(Deserialize)]
+pub(crate) struct SavedWall {
+    #[serde(default, deserialize_with = "present_order")]
+    deal_order: Option<DealOrder>,
+    #[serde(flatten)]
+    wall: WallProcedure,
+}
 
-        #[derive(Deserialize)]
-        struct SavedWall {
-            #[serde(default, deserialize_with = "present_order")]
-            deal_order: Option<DealOrder>,
-            seat_stacks: Vec<u8>,
-            dice: DiceSpec,
-            draw_direction: DrawWalkDirection,
-            stack_order: StackReadOrder,
-            replacement_origin: ReplacementOrigin,
-            dead_wall: DeadWallSpec,
-            indicators: Vec<IndicatorSpec>,
-            post_win_flips: Vec<PostWinFlipSpec>,
-            opening_flower_policy: OpeningFlowerPolicy,
-            allow_discard_unreplaced_flower: bool,
-            last_tile_flower_policy: LastTileFlowerPolicy,
-            reveal_wall_break_seed_in_full_record: bool,
-        }
+// Explicit null is not an omitted field.
+fn present_order<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<DealOrder>, D::Error> {
+    DealOrder::deserialize(d).map(Some)
+}
 
-        let saved = SavedWall::deserialize(d)?;
-        let mut wall = Self {
-            deal_order: saved.deal_order.unwrap_or_default(),
-            seat_stacks: saved.seat_stacks,
-            dice: saved.dice,
-            draw_direction: saved.draw_direction,
-            stack_order: saved.stack_order,
-            replacement_origin: saved.replacement_origin,
-            dead_wall: saved.dead_wall,
-            indicators: saved.indicators,
-            post_win_flips: saved.post_win_flips,
-            opening_flower_policy: saved.opening_flower_policy,
-            allow_discard_unreplaced_flower: saved.allow_discard_unreplaced_flower,
-            last_tile_flower_policy: saved.last_tile_flower_policy,
-            reveal_wall_break_seed_in_full_record: saved.reveal_wall_break_seed_in_full_record,
-        };
-        if saved.deal_order.is_none() {
-            // The v1 Botzone preset was the only private wall. Match its full
-            // definition in both setup and SetWallProcedure in stored rules.
-            let mut botzone = Self::standard_136();
-            botzone.dice.num_dice = 0;
-            botzone.dice.rolls_per_hand = 0;
-            botzone.dice.break_policy = WallBreakPolicy::SequentialFromIndex;
-            botzone.replacement_origin = ReplacementOrigin::SameEndAsHead;
-            if wall == botzone {
-                wall.deal_order = DealOrder::PrivateReverseSegments;
-            }
-        }
-        Ok(wall)
+impl SavedWall {
+    pub(crate) fn into_wall(mut self, legacy_order: DealOrder) -> WallProcedure {
+        self.wall.deal_order = self.deal_order.unwrap_or(legacy_order);
+        self.wall
     }
 }
 
@@ -423,7 +387,7 @@ mod tests {
     use crate::tile::Suit;
 
     #[test]
-    fn only_a_missing_order_on_the_legacy_botzone_wall_selects_private_segments() {
+    fn standalone_wall_does_not_infer_a_ruleset_from_geometry() {
         let mut saved = serde_json::to_value(WallProcedure::standard_136()).unwrap();
         saved["dice"] = serde_json::json!({
             "num_dice": 0, "sides": 6, "rolls_per_hand": 0, "break_policy": "SequentialFromIndex"
@@ -438,7 +402,7 @@ mod tests {
         saved["deal_order"] = serde_json::Value::Null;
         assert!(serde_json::from_value::<WallProcedure>(saved.clone()).is_err());
         saved.as_object_mut().unwrap().remove("deal_order");
-        assert_eq!(decode(saved.clone()), DealOrder::PrivateReverseSegments);
+        assert_eq!(decode(saved.clone()), DealOrder::SharedHead);
         saved["replacement_origin"] = "WallTail".into();
         assert_eq!(decode(saved), DealOrder::SharedHead);
     }
