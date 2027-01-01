@@ -1,7 +1,11 @@
 //! Version 1 practice profiles for Singapore, Malaysia and Vietnam.
 
-use crate::regional_china::{clause, flowers, Practice};
-use mahjong_types::*;
+use crate::regional_china::{clause, flowers, Practice, PracticeInventory};
+use mahjong_types::{
+    ActionKind, Animal, AwardValue, BonusConfig, BonusRole, Effect, Fact, Flower, HandPattern,
+    Hook, JokerSlot, NativeAmount, OpeningFlowerPolicy, Predicate, RobbedKongPayment, Ruleset,
+    SettlementRule, Suit, TileKind, WildcardConfig, WildcardConstraint,
+};
 
 pub fn asian_variant_presets() -> Vec<Ruleset> {
     vec![singapore(), malaysia_3p(), vietnam_160()]
@@ -41,7 +45,7 @@ fn animal_table(p: &mut Practice, max_fan: u32) {
 }
 
 pub fn singapore() -> Ruleset {
-    let mut p = Practice::new("singapore", "Singapore Mahjong", TileInventorySpec::Singapore148, "1台 ron", 2,
+    let mut p = Practice::new("singapore", "Singapore Mahjong", PracticeInventory::Singapore148, "1台 ron", 2,
         "Share = 2^min(台, 5). Each cat–rat or rooster–centipede pair pays 1 per opponent once, immediately on exposure before replacement, including during opening.");
     p.minimum = 1;
     p.wall.dice.num_dice = 3;
@@ -65,7 +69,7 @@ pub fn singapore() -> Ruleset {
 }
 
 pub fn malaysia_3p() -> Ruleset {
-    let mut p = Practice::new("malaysia-3p", "Malaysian 3-player Mahjong", TileInventorySpec::Malaysian3p84, "5 fan ron 200+100", 300,
+    let mut p = Practice::new("malaysia-3p", "Malaysian 3-player Mahjong", PracticeInventory::Malaysian3p84, "5 fan ron 200+100", 300,
         "Four distinct face bonuses and four Fly. Fly limits including calls are chow ≤1, pong/pair ≤2, kong 0. Four dealt Fly win immediately at 10 fan. Count each eligible wind once. Share = 20 × fan. Ron pays 2+1 shares and self-draw collects two shares each.");
     p.effect(
         "robbery_liability",
@@ -133,8 +137,8 @@ pub fn malaysia_3p() -> Ruleset {
 }
 
 pub fn vietnam_160() -> Ruleset {
-    use WildcardConstraint::*;
-    let mut p = Practice::new("vietnam-160", "Vietnamese Mahjong", TileInventorySpec::Vietnamese160, "Ron 2+1+1", 4,
+    use WildcardConstraint::{AnyPlayable, HonorOnly, RestrictedSuit, SuitedOnly};
+    let mut p = Practice::new("vietnam-160", "Vietnamese Mahjong", PracticeInventory::Vietnamese160, "Ron 2+1+1", 4,
         "Slots 0–6 may substitute in sets or pairs, even on a winning discard. Slot 5 is dragons only, 6 winds only. Slot 7 大花 must be exposed and replaced for 2 phán and never substitutes. On a drawn turn voluntarily expose a wild for 1 phán and replace it. Share = 1 + phán. Supplier covers four shares at ≤4 drawable tiles, otherwise two and others one. Self-draw pays two shares each.");
     p.wall.opening_flower_policy = OpeningFlowerPolicy::DealerAllThenNext;
     p.effect(
@@ -197,7 +201,7 @@ pub fn vietnam_160() -> Ruleset {
     // HonorOnly is the narrowest shared constraint. Retain the physical slot
     // and its named rule to distinguish nguyên from hỉ. Mandatory 大花 takes
     // precedence over substitution and has no usable wildcard allowance.
-    for (slot, (id, constraint)) in [
+    for (slot, (id, constraint)) in (0_u8..).zip([
         ("tong_any", AnyPlayable),
         ("thung_dots", RestrictedSuit(Suit::Tong)),
         ("sooc_bamboo", RestrictedSuit(Suit::Tiao)),
@@ -205,15 +209,12 @@ pub fn vietnam_160() -> Ruleset {
         ("hop_suited", SuitedOnly),
         ("nguyen_dragons", HonorOnly),
         ("hi_winds", HonorOnly),
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ]) {
         p.effect(
             id,
             Hook::Setup,
             Effect::ConfigureWildcard(WildcardConfig {
-                wildcards: vec![joker(slot as u8)],
+                wildcards: vec![joker(slot)],
                 constraint,
                 dynamic_indicator: None,
                 max_per_hand: Some(1),
@@ -228,6 +229,9 @@ pub fn vietnam_160() -> Ruleset {
 mod tests {
     use super::*;
     use mahjong_rules_core::{expand_inventory, RulesetExt};
+    use mahjong_types::{
+        AmountFormula, ExactRatio, Recipients, ReplacementOrigin, Ruling, SeatCount,
+    };
     use std::collections::BTreeSet;
 
     #[test]

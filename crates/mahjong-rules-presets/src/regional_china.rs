@@ -2,7 +2,16 @@
 //! Ruleset has no edition_note field. Keep edition-specific details that lack a
 //! typed effect with the reference description so they survive resolution/replay.
 
-use mahjong_types::*;
+use mahjong_types::{
+    ActionKind, AmountFormula, AwardValue, BlockReason, BonusConfig, BonusRole, CallPayment,
+    ChangePolicy, ClaimPriorityConfig, Clause, ContinuationMode, DazhongJjSpec, DeclarationConfig,
+    DeclarationKind, Dragon, Effect, ExactRatio, Fact, FactVisibility, Flower, HandPattern, Hook,
+    IndicatorSpec, NativeAmount, OpeningFlowerPolicy, PatternAwardSpec, PatternId, Payer,
+    PaymentTiming, Penalty, PostWinFlipRule, PostWinFlipSpec, Predicate, Recipients, Recovery,
+    ReferenceWinSpec, RobbedKongPayment, Rule, Ruleset, SeatCount, SelfDrawPaymentRule,
+    SettlementRule, TileInventorySpec, TileKind, ViolationPlan, WallProcedure, WildcardConfig,
+    WildcardConstraint, Wind,
+};
 
 pub fn regional_china_presets() -> Vec<Ruleset> {
     vec![
@@ -73,28 +82,42 @@ const SEVEN_PAIRS: HandPattern = HandPattern::SevenPairs {
     allow_duplicates: true,
 };
 
+// Each supported practice inventory specifies its wall layout.
+pub(super) enum PracticeInventory {
+    Standard108,
+    SichuanHongzhong112,
+    Standard136,
+    Standard144,
+    Singapore148,
+    Malaysian3p84,
+    Vietnamese160,
+}
+impl PracticeInventory {
+    fn layout(self) -> (TileInventorySpec, Vec<u8>) {
+        match self {
+            Self::Standard108 => (TileInventorySpec::Standard108, vec![14, 13, 14, 13]),
+            Self::SichuanHongzhong112 => (TileInventorySpec::SichuanHongzhong112, vec![14; 4]),
+            Self::Standard136 => (TileInventorySpec::Standard136, vec![17; 4]),
+            Self::Standard144 => (TileInventorySpec::Standard144, vec![18; 4]),
+            Self::Singapore148 => (TileInventorySpec::Singapore148, vec![19, 18, 19, 18]),
+            Self::Malaysian3p84 => (TileInventorySpec::Malaysian3p84, vec![14; 3]),
+            Self::Vietnamese160 => (TileInventorySpec::Vietnamese160, vec![20; 4]),
+        }
+    }
+}
 impl Practice {
     pub(super) fn new(
         id: &str,
         name: &str,
-        inventory: TileInventorySpec,
+        inventory: PracticeInventory,
         reference: &str,
         gain: i128,
         edition_note: &str,
     ) -> Self {
-        use TileInventorySpec::*;
         let mut wall = WallProcedure::standard_136();
-        wall.seat_stacks = match inventory {
-            Standard108 => vec![14, 13, 14, 13],
-            SichuanHongzhong112 => vec![14; 4],
-            Standard136 => vec![17; 4],
-            Standard144 => vec![18; 4],
-            Singapore148 => vec![19, 18, 19, 18],
-            Malaysian3p84 => vec![14; 3],
-            Vietnamese160 => vec![20; 4],
-            _ => unreachable!("unsupported practice inventory"),
-        };
-        let seats = if inventory == Malaysian3p84 {
+        let (inventory, stacks) = inventory.layout();
+        wall.seat_stacks = stacks;
+        let seats = if inventory == TileInventorySpec::Malaysian3p84 {
             SeatCount::Three
         } else {
             SeatCount::Four
@@ -287,14 +310,18 @@ impl Practice {
                 amount: AmountFormula::EachBeans(ExactRatio::from_int(each)),
                 timing: match recovery {
                     Recovery::ForfeitClaim => PaymentTiming::AtResolution,
-                    _ => PaymentTiming::Now,
+                    Recovery::RetrySameObligation | Recovery::EndHand => PaymentTiming::Now,
                 },
             },
         })
     }
 
     fn actions(&mut self) {
-        use ActionKind::*;
+        use ActionKind::{
+            Arrange, Chi, ChooseKongReplacement, ChooseMissingSuit, Declare, Discard, Draw,
+            EndTurn, Exchange, ExposeFlower, ExtractBonus, FlowerWin, Kong, OpeningWin, Pass, Pong,
+            Riichi, SpecialKong, Win, WinKongCandidate,
+        };
         use Predicate::{All, Any, Not};
         use Recovery::{ForfeitClaim, RetrySameObligation};
         if self.wall.opening_flower_policy != OpeningFlowerPolicy::None {
@@ -383,7 +410,24 @@ impl Practice {
                     ));
                     All(vec![turn, Not(Box::new(valid))])
                 }
-                _ => turn,
+                Exchange
+                | ChooseMissingSuit
+                | Draw
+                | ExposeFlower
+                | ExtractBonus
+                | Discard
+                | Chi
+                | Pong
+                | SpecialKong
+                | ChooseKongReplacement
+                | WinKongCandidate
+                | FlowerWin
+                | OpeningWin
+                | Pass
+                | Riichi
+                | Declare
+                | Arrange
+                | EndTurn => turn,
             };
             clauses.push(clause(
                 hook,
@@ -446,7 +490,7 @@ pub(super) fn flowers() -> Vec<TileKind> {
 const DOUBLE: AwardValue = AwardValue::Multiplier(ExactRatio::from_int(2));
 
 pub fn dazhong_jj() -> Ruleset {
-    let mut p = Practice::new("dazhong-jj", "大众麻将 JJ", TileInventorySpec::Standard108, "Basic ron", 6,
+    let mut p = Practice::new("dazhong-jj", "大众麻将 JJ", PracticeInventory::Standard108, "Basic ron", 6,
         "吃/碰/直杠 charge the supplier 1/2/3. 加杠/暗杠/报听 charge each opponent 1/2/1. Flip credits +2/4/6/2/6/2 respectively. Immediately discarding the 吃 face is legal and refunds 1 and two flip credits. Sole winner flips min(20, 5 + credits, remaining) from the tail, +1 per matching physical copy including melds. Multiple winners skip flips.");
     p.seven_pairs = true;
     p.minimum = 6;
@@ -494,7 +538,7 @@ pub fn dazhong_jj() -> Ruleset {
 }
 
 pub fn jilin() -> Ruleset {
-    let mut p = Practice::new("jilin", "吉林麻将", TileInventorySpec::Standard136, "Two-sided ron", 1,
+    let mut p = Practice::new("jilin", "吉林麻将", PracticeInventory::Standard136, "Two-sided ron", 1,
         "One or three suits, a terminal or honor and 平安 (triplet, kong or honor pair). Score the best winning-tile role once.");
     p.require(
         "jilin_eligibility",
@@ -518,7 +562,7 @@ fn shanghai(id: &str, name: &str, reference: &str, gain: i128, note: &str) -> Pr
     let mut p = Practice::new(
         id,
         name,
-        TileInventorySpec::Standard144,
+        PracticeInventory::Standard144,
         reference,
         gain,
         note,
@@ -589,7 +633,7 @@ fn guiyang(id: &str, name: &str, flip: PostWinFlipRule) -> Ruleset {
     let mut p = Practice::new(
         id,
         name,
-        TileInventorySpec::Standard108,
+        PracticeInventory::Standard108,
         "Ron",
         1,
         "Flip once after all wins. Count each matching copy per payer, wrapping 9 to 1.",
@@ -629,7 +673,7 @@ fn hangzhou(id: &str, name: &str, note: &str) -> Practice {
     let mut p = Practice::new(
         id,
         name,
-        TileInventorySpec::Standard136,
+        PracticeInventory::Standard136,
         "Nondealer self-draw 2+1+1",
         4,
         note,
@@ -676,7 +720,7 @@ pub fn hangzhou_flip() -> Ruleset {
 }
 
 pub fn shenyang() -> Ruleset {
-    let mut p = Practice::new("shenyang", "沈阳麻将", TileInventorySpec::Standard136, "Open ron", 1,
+    let mut p = Practice::new("shenyang", "沈阳麻将", PracticeInventory::Standard136, "Open ron", 1,
         "开门 requires exposed 吃, 碰 or 明杠. After 听 allow only wait-preserving 杠. Last four draws are self-draw only.");
     p.declarations(&[DeclarationKind::BaoTing]);
     p.require(
@@ -706,7 +750,7 @@ pub fn shenyang() -> Ruleset {
 }
 
 pub fn nanjing() -> Ruleset {
-    let mut p = Practice::new("nanjing", "南京麻将", TileInventorySpec::Standard144, "Open ron with four hard flowers", 18,
+    let mut p = Practice::new("nanjing", "南京麻将", PracticeInventory::Standard144, "Open ron with four hard flowers", 18,
         "花杠 pays 6 immediately from each opponent once per season, plant or identical dragon quartet without replacement. Pay 10 + 2 × (hard + soft), plus 20 closed or 40 instead for 大胡. Soft counts wind triplets, gap, edge or sole pair wait and open/concealed 杠 at 1/2, plus 1 for a wind 杠.");
     p.chi = false;
     p.seven_pairs = true;
@@ -743,7 +787,7 @@ pub fn nanjing() -> Ruleset {
 }
 
 pub fn nanchang() -> Ruleset {
-    let mut p = Practice::new("nanchang", "南昌麻将", TileInventorySpec::Standard136, "Ron 2+1+1", 4,
+    let mut p = Practice::new("nanchang", "南昌麻将", PracticeInventory::Standard136, "Ron 2+1+1", 4,
         "Reveal tailmost top tile within 34. Face 正精 = 2, successor 副精 = 1. At j ≥ 5 pay j × (j − 3) per opponent. A crossing supplier covers all incremental bonuses. 字顺 accepts three distinct winds or three dragons. Closed 十三烂 requires 14 distinct tiles spaced ≥3 within suit. Self 2 each, robbery 4+1+1.");
     p.seven_pairs = true;
     p.wall.dice.rolls_per_hand = 2;
@@ -785,7 +829,7 @@ pub fn nanchang() -> Ruleset {
 }
 
 pub fn fuzhou() -> Ruleset {
-    let mut p = Practice::new("fuzhou", "福州麻将", TileInventorySpec::Standard144, "Ron 3×3", 9,
+    let mut p = Practice::new("fuzhou", "福州麻将", PracticeInventory::Standard144, "Ron 3×3", 9,
         "After replacements give bonus flips to East until suited. Three other copies of that face are 金. Nearest nondealer may 抢金 before East discards. Three held 金 win immediately. Base 3, +1 per 金 and bonus, 6 per complete bonus group instead of 4, +1/2 per open/concealed 杠. All opponents pay even on ron. Apply only the largest multiplier.");
     p.hand_size = 16;
     p.honor_flowers(true, 1);
@@ -854,7 +898,7 @@ pub fn fuzhou() -> Ruleset {
 }
 
 fn ningbo(id: &str, name: &str, copies: u8, continuation: ContinuationMode) -> Ruleset {
-    let mut p = Practice::new(id, name, TileInventorySpec::Standard144, "Ron", 1,
+    let mut p = Practice::new(id, name, PracticeInventory::Standard144, "Ron", 1,
         "Flip before replacement passes. Give flower flips to East until playable. Three wilds use the indicator face only. Seven also include the four successors.");
     p.seven_pairs = true;
     p.continuation = continuation;
@@ -894,7 +938,7 @@ pub fn ningbo_xueliu_seven() -> Ruleset {
 }
 
 pub fn harbin() -> Ruleset {
-    let mut p = Practice::new("harbin", "哈尔滨麻将", TileInventorySpec::SichuanHongzhong112, "Declared ron", 1,
+    let mut p = Practice::new("harbin", "哈尔滨麻将", PracticeInventory::SichuanHongzhong112, "Declared ron", 1,
         "中 plays normally. Reserve one secret tail 宝. Reveal privately only after accepting 听. 吃听/碰听 from any opponent include the ready discard and rank after wins before ordinary calls. Never leave one concealed tile. Drawing 宝 after 听 wins ×2 outside the wait or ×4 on a natural win. Discarded 宝 is ordinary.");
     // A private slot has no public indicator or wildcard role.
     p.wall.dead_wall.reserved_tiles = 1;
@@ -958,6 +1002,7 @@ pub fn harbin() -> Ruleset {
 mod tests {
     use super::*;
     use mahjong_rules_core::{classify_attempt, expand_inventory, RulesetExt};
+    use mahjong_types::{ReplacementOrigin, Ruling};
     use std::collections::BTreeSet;
 
     #[test]

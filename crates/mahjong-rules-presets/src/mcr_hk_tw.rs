@@ -84,7 +84,7 @@ fn fine(rule: &str, code: &str, response: bool) -> Effect {
 }
 
 fn play_rules() -> Vec<Rule> {
-    use ActionKind::*;
+    use ActionKind::{Arrange, Chi, Discard, Draw, EndTurn, Kong, Pass, Pong, Win};
     use Predicate::{All, Any, Fact as F};
 
     let response = Any(vec![F(Fact::DiscardResponse), F(Fact::RobKongResponse)]);

@@ -1,7 +1,15 @@
 //! Guangdong practice editions. Shared practice rulings also serve the Hubei and Hunan tables.
 
-use mahjong_types::*;
-use practice::*;
+use mahjong_types::{
+    AwardValue, BonusConfig, BonusRole, ClaimPriorityConfig, DirectKongLiability, Dragon, Effect,
+    Fact, Flower, HandPattern, KongPaymentRule, MultiWinPolicy, NativeAmount, OpeningFlowerPolicy,
+    PostWinFlipRule, PostWinFlipSpec, RobbedKongPayment, Ruleset, SettlementRule,
+    TileInventorySpec, TileKind, WallProcedure, WildcardConstraint,
+};
+use practice::{
+    accept, award_excluding, guarded_award, missed_win, multiplier, own, push, reference,
+    self_or_rob, setup, seven_pairs, shapes, standard, table, wildcard,
+};
 
 pub(crate) fn guangdong_presets() -> Vec<Ruleset> {
     vec![
@@ -316,14 +324,23 @@ fn guangdong_hongzhong_wang() -> Ruleset {
 
 /// Regional tables share the same 13-tile deal, claim priority and practice fines.
 pub(crate) mod practice {
-    use mahjong_types::*;
+    use mahjong_types::{
+        ActionKind, AmountFormula, AwardValue, BlockReason, ChangePolicy, ClaimPriorityConfig,
+        Clause, ContinuationMode, Dragon, Effect, ExactRatio, Fact, FactVisibility, HandPattern,
+        Hook, NativeAmount, PatternAwardSpec, PatternId, Payer, PaymentTiming, Penalty, Predicate,
+        Recipients, Recovery, ReferenceWinSpec, Rule, Ruleset, SeatCount, SelfDrawPaymentRule,
+        TileInventorySpec, TileKind, ViolationPlan, WallProcedure, WildcardConfig,
+        WildcardConstraint,
+    };
+    #[cfg(test)]
+    use mahjong_types::{ReplacementOrigin, ResolvedRuleset};
     use Predicate::{All, Any, Fact as Is};
 
-    pub fn reference(description: &str, gain: i128) -> ReferenceWinSpec {
+    pub(crate) fn reference(description: &str, gain: i128) -> ReferenceWinSpec {
         ReferenceWinSpec::standard(description, NativeAmount(gain))
     }
 
-    pub fn self_or_rob() -> ClaimPriorityConfig {
+    pub(crate) fn self_or_rob() -> ClaimPriorityConfig {
         ClaimPriorityConfig {
             forbid_ordinary_discard_win: true,
             allow_rob_added_kong: true,
@@ -331,7 +348,7 @@ pub(crate) mod practice {
         }
     }
 
-    pub fn table(
+    pub(crate) fn table(
         id: &str,
         name: &str,
         inventory: TileInventorySpec,
@@ -342,7 +359,17 @@ pub(crate) mod practice {
     ) -> Ruleset {
         let seats = match inventory {
             TileInventorySpec::Kaxing84 => SeatCount::Three,
-            _ => SeatCount::Four,
+            TileInventorySpec::Standard108
+            | TileInventorySpec::Standard136
+            | TileInventorySpec::Standard144
+            | TileInventorySpec::SichuanHongzhong112
+            | TileInventorySpec::Guangdong100
+            | TileInventorySpec::RiichiRedFives136
+            | TileInventorySpec::Sanma108
+            | TileInventorySpec::Singapore148
+            | TileInventorySpec::Malaysian3p84
+            | TileInventorySpec::Vietnamese160
+            | TileInventorySpec::Custom(_) => SeatCount::Four,
         };
         let mut preset = Ruleset {
             edition_status: mahjong_types::EditionStatus::Provisional,
@@ -352,7 +379,11 @@ pub(crate) mod practice {
             allowed_changes: ChangePolicy::Locked,
             rules: vec![],
         };
-        let allow_ron = !priority.forbid_ordinary_discard_win;
+        let win_response = if priority.forbid_ordinary_discard_win {
+            Is(Fact::RobKongResponse)
+        } else {
+            Any(vec![Is(Fact::DiscardResponse), Is(Fact::RobKongResponse)])
+        };
         push(
             &mut preset,
             "table",
@@ -371,11 +402,11 @@ pub(crate) mod practice {
             .map(|effect| clause(Hook::Setup, Predicate::Always, effect))
             .collect(),
         );
-        actions(&mut preset, seats, chi, allow_ron);
+        actions(&mut preset, seats, chi, win_response);
         preset
     }
 
-    pub fn missed_win(preset: &mut Ruleset, restriction: Fact) {
+    pub(crate) fn missed_win(preset: &mut Ruleset, restriction: Fact) {
         push(
             preset,
             "missed_win",
@@ -390,18 +421,18 @@ pub(crate) mod practice {
         );
     }
 
-    pub fn push(preset: &mut Ruleset, id: &str, clauses: Vec<Clause>) {
+    pub(crate) fn push(preset: &mut Ruleset, id: &str, clauses: Vec<Clause>) {
         preset.rules.push(Rule {
             id: id.into(),
             clauses,
         });
     }
 
-    pub fn clause(hook: Hook, when: Predicate, effect: Effect) -> Clause {
+    pub(crate) fn clause(hook: Hook, when: Predicate, effect: Effect) -> Clause {
         Clause { hook, when, effect }
     }
 
-    pub fn setup(preset: &mut Ruleset, id: &str, effect: Effect) {
+    pub(crate) fn setup(preset: &mut Ruleset, id: &str, effect: Effect) {
         push(
             preset,
             id,
@@ -409,7 +440,7 @@ pub(crate) mod practice {
         );
     }
 
-    pub fn standard() -> HandPattern {
+    pub(crate) fn standard() -> HandPattern {
         HandPattern::SetsAndPair {
             sets: 4,
             require_sequences: false,
@@ -418,13 +449,13 @@ pub(crate) mod practice {
         }
     }
 
-    pub fn seven_pairs() -> HandPattern {
+    pub(crate) fn seven_pairs() -> HandPattern {
         HandPattern::SevenPairs {
             allow_duplicates: true,
         }
     }
 
-    pub fn accept(shape: HandPattern) -> Clause {
+    pub(crate) fn accept(shape: HandPattern) -> Clause {
         let when = if matches!(shape, HandPattern::SevenPairs { .. }) {
             Is(Fact::ClosedHand)
         } else {
@@ -433,11 +464,11 @@ pub(crate) mod practice {
         clause(Hook::CheckShape, when, Effect::AcceptShape(shape))
     }
 
-    pub fn shapes(preset: &mut Ruleset, shapes: impl IntoIterator<Item = HandPattern>) {
+    pub(crate) fn shapes(preset: &mut Ruleset, shapes: impl IntoIterator<Item = HandPattern>) {
         push(preset, "shapes", shapes.into_iter().map(accept).collect());
     }
 
-    pub fn wildcard(preset: &mut Ruleset, dragon: Dragon, constraint: WildcardConstraint) {
+    pub(crate) fn wildcard(preset: &mut Ruleset, dragon: Dragon, constraint: WildcardConstraint) {
         setup(
             preset,
             "wildcard",
@@ -471,11 +502,11 @@ pub(crate) mod practice {
         );
     }
 
-    pub fn multiplier(n: i128) -> AwardValue {
+    pub(crate) fn multiplier(n: i128) -> AwardValue {
         AwardValue::Multiplier(ExactRatio::from_int(n))
     }
 
-    pub fn award_excluding(id: &str, value: AwardValue, excludes: Vec<PatternId>) -> Clause {
+    pub(crate) fn award_excluding(id: &str, value: AwardValue, excludes: Vec<PatternId>) -> Clause {
         clause(
             Hook::ScoreWin,
             Predicate::Matches(HandPattern::Custom(id.into())),
@@ -488,25 +519,25 @@ pub(crate) mod practice {
         )
     }
 
-    pub fn award(id: &str, value: AwardValue) -> Clause {
+    pub(crate) fn award(id: &str, value: AwardValue) -> Clause {
         award_excluding(id, value, vec![])
     }
 
-    pub fn guarded_award(id: &str, value: AwardValue, fact: Fact) -> Clause {
+    pub(crate) fn guarded_award(id: &str, value: AwardValue, fact: Fact) -> Clause {
         Clause {
             when: Is(fact),
             ..award(id, value)
         }
     }
 
-    pub fn own(name: &str) -> Fact {
+    pub(crate) fn own(name: &str) -> Fact {
         Fact::Custom {
             name: name.into(),
             visibility: FactVisibility::OwnSeat,
         }
     }
 
-    pub fn negate(guard: Predicate) -> Predicate {
+    pub(crate) fn negate(guard: Predicate) -> Predicate {
         Predicate::Not(Box::new(guard))
     }
 
@@ -534,7 +565,7 @@ pub(crate) mod practice {
     }
 
     #[cfg(test)]
-    pub fn check_table(
+    pub(crate) fn check_table(
         preset: &Ruleset,
         seats: SeatCount,
         stacks: &[u8],
@@ -581,9 +612,17 @@ pub(crate) mod practice {
         resolved
     }
 
-    fn actions(preset: &mut Ruleset, seats: SeatCount, chi: bool, allow_ron: bool) {
-        use ActionKind::*;
-        use Fact::*;
+    fn actions(preset: &mut Ruleset, seats: SeatCount, chi: bool, win_response: Predicate) {
+        use ActionKind::{
+            Arrange, Chi, ChooseKongReplacement, ChooseMissingSuit, Declare, Discard, Draw,
+            EndTurn, Exchange, ExposeFlower, ExtractBonus, FlowerWin, Kong, OpeningWin, Pass, Pong,
+            Riichi, SpecialKong, Win, WinKongCandidate,
+        };
+        use Fact::{
+            CanSelfDrawWin, CanWinOnOffered, DiscardResponse, HasAddedKong, HasConcealedKong,
+            HasPairForOffered, HasSequenceForOffered, HasTripletForOffered, MayClaim,
+            OwnDiscardTurn, OwnDrawTurn, RobKongResponse,
+        };
         use Hook::Attempt;
 
         push(
@@ -619,9 +658,26 @@ pub(crate) mod practice {
                 continue;
             }
             let response = match action {
-                Win if allow_ron => Any(vec![Is(DiscardResponse), Is(RobKongResponse)]),
-                Win => Is(RobKongResponse),
-                _ => Is(DiscardResponse),
+                Win => win_response.clone(),
+                Exchange
+                | ChooseMissingSuit
+                | Draw
+                | ExposeFlower
+                | ExtractBonus
+                | Discard
+                | Chi
+                | Pong
+                | Kong
+                | SpecialKong
+                | ChooseKongReplacement
+                | WinKongCandidate
+                | FlowerWin
+                | OpeningWin
+                | Pass
+                | Riichi
+                | Declare
+                | Arrange
+                | EndTurn => Is(DiscardResponse),
             };
             let eligible = All(vec![Is(requirement), Is(MayClaim)]);
             let mut clauses = vec![
@@ -639,7 +695,24 @@ pub(crate) mod practice {
             let own = match action {
                 Kong => Some(Any(vec![Is(HasConcealedKong), Is(HasAddedKong)])),
                 Win => Some(Is(CanSelfDrawWin)),
-                _ => None,
+                Exchange
+                | ChooseMissingSuit
+                | Draw
+                | ExposeFlower
+                | ExtractBonus
+                | Discard
+                | Chi
+                | Pong
+                | SpecialKong
+                | ChooseKongReplacement
+                | WinKongCandidate
+                | FlowerWin
+                | OpeningWin
+                | Pass
+                | Riichi
+                | Declare
+                | Arrange
+                | EndTurn => None,
             };
             let mut invalid = Is(OwnDiscardTurn);
             if let Some(condition) = own {
@@ -663,7 +736,9 @@ pub(crate) mod practice {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guangdong_dazhong::practice::check_table;
     use mahjong_rules_core::resolve::{classify_attempt, RulesetExt};
+    use mahjong_types::{ActionKind, ResolvedRuleset, Ruling, SeatCount};
     use std::collections::BTreeSet;
 
     #[test]

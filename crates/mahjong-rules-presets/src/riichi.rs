@@ -86,7 +86,7 @@ fn build_riichi_4p(
         riichi_declaration_rule(),
         riichi_priority_and_timing_rule(),
         riichi_shapes_and_floor_rule(),
-        riichi_yaku_rule(SeatCount::Four, with_red_fives, false),
+        riichi_yaku_rule(SeatCount::Four, with_red_fives.then_some("aka_dora")),
         Rule {
             id: RuleId::from("payment.riichi_4p"),
             clauses: vec![
@@ -158,7 +158,10 @@ fn build_sanma_3p(id: &str, name: &str, extract_north: bool) -> Ruleset {
         riichi_declaration_rule(),
         riichi_priority_and_timing_rule(),
         riichi_shapes_and_floor_rule(),
-        riichi_yaku_rule(SeatCount::Three, false, !extract_north),
+        riichi_yaku_rule(
+            SeatCount::Three,
+            (!extract_north).then_some("held_north_bonus"),
+        ),
         Rule {
             id: RuleId::from("payment.sanma_3p"),
             clauses: vec![
@@ -405,7 +408,7 @@ fn riichi_shapes_and_floor_rule() -> Rule {
     }
 }
 
-fn riichi_yaku_rule(seats: SeatCount, with_aka_dora: bool, with_held_north_bonus: bool) -> Rule {
+fn riichi_yaku_rule(seats: SeatCount, extra_bonus: Option<&str>) -> Rule {
     let mut clauses = vec![
         yaku_clause("riichi", 1, true),
         yaku_clause("ippatsu", 1, true),
@@ -459,12 +462,8 @@ fn riichi_yaku_rule(seats: SeatCount, with_aka_dora: bool, with_held_north_bonus
     if seats == SeatCount::Four {
         clauses.push(yaku_clause("yakuhai_north", 1, true));
     }
-    if with_aka_dora {
-        clauses.push(yaku_clause("aka_dora", 1, false));
-    }
-
-    if with_held_north_bonus {
-        clauses.push(yaku_clause("held_north_bonus", 1, false));
+    if let Some(pattern) = extra_bonus {
+        clauses.push(yaku_clause(pattern, 1, false));
     }
 
     Rule {
