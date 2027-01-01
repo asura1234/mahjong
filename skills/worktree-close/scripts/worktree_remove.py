@@ -5,9 +5,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
+import re
+import signal
 import subprocess
 import sys
+import time
 
 
 UNREACHABLE = {
@@ -18,6 +22,11 @@ NEXT = (
     "Finish non-destructive cleanup, report the final result, and ask the orchestrator "
     "to delete those agents, then remove the worktree from an unaffected session."
 )
+VALID_SESSION_ID = re.compile(r"^[A-Za-z0-9._-]+$")
+STOP_SCRIPT_TIMEOUT_SECONDS = 15
+SIGTERM_WAIT_SECONDS = 1.0
+SIGKILL_WAIT_SECONDS = 0.5
+POLL_INTERVAL_SECONDS = 0.05
 
 
 def absolute_path(value: str) -> Path:
@@ -91,49 +100,172 @@ def live_holders(repo: Path, target: Path) -> list[tuple[int, str, Path]]:
     return sorted(holders)
 
 
-def _live_run_sessions(target: Path) -> list[tuple[str, int]]:
-    sessions_dir = target / "temp" / "sessions"
-    if not sessions_dir.is_dir():
+def _is_pid_alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+        return True
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _safe_sessions_dir(target: Path) -> Path | None:
+    temp_dir = target / "temp"
+    if not temp_dir.exists() or temp_dir.is_symlink() or not temp_dir.is_dir():
+        return None
+    if not temp_dir.resolve().is_relative_to(target):
+        return None
+    sessions_dir = temp_dir / "sessions"
+    if not sessions_dir.exists() or sessions_dir.is_symlink() or not sessions_dir.is_dir():
+        return None
+    if not sessions_dir.resolve().is_relative_to(target):
+        return None
+    return sessions_dir
+
+
+def _live_run_sessions(target: Path) -> list[tuple[str, list[int]]]:
+    sessions_dir = _safe_sessions_dir(target)
+    if sessions_dir is None:
         return []
-    live: list[tuple[str, int]] = []
-    for meta_file in sorted(sessions_dir.glob("*/session.json")):
+    resolved_sessions_dir = sessions_dir.resolve()
+    live: list[tuple[str, list[int]]] = []
+    try:
+        entries = sorted(sessions_dir.iterdir())
+    except OSError:
+        return []
+    for entry in entries:
+        if entry.is_symlink() or not entry.is_dir():
+            continue
+        resolved_entry = entry.resolve()
+        if not resolved_entry.is_relative_to(resolved_sessions_dir):
+            continue
+        meta_file = entry / "session.json"
+        if meta_file.is_symlink() or not meta_file.is_file():
+            continue
+        if not meta_file.resolve().is_relative_to(resolved_entry):
+            continue
         try:
             data = json.loads(meta_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             continue
+        if not isinstance(data, dict):
+            continue
         session_id = data.get("session_id")
-        pid = data.get("pid")
-        if not isinstance(session_id, str) or type(pid) is not int or pid <= 0:
+        if not isinstance(session_id, str) or not session_id:
             continue
-        try:
-            import os
-            os.kill(pid, 0)
-        except OSError:
-            continue
-        live.append((session_id, pid))
+        live_pids: list[int] = []
+        for key in ("pid", "app_pid"):
+            val = data.get(key)
+            if type(val) is int and val > 0 and val not in live_pids and _is_pid_alive(val):
+                live_pids.append(val)
+        if live_pids:
+            live.append((session_id, live_pids))
     return live
 
 
-def _cleanup_worktree_sessions(target: Path) -> None:
-    import os
-    import shutil
-    import signal
+def _wait_for_pids_exit(pids: list[int], timeout_seconds: float) -> list[int]:
+    deadline = time.monotonic() + timeout_seconds
+    remaining = [pid for pid in pids if _is_pid_alive(pid)]
+    while remaining and time.monotonic() < deadline:
+        time.sleep(POLL_INTERVAL_SECONDS)
+        remaining = [pid for pid in remaining if _is_pid_alive(pid)]
+    return remaining
 
-    run_script = target / "run"
-    for session_id, pid in _live_run_sessions(target):
-        if run_script.is_file():
-            subprocess.run([str(run_script), "stop", session_id], cwd=target, check=False)
-        try:
-            os.kill(pid, 0)
-        except OSError:
-            continue
+
+def _terminate_pids(pids: list[int]) -> None:
+    remaining = [pid for pid in pids if _is_pid_alive(pid)]
+    if not remaining:
+        return
+    for pid in remaining:
         try:
             os.kill(pid, signal.SIGTERM)
         except OSError:
             pass
-    sessions_dir = target / "temp" / "sessions"
-    if sessions_dir.is_dir():
-        shutil.rmtree(sessions_dir, ignore_errors=True)
+    remaining = _wait_for_pids_exit(remaining, SIGTERM_WAIT_SECONDS)
+    if not remaining:
+        return
+    for pid in remaining:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+    _wait_for_pids_exit(remaining, SIGKILL_WAIT_SECONDS)
+
+
+def _cleanup_worktree_sessions(target: Path) -> None:
+    run_script = target / "run"
+    can_run_script = (
+        run_script.is_file()
+        and not run_script.is_symlink()
+        and run_script.resolve().is_relative_to(target)
+        and os.access(run_script, os.X_OK)
+    )
+    for session_id, pids in _live_run_sessions(target):
+        if (
+            can_run_script
+            and VALID_SESSION_ID.match(session_id)
+            and not session_id.startswith("-")
+        ):
+            try:
+                subprocess.run(
+                    [str(run_script), "stop", session_id],
+                    cwd=target,
+                    check=False,
+                    timeout=STOP_SCRIPT_TIMEOUT_SECONDS,
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+        _terminate_pids(pids)
+
+
+def _ensure_removable_worktree(repo: Path, target: Path, *, force: bool) -> None:
+    listed = subprocess.run(
+        ["git", "-C", str(repo), "worktree", "list", "--porcelain"],
+        cwd=repo,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    if listed.returncode != 0:
+        raise RuntimeError(f"git worktree list failed: {listed.stderr.strip()}")
+
+    matched = False
+    locked = False
+    current_path: Path | None = None
+    current_locked = False
+    for line in [*listed.stdout.splitlines(), ""]:
+        if not line.strip():
+            if current_path is not None and same_directory(current_path, target):
+                matched = True
+                locked = current_locked
+                break
+            current_path = None
+            current_locked = False
+        elif line.startswith("worktree "):
+            current_path = Path(line[len("worktree "):]).resolve()
+        elif line.startswith("locked"):
+            current_locked = True
+
+    if not matched:
+        raise ValueError(f"Refusing to remove {target}: not a registered worktree of {repo}.")
+    if locked:
+        raise ValueError(f"Refusing to remove {target}: worktree is locked.")
+    if not force:
+        status = subprocess.run(
+            ["git", "-C", str(target), "status", "--porcelain"],
+            cwd=repo,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        if status.returncode != 0:
+            raise RuntimeError(f"git status failed in {target}: {status.stderr.strip()}")
+        if status.stdout.strip():
+            raise ValueError(
+                f"Refusing to remove {target}: worktree has uncommitted or untracked changes "
+                "(re-run with --force only after explicit user confirmation)."
+            )
 
 
 def main() -> int:
@@ -161,7 +293,10 @@ def main() -> int:
         if args.check:
             live_sessions = _live_run_sessions(target)
             if live_sessions:
-                desc = ", ".join(f"{sid} (pid {pid})" for sid, pid in live_sessions)
+                desc = ", ".join(
+                    f"{sid} (pid {','.join(str(p) for p in pids)})"
+                    for sid, pids in live_sessions
+                )
                 print(
                     f"NOTE: {len(live_sessions)} active ./run session(s) inside {target} "
                     f"will be stopped before removal: {desc}",
@@ -169,13 +304,14 @@ def main() -> int:
                 )
             print(f"Launch-directory guard passed: {target}")
             return 0
+        _ensure_removable_worktree(repo, target, force=args.force)
         _cleanup_worktree_sessions(target)
         command = ["git", "-C", str(repo), "worktree", "remove"]
         if args.force:
             command.append("--force")
         done = subprocess.run([*command, str(target)], cwd=repo, check=False)
         return 0 if done.returncode == 0 else 1
-    except (OSError, ValueError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 1
 

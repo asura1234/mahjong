@@ -13,7 +13,7 @@ Use this skill to verify user-visible behavior, Canvas 2D gestures, rules enforc
 ./run setup
 ```
 
-`./run setup` is the single source of truth for Rust (`cargo`, `wasm32-unknown-unknown`, `wasm-pack`), TypeScript (`pnpm install`, Playwright Chromium, Electron), WASM bundles, `qa-harness`, and Web/Electron builds.
+`./run setup` is the single source of truth for Rust (`cargo`, `rustup`, `wasm32-unknown-unknown`, `wasm-pack`), TypeScript (`pnpm install --frozen-lockfile`, verifying Playwright and Electron binaries), WASM bundles, `qa-harness`, and Web/Electron builds.
 
 ## 2. Launch Isolated Parallel Sessions
 
@@ -69,7 +69,7 @@ All gameplay interactions drive real timed Playwright pointer/keyboard events ag
 ./test view-mode seat --session qa-web --json
 ./test setting promptsEnabled true --panel table --session qa-web --json
 ./test setting feltColor "#1b4f5c" --panel table --session qa-web --json
-./test setting tileBackColor "#1d4f91" --panel table --session qa-web --json
+./test setting tileBackColor "#245885" --panel table --session qa-web --json
 ./test viewport 1024x640 --dpr 1 --session qa-web --json
 ./test locale en --session qa-web --json
 ./test clock advance 3000 --session qa-web --json
