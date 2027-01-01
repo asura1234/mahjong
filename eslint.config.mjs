@@ -112,6 +112,12 @@ export default tseslint.config(
       "**/*.d.ts",
     ],
   },
+  {
+    name: "mahjong/linter-options",
+    linterOptions: {
+      reportUnusedDisableDirectives: "error",
+    },
+  },
   js.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
   ...tseslint.configs.stylisticTypeChecked,
@@ -173,7 +179,6 @@ export default tseslint.config(
         { ignore: [] },
       ],
       "@eslint-community/eslint-comments/no-unlimited-disable": "error",
-      "@eslint-community/eslint-comments/no-unused-disable": "error",
     },
   },
   {
