@@ -88,35 +88,72 @@ async function sendCdpMetrics(
   });
 }
 
+async function withCdpSession<T>(
+  page: Page,
+  action: (cdp: CdpSessionLike) => Promise<T>,
+): Promise<T | null> {
+  const ctx = page.context() as { newCDPSession?: (p: Page) => Promise<CdpSessionLike> };
+  if (typeof ctx.newCDPSession !== 'function') {
+    return null;
+  }
+  const existing = pageCdpSessions.get(page);
+  try {
+    const cdp = existing ?? (await ctx.newCDPSession(page));
+    pageCdpSessions.set(page, cdp);
+    return await action(cdp);
+  } catch {
+    pageCdpSessions.delete(page);
+    if (existing === undefined) {
+      return null;
+    }
+    try {
+      const fresh = await ctx.newCDPSession(page);
+      pageCdpSessions.set(page, fresh);
+      return await action(fresh);
+    } catch {
+      pageCdpSessions.delete(page);
+      return null;
+    }
+  }
+}
+
 export async function applyCdpDeviceMetrics(
   page: Page,
   viewport: ViewportSize,
   dpr: number,
   forceRefresh = false,
 ): Promise<void> {
-  const ctx = page.context() as { newCDPSession?: (p: Page) => Promise<CdpSessionLike> };
-  if (typeof ctx.newCDPSession !== 'function') {
-    return;
-  }
-  const existing = pageCdpSessions.get(page);
-  try {
-    const cdp = existing ?? (await ctx.newCDPSession(page));
-    pageCdpSessions.set(page, cdp);
+  await withCdpSession(page, async (cdp) => {
     await sendCdpMetrics(cdp, viewport, dpr, forceRefresh);
     pageActiveMetrics.set(page, { viewport, dpr });
-  } catch {
-    pageCdpSessions.delete(page);
-    if (existing !== undefined) {
-      try {
-        const fresh = await ctx.newCDPSession(page);
-        pageCdpSessions.set(page, fresh);
-        await sendCdpMetrics(fresh, viewport, dpr, forceRefresh);
-        pageActiveMetrics.set(page, { viewport, dpr });
-      } catch {
-        pageCdpSessions.delete(page);
-      }
-    }
+  });
+}
+
+export async function captureCdpPngScreenshot(
+  page: Page,
+  fallbackViewport?: ViewportSize,
+  fallbackDpr?: number,
+): Promise<Buffer | null> {
+  const target =
+    pageActiveMetrics.get(page) ??
+    (fallbackViewport !== undefined && fallbackDpr !== undefined
+      ? { viewport: fallbackViewport, dpr: fallbackDpr }
+      : undefined);
+  if (target === undefined) {
+    return null;
   }
+  return withCdpSession(page, async (cdp) => {
+    await sendCdpMetrics(cdp, target.viewport, target.dpr, false);
+    pageActiveMetrics.set(page, target);
+    const res = (await cdp.send('Page.captureScreenshot', {
+      format: 'png',
+      fromSurface: true,
+    })) as { readonly data?: unknown } | undefined;
+    if (typeof res?.data !== 'string' || res.data.length === 0) {
+      return null;
+    }
+    return Buffer.from(res.data, 'base64');
+  });
 }
 
 export interface ParsedCommandBody {

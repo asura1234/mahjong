@@ -10,6 +10,7 @@ import { httpJsonRequest } from '../src/cli-client.js';
 import { runDaemonEntry } from '../src/daemon-entry.js';
 import {
   applyCdpDeviceMetrics,
+  captureCdpPngScreenshot,
   getActiveCdpDeviceMetrics,
   reapplyCdpDeviceMetrics,
 } from '../src/daemon-helpers.js';
@@ -380,5 +381,39 @@ describe('qa-harness daemon, helpers, and static server behavioral probes', () =
     const unsupportedPage = { context: () => ({}) } as unknown as Page;
     await applyCdpDeviceMetrics(unsupportedPage, { width: 800, height: 600 }, 2);
     expect(getActiveCdpDeviceMetrics(unsupportedPage)).toBeUndefined();
+    expect(await captureCdpPngScreenshot(unsupportedPage, { width: 800, height: 600 }, 2)).toBeNull();
+  });
+
+  it('captures PNG bytes via CDP at active DPR and retries once on detached session', async () => {
+    const samplePng = Buffer.from('89504e470d0a1a0a0000000d', 'hex');
+    let sessionCount = 0;
+    const staleSend = vi
+      .fn<(...args: unknown[]) => Promise<unknown>>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValue(new Error('Session closed'));
+    const freshSend = vi.fn<(...args: unknown[]) => Promise<unknown>>((method: unknown) => {
+      if (method === 'Page.captureScreenshot') {
+        return Promise.resolve({ data: samplePng.toString('base64') });
+      }
+      return Promise.resolve({});
+    });
+    const newCDPSession = vi.fn(() => {
+      sessionCount += 1;
+      return Promise.resolve({ send: sessionCount === 1 ? staleSend : freshSend });
+    });
+    const page = { context: () => ({ newCDPSession }) } as unknown as Page;
+
+    // Without active metrics or fallback, returns null cleanly.
+    expect(await captureCdpPngScreenshot(page)).toBeNull();
+
+    await applyCdpDeviceMetrics(page, { width: 1440, height: 900 }, 2);
+    const png = await captureCdpPngScreenshot(page);
+    expect(png).not.toBeNull();
+    expect(png?.equals(samplePng)).toBe(true);
+    expect(newCDPSession).toHaveBeenCalledTimes(2);
+    expect(freshSend).toHaveBeenCalledWith('Page.captureScreenshot', {
+      format: 'png',
+      fromSurface: true,
+    });
   });
 });

@@ -4,7 +4,11 @@ import path from 'node:path';
 import type { Page } from 'playwright';
 
 import { RECENT_LOG_TAIL_COUNT } from './constants.js';
-import { getActiveCdpDeviceMetrics, reapplyCdpDeviceMetrics } from './daemon-helpers.js';
+import {
+  captureCdpPngScreenshot,
+  getActiveCdpDeviceMetrics,
+  reapplyCdpDeviceMetrics,
+} from './daemon-helpers.js';
 import { readLogRecords } from './logs.js';
 import type {
   HitGapInfo,
@@ -233,8 +237,19 @@ export async function captureScreenshot(
 ): Promise<QaCommandArtifacts> {
   const resolved = path.resolve(outPath);
   fs.mkdirSync(path.dirname(resolved), { recursive: true });
-  await page.screenshot({ path: resolved, type: 'png' });
-  if (session.target === 'electron' || getActiveCdpDeviceMetrics(page) !== undefined) {
+  const useCdp = session.target === 'electron' || getActiveCdpDeviceMetrics(page) !== undefined;
+  let capturedViaCdp = false;
+  if (useCdp) {
+    const png = await captureCdpPngScreenshot(page, session.viewport, session.dpr);
+    if (png !== null) {
+      fs.writeFileSync(resolved, png);
+      capturedViaCdp = true;
+    }
+  }
+  if (!capturedViaCdp) {
+    await page.screenshot({ path: resolved, type: 'png' });
+  }
+  if (useCdp) {
     await reapplyCdpDeviceMetrics(page, session.viewport, session.dpr);
   }
   return {
