@@ -1,4 +1,4 @@
-"""Run the repository's lint, unit test and coverage gates."""
+"""Run the repository's lint, unit test, coverage gates, and black-box QA commands."""
 
 import argparse
 from fnmatch import fnmatch

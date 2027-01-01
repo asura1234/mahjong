@@ -38,7 +38,8 @@ class RunAndQaCliTests(unittest.TestCase):
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertTrue(len(done.stdout.strip()) > 20)
 
-    def test_qa_cli_help_covers_all_27_subcommands_offline(self):
+    def test_qa_cli_help_covers_all_29_subcommands_offline(self):
+        self.assertEqual(len(qa_cli.QA_SUBCOMMANDS), 29)
         done = subprocess.run(
             [sys.executable, "-I", str(ROOT / "tools" / "qa_cli.py"), "--help"],
             cwd=ROOT,
@@ -91,16 +92,13 @@ class RunAndQaCliTests(unittest.TestCase):
         argv = qa_cli.build_qa_argv(args)
         self.assertEqual(argv[0], "logs")
         self.assertIn("smoke-web", argv)
-        self.assertIn("--min-level", argv)
-        self.assertIn("warn", argv)
-        self.assertIn("--source", argv)
-        self.assertIn("renderer,worker", argv)
-        self.assertIn("--since", argv)
-        self.assertIn("30s", argv)
-        self.assertIn("--tail", argv)
-        self.assertIn("25", argv)
-        self.assertIn("--limit", argv)
-        self.assertIn("10", argv)
+        self.assertIn("--min-level=warn", argv)
+        self.assertIn("--source=renderer,worker", argv)
+        self.assertIn("--category=engine", argv)
+        self.assertIn("--grep=timeout", argv)
+        self.assertIn("--since=30s", argv)
+        self.assertIn("--tail=25", argv)
+        self.assertIn("--limit=10", argv)
         self.assertIn("--follow", argv)
         self.assertIn("--json", argv)
 
@@ -110,16 +108,24 @@ class RunAndQaCliTests(unittest.TestCase):
             ["report", "--inputs", "a.json", "b.json", "--out", "temp/qa/r/report.html", "--json"]
         )
         rep_argv = qa_cli.build_qa_argv(rep)
+        cwd = Path.cwd()
         self.assertEqual(
             rep_argv,
-            ["report", "--json", "--inputs", "a.json", "b.json", "--out", "temp/qa/r/report.html"],
+            [
+                "report",
+                "--json",
+                "--inputs",
+                str((cwd / "a.json").resolve()),
+                str((cwd / "b.json").resolve()),
+                f"--out={(cwd / 'temp/qa/r/report.html').resolve()}",
+            ],
         )
 
         reg = parser.parse_args(["regression", "--target", "macos", "--case", "two-row-hand"])
         reg_argv = qa_cli.build_qa_argv(reg)
         self.assertEqual(
             reg_argv,
-            ["regression", "--target", "electron", "--case", "two-row-hand"],
+            ["regression", "--target=electron", "--case=two-row-hand"],
         )
 
     def test_root_test_entrypoint_exposes_all_qa_subcommands_offline(self):
@@ -146,26 +152,25 @@ class RunAndQaCliTests(unittest.TestCase):
         args = parser.parse_args(["drag-interrupt", "1", "--by", "settings", "--session", "s1", "--json"])
         self.assertEqual(
             qa_cli.build_qa_argv(args),
-            ["drag-interrupt", "--session", "s1", "--json", "1", "--by", "settings"],
+            ["drag-interrupt", "--session=s1", "--json", "1", "--by=settings"],
         )
 
-        # Pre-subcommand --session normalization works for both --session <id> and --session=<id>.
+        # Pre-subcommand --session normalization places session flags right after the subcommand.
         norm1 = qa_cli.normalize_session_argv(["--session", "s1", "inspect", "--json"])
-        self.assertEqual(norm1, ["inspect", "--json", "--session", "s1"])
+        self.assertEqual(norm1, ["inspect", "--session", "s1", "--json"])
         norm2 = qa_cli.normalize_session_argv(["--session=s2", "tap", "1", "--json"])
-        self.assertEqual(norm2, ["tap", "1", "--json", "--session=s2"])
+        self.assertEqual(norm2, ["tap", "--session=s2", "1", "--json"])
 
-        # New tap, swipe-discard, discard --gesture swipe, load --preset, and setup --search "" flags.
         tap_args = parser.parse_args(["tap", "drawn", "--session", "s1"])
-        self.assertEqual(qa_cli.build_qa_argv(tap_args), ["tap", "--session", "s1", "drawn"])
+        self.assertEqual(qa_cli.build_qa_argv(tap_args), ["tap", "--session=s1", "drawn"])
         swipe_args = parser.parse_args(["swipe-discard", "1", "--session", "s1"])
-        self.assertEqual(qa_cli.build_qa_argv(swipe_args), ["swipe-discard", "--session", "s1", "1"])
+        self.assertEqual(qa_cli.build_qa_argv(swipe_args), ["swipe-discard", "--session=s1", "1"])
         disc_args = parser.parse_args(["discard", "drawn", "--gesture", "swipe"])
-        self.assertEqual(qa_cli.build_qa_argv(disc_args), ["discard", "drawn", "--gesture", "swipe"])
+        self.assertEqual(qa_cli.build_qa_argv(disc_args), ["discard", "drawn", "--gesture=swipe"])
         load_args = parser.parse_args(["load", "multi-ruleset-smoke", "--preset", "sanma-nuki", "--seed", "7"])
         self.assertEqual(
             qa_cli.build_qa_argv(load_args),
-            ["load", "multi-ruleset-smoke", "--seed", "7", "--preset", "sanma-nuki"],
+            ["load", "multi-ruleset-smoke", "--seed=7", "--preset=sanma-nuki"],
         )
         setup_clear = parser.parse_args(["setup", "--search", ""])
         self.assertEqual(qa_cli.build_qa_argv(setup_clear), ["setup", "--search="])

@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+from typing import Callable
 
 ROOT = Path(__file__).resolve().parents[1]
 QA_CLI_BUNDLE = ROOT / "packages" / "qa-harness" / "dist" / "cli.mjs"
@@ -66,7 +67,7 @@ def normalize_session_argv(argv: list[str]) -> list[str]:
         rest.append(tok)
         i += 1
     if session_tokens and rest and rest[0] in QA_SUBCOMMANDS:
-        return [rest[0], *rest[1:], *session_tokens]
+        return [rest[0], *session_tokens, *rest[1:]]
     return argv
 
 
@@ -79,16 +80,77 @@ def normalize_target(raw: str) -> str:
     raise ValueError(f"Unsupported target: {raw} (expected web, electron, or macos)")
 
 
+def resolve_caller_path(raw: str) -> str:
+    path = Path(raw)
+    if path.is_absolute():
+        return raw
+    return str((Path.cwd() / path).resolve())
+
+
 def _add_session_flags(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--session", help="Target session ID (required when >1 session is active).")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable JSON output.")
 
 
+def register_logs_subparser(
+    subparsers: argparse._SubParsersAction,
+    func: Callable[[argparse.Namespace], int],
+) -> argparse.ArgumentParser:
+    p = subparsers.add_parser("logs", help="Query/filter universal session NDJSON logs.")
+    p.add_argument("session_id", nargs="?", help="Optional session ID (defaults to sole active session).")
+    p.add_argument("--level", choices=("debug", "info", "warn", "error"), help="Exact log level.")
+    p.add_argument("--min-level", choices=("debug", "info", "warn", "error"), help="Minimum log level.")
+    p.add_argument(
+        "--source",
+        help="Comma-separated sources (renderer,worker,main,preload,utility,engine,browser-console,pageerror,cli).",
+    )
+    p.add_argument("--category", help="Exact category match.")
+    p.add_argument("--grep", help="Substring or regex filter on category/message/data.")
+    p.add_argument("--since", help="Seq number, duration (30s/5m/1h), or ISO timestamp.")
+    p.add_argument("--tail", type=int, help="Keep only the last N matching entries.")
+    p.add_argument("--limit", type=int, help="Cap returned entries to N.")
+    p.add_argument("--follow", action="store_true", help="Stream new matching entries until interrupted.")
+    _add_session_flags(p)
+    p.set_defaults(qa_command="logs", func=func)
+    return p
+
+
+def build_logs_qa_argv(args: argparse.Namespace) -> list[str]:
+    out = ["logs"]
+    if getattr(args, "session", None):
+        out.append(f"--session={args.session}")
+    if getattr(args, "json", False):
+        out.append("--json")
+    if getattr(args, "session_id", None):
+        out.append(args.session_id)
+    for flag, attr in (
+        ("--level", "level"),
+        ("--min-level", "min_level"),
+        ("--source", "source"),
+        ("--category", "category"),
+        ("--grep", "grep"),
+        ("--since", "since"),
+    ):
+        val = getattr(args, attr, None)
+        if val is not None:
+            out.append(f"{flag}={val}")
+    if args.tail is not None:
+        out.append(f"--tail={args.tail}")
+    if args.limit is not None:
+        out.append(f"--limit={args.limit}")
+    if args.follow:
+        out.append("--follow")
+    return out
+
+
 def build_qa_argv(args: argparse.Namespace) -> list[str]:
     cmd: str = args.qa_command
+    if cmd == "logs":
+        return build_logs_qa_argv(args)
+
     out = [cmd]
     if getattr(args, "session", None):
-        out.extend(["--session", args.session])
+        out.append(f"--session={args.session}")
     if getattr(args, "json", False):
         out.append("--json")
 
@@ -96,11 +158,11 @@ def build_qa_argv(args: argparse.Namespace) -> list[str]:
         if args.fixture:
             out.append(args.fixture)
         if args.seed is not None:
-            out.extend(["--seed", str(args.seed)])
+            out.append(f"--seed={args.seed}")
         if args.preset:
-            out.extend(["--preset", args.preset])
+            out.append(f"--preset={args.preset}")
         if args.position:
-            out.extend(["--position", args.position])
+            out.append(f"--position={resolve_caller_path(args.position)}")
     elif cmd == "inspect":
         if args.include_text:
             out.append("--include-text")
@@ -115,17 +177,17 @@ def build_qa_argv(args: argparse.Namespace) -> list[str]:
     elif cmd == "discard":
         out.append(args.tile)
         if getattr(args, "gesture", None):
-            out.extend(["--gesture", args.gesture])
+            out.append(f"--gesture={args.gesture}")
     elif cmd == "swipe-discard":
         out.append(args.tile)
     elif cmd == "drag-cancel":
         out.append(args.tile)
         if args.to:
-            out.extend(["--to", args.to])
+            out.append(f"--to={args.to}")
     elif cmd == "drag-interrupt":
-        out.extend([args.tile, "--by", args.by])
+        out.extend([args.tile, f"--by={args.by}"])
     elif cmd == "press-over-overlay":
-        out.extend([args.control, "--release-on-tile", args.release_on_tile])
+        out.extend([args.control, f"--release-on-tile={args.release_on_tile}"])
     elif cmd in ("draw-gesture", "skip-animation"):
         out.append(args.mode)
     elif cmd == "action":
@@ -134,19 +196,19 @@ def build_qa_argv(args: argparse.Namespace) -> list[str]:
         out.append(args.route)
     elif cmd == "setup":
         if args.preset:
-            out.extend(["--preset", args.preset])
+            out.append(f"--preset={args.preset}")
         if args.search is not None:
             out.append(f"--search={args.search}")
         if args.start:
             out.append("--start")
     elif cmd == "setting":
-        out.extend([args.key, args.value, "--panel", args.panel])
+        out.extend([args.key, args.value, f"--panel={args.panel}"])
     elif cmd == "locale":
         out.append(args.code)
     elif cmd == "viewport":
         out.append(args.size)
         if args.dpr is not None:
-            out.extend(["--dpr", str(args.dpr)])
+            out.append(f"--dpr={args.dpr}")
     elif cmd == "view-mode":
         out.append(args.mode)
     elif cmd == "clock":
@@ -155,47 +217,50 @@ def build_qa_argv(args: argparse.Namespace) -> list[str]:
         out.append(args.state)
     elif cmd == "screenshot":
         if args.out:
-            out.extend(["--out", args.out])
-    elif cmd == "logs":
-        if args.session_id:
-            out.append(args.session_id)
-        for flag, attr in (
-            ("--level", "level"),
-            ("--min-level", "min_level"),
-            ("--source", "source"),
-            ("--category", "category"),
-            ("--grep", "grep"),
-            ("--since", "since"),
-        ):
-            val = getattr(args, attr, None)
-            if val is not None:
-                out.extend([flag, val])
-        if args.tail is not None:
-            out.extend(["--tail", str(args.tail)])
-        if args.limit is not None:
-            out.extend(["--limit", str(args.limit)])
-        if args.follow:
-            out.append("--follow")
+            out.append(f"--out={resolve_caller_path(args.out)}")
     elif cmd == "report":
-        out.extend(["--inputs", *args.inputs, "--out", args.out])
+        resolved_inputs = [resolve_caller_path(p) for p in args.inputs]
+        out.extend(["--inputs", *resolved_inputs, f"--out={resolve_caller_path(args.out)}"])
     elif cmd == "regression":
-        out.extend(["--target", normalize_target(args.target)])
+        out.append(f"--target={normalize_target(args.target)}")
         if args.case:
-            out.extend(["--case", args.case])
+            out.append(f"--case={args.case}")
         if args.out_dir:
-            out.extend(["--out-dir", args.out_dir])
+            out.append(f"--out-dir={resolve_caller_path(args.out_dir)}")
     return out
+
+
+def ensure_qa_bundle(*, root: Path | None = None, bundle: Path | None = None) -> int:
+    target_root = ROOT if root is None else root
+    target_bundle = QA_CLI_BUNDLE if bundle is None else bundle
+    if target_bundle.is_file():
+        return 0
+    return subprocess.run(
+        ["pnpm", "run", "build:qa-harness"],
+        cwd=target_root,
+        stdout=sys.stderr,
+    ).returncode
+
+
+def invoke_qa_cli(
+    qa_argv: list[str],
+    *,
+    root: Path | None = None,
+    bundle: Path | None = None,
+) -> int:
+    target_root = ROOT if root is None else root
+    target_bundle = QA_CLI_BUNDLE if bundle is None else bundle
+    rc = ensure_qa_bundle(root=target_root, bundle=target_bundle)
+    if rc:
+        return rc
+    env = os.environ.copy()
+    env["MAHJONG_REPO_ROOT"] = str(target_root)
+    return subprocess.run(["node", str(target_bundle), *qa_argv], cwd=target_root, env=env).returncode
 
 
 def dispatch_qa_args(args: argparse.Namespace) -> int:
     qa_argv = build_qa_argv(args)
-    if not QA_CLI_BUNDLE.is_file():
-        rc = subprocess.run(["pnpm", "run", "build:qa-harness"], cwd=ROOT).returncode
-        if rc:
-            return rc
-    env = os.environ.copy()
-    env["MAHJONG_REPO_ROOT"] = str(ROOT)
-    return subprocess.run(["node", str(QA_CLI_BUNDLE), *qa_argv], cwd=ROOT, env=env).returncode
+    return invoke_qa_cli(qa_argv, root=ROOT, bundle=QA_CLI_BUNDLE)
 
 
 def register_qa_subcommands(subparsers: argparse._SubParsersAction) -> None:
@@ -341,19 +406,7 @@ def register_qa_subcommands(subparsers: argparse._SubParsersAction) -> None:
     _add_session_flags(p)
     p.set_defaults(qa_command="screenshot", func=dispatch_qa_args)
 
-    p = subparsers.add_parser("logs", help="Query/filter universal session NDJSON logs.")
-    p.add_argument("session_id", nargs="?", help="Optional session ID (defaults to sole active session).")
-    p.add_argument("--level", choices=("debug", "info", "warn", "error"))
-    p.add_argument("--min-level", choices=("debug", "info", "warn", "error"))
-    p.add_argument("--source", help="Comma-separated sources.")
-    p.add_argument("--category", help="Exact category.")
-    p.add_argument("--grep", help="Substring or regex match.")
-    p.add_argument("--since", help="Seq number, duration (30s/5m), or ISO timestamp.")
-    p.add_argument("--tail", type=int)
-    p.add_argument("--limit", type=int)
-    p.add_argument("--follow", action="store_true")
-    _add_session_flags(p)
-    p.set_defaults(qa_command="logs", func=dispatch_qa_args)
+    register_logs_subparser(subparsers, dispatch_qa_args)
 
     p = subparsers.add_parser("report", help="Merge shard JSON files into a self-contained offline HTML report.")
     p.add_argument("--inputs", nargs="+", required=True, help="One or more shard JSON paths.")

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
-import os
 from pathlib import Path
 import shutil
 import subprocess
@@ -14,13 +14,29 @@ ROOT = Path(__file__).resolve().parents[1]
 QA_CLI_BUNDLE = ROOT / "packages" / "qa-harness" / "dist" / "cli.mjs"
 
 
-def normalize_target(raw: str) -> str:
-    lowered = raw.strip().lower()
-    if lowered == "web":
-        return "web"
-    if lowered in ("electron", "macos"):
-        return "electron"
-    raise ValueError(f"Unsupported target: {raw} (expected web, electron, or macos)")
+def _load_qa_cli():
+    qa_path = Path(__file__).resolve().parent / "qa_cli.py"
+    spec = importlib.util.spec_from_file_location("mahjong_run_qa_cli", qa_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load QA CLI module at {qa_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_QA_CLI = _load_qa_cli()
+normalize_target = _QA_CLI.normalize_target
+
+
+def _resolve_electron_binary(root: Path) -> str | None:
+    candidates = (
+        root / "apps" / "electron" / "node_modules" / ".bin" / "electron",
+        root / "node_modules" / ".bin" / "electron",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return shutil.which("electron")
 
 
 def _probe_version(argv: list[str]) -> tuple[bool, str]:
@@ -32,11 +48,37 @@ def _probe_version(argv: list[str]) -> tuple[bool, str]:
         return False, str(exc)
 
 
+def _emit_setup_step_failure(
+    args: argparse.Namespace,
+    step: list[str],
+    returncode: int,
+    detail: str,
+    checks: dict[str, dict[str, object]],
+) -> int:
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "failed_step": step,
+                    "returncode": returncode,
+                    "error": detail,
+                    "checks": checks,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(f"Setup step failed ({' '.join(step)}): {detail}", file=sys.stderr)
+    return returncode if returncode != 0 else 1
+
+
 def _cmd_setup(args: argparse.Namespace) -> int:
     checks: dict[str, dict[str, object]] = {}
     tools = {
         "cargo": ["cargo", "--version"],
         "rustc": ["rustc", "--version"],
+        "rustup": ["rustup", "--version"],
         "wasm_pack": ["wasm-pack", "--version"],
         "node": ["node", "--version"],
         "pnpm": ["pnpm", "--version"],
@@ -66,16 +108,24 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             ["pnpm", "run", "build:electron"],
         ]
         for step in steps:
-            res = subprocess.run(step, cwd=ROOT)
-            if res.returncode != 0 and step == ["pnpm", "install", "--frozen-lockfile"]:
-                res = subprocess.run(["pnpm", "install"], cwd=ROOT)
+            try:
+                res = subprocess.run(step, cwd=ROOT, stdout=sys.stderr)
+            except OSError as exc:
+                return _emit_setup_step_failure(args, step, 1, str(exc), checks)
             if res.returncode != 0:
-                return res.returncode
+                return _emit_setup_step_failure(
+                    args,
+                    step,
+                    res.returncode,
+                    f"command exited with status {res.returncode}",
+                    checks,
+                )
 
-    electron_bin = ROOT / "apps" / "electron" / "node_modules" / ".bin" / "electron"
-    if not electron_bin.exists():
-        electron_bin = ROOT / "node_modules" / ".bin" / "electron"
-    checks["electron_binary"] = {"ok": electron_bin.exists(), "detail": str(electron_bin)}
+    electron_bin = _resolve_electron_binary(ROOT)
+    checks["electron_binary"] = {
+        "ok": electron_bin is not None,
+        "detail": electron_bin or str(ROOT / "apps" / "electron" / "node_modules" / ".bin" / "electron"),
+    }
     checks["qa_harness_bundle"] = {"ok": QA_CLI_BUNDLE.is_file(), "detail": str(QA_CLI_BUNDLE)}
     pw_ok, pw_detail = _probe_version(
         ["pnpm", "--filter", "@mahjong/qa-harness", "exec", "playwright", "--version"]
@@ -93,21 +143,25 @@ def _cmd_setup(args: argparse.Namespace) -> int:
 
 
 def _ensure_qa_bundle() -> int:
-    if QA_CLI_BUNDLE.is_file():
-        return 0
-    return subprocess.run(["pnpm", "run", "build:qa-harness"], cwd=ROOT).returncode
+    return int(_QA_CLI.ensure_qa_bundle(root=ROOT, bundle=QA_CLI_BUNDLE))
 
 
 def _ensure_target_built(target: str) -> int:
     if target == "web":
         if not (ROOT / "apps" / "web" / "dist" / "index.html").is_file():
-            rc = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "run_build.py"), "web"], cwd=ROOT).returncode
+            rc = subprocess.run(
+                [sys.executable, "-I", str(ROOT / "tools" / "run_build.py"), "web"],
+                cwd=ROOT,
+                stdout=sys.stderr,
+            ).returncode
             if rc:
                 return rc
     else:
         if not (ROOT / "apps" / "electron" / "dist" / "main.mjs").is_file():
             rc = subprocess.run(
-                [sys.executable, "-I", str(ROOT / "tools" / "run_build.py"), "electron"], cwd=ROOT
+                [sys.executable, "-I", str(ROOT / "tools" / "run_build.py"), "electron"],
+                cwd=ROOT,
+                stdout=sys.stderr,
             ).returncode
             if rc:
                 return rc
@@ -115,17 +169,16 @@ def _ensure_target_built(target: str) -> int:
 
 
 def _invoke_qa(argv: list[str]) -> int:
-    rc = _ensure_qa_bundle()
-    if rc:
-        return rc
-    env = os.environ.copy()
-    env["MAHJONG_REPO_ROOT"] = str(ROOT)
-    return subprocess.run(["node", str(QA_CLI_BUNDLE), *argv], cwd=ROOT, env=env).returncode
+    return int(_QA_CLI.invoke_qa_cli(argv, root=ROOT, bundle=QA_CLI_BUNDLE))
 
 
 def _cmd_web(args: argparse.Namespace) -> int:
     if not (ROOT / "packages" / "engine-bridge" / "wasm" / "web" / "mahjong_bindings_bg.wasm").is_file():
-        rc = subprocess.run(["node", str(ROOT / "scripts" / "build-wasm.mjs")], cwd=ROOT).returncode
+        rc = subprocess.run(
+            ["node", str(ROOT / "scripts" / "build-wasm.mjs")],
+            cwd=ROOT,
+            stdout=sys.stderr,
+        ).returncode
         if rc:
             return rc
     cmd = ["pnpm", "--filter", "@mahjong/web", "dev"]
@@ -138,17 +191,20 @@ def _cmd_electron(args: argparse.Namespace) -> int:
     rc = _ensure_target_built("electron")
     if rc:
         return rc
-    electron_bin = (
-        shutil.which("electron")
-        or str(ROOT / "apps" / "electron" / "node_modules" / ".bin" / "electron")
-    )
+    electron_bin = _resolve_electron_binary(ROOT)
+    if electron_bin is None:
+        print(
+            "Electron binary not found in workspace node_modules or PATH; run ./run setup first.",
+            file=sys.stderr,
+        )
+        return 1
     cmd = [electron_bin, str(ROOT / "apps" / "electron" / "dist" / "main.mjs")]
     if args.viewport:
         cmd.extend(["--viewport", args.viewport])
     if args.dpr is not None:
         cmd.extend(["--dpr", str(args.dpr)])
     if args.profile:
-        cmd.extend(["--profile", args.profile])
+        cmd.extend(["--profile", _QA_CLI.resolve_caller_path(args.profile)])
     if args.fixture:
         cmd.extend(["--fixture", args.fixture])
     if args.seed is not None:
@@ -167,15 +223,15 @@ def _cmd_start(args: argparse.Namespace) -> int:
         return rc
     qa_argv = ["start", target]
     if args.session:
-        qa_argv.extend(["--session", args.session])
+        qa_argv.append(f"--session={args.session}")
     if args.profile:
-        qa_argv.extend(["--profile", args.profile])
+        qa_argv.append(f"--profile={_QA_CLI.resolve_caller_path(args.profile)}")
     if args.keep_profile:
         qa_argv.append("--keep-profile")
     if args.viewport:
-        qa_argv.extend(["--viewport", args.viewport])
+        qa_argv.append(f"--viewport={args.viewport}")
     if args.dpr is not None:
-        qa_argv.extend(["--dpr", str(args.dpr)])
+        qa_argv.append(f"--dpr={args.dpr}")
     if args.headed:
         qa_argv.append("--headed")
     if args.json:
@@ -198,25 +254,7 @@ def _cmd_stop(args: argparse.Namespace) -> int:
 
 
 def _cmd_logs(args: argparse.Namespace) -> int:
-    qa_argv = ["logs", args.session_id]
-    pairs = [
-        ("--level", args.level),
-        ("--min-level", args.min_level),
-        ("--source", args.source),
-        ("--category", args.category),
-        ("--grep", args.grep),
-        ("--since", args.since),
-        ("--tail", str(args.tail) if args.tail is not None else None),
-        ("--limit", str(args.limit) if args.limit is not None else None),
-    ]
-    for flag, value in pairs:
-        if value is not None:
-            qa_argv.extend([flag, value])
-    if args.follow:
-        qa_argv.append("--follow")
-    if args.json:
-        qa_argv.append("--json")
-    return _invoke_qa(qa_argv)
+    return _invoke_qa(_QA_CLI.build_logs_qa_argv(args))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -250,11 +288,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_setup.add_argument("--json", action="store_true", help="Emit JSON summary.")
     p_setup.set_defaults(func=_cmd_setup)
 
-    p_web = sub.add_parser("web", help="Launch local interactive Web app via Vite dev server.")
+    p_web = sub.add_parser(
+        "web",
+        help="Launch local interactive Web app via Vite dev server (use './run start web --headed' for isolated profile/viewport/DPR).",
+    )
     p_web.add_argument("--port", type=int, help="Optional dev server port.")
-    p_web.add_argument("--viewport", help="Hint viewport <WxH> (unused by Vite server, accepted for parity).")
-    p_web.add_argument("--dpr", type=float, help="Optional DPR hint.")
-    p_web.add_argument("--profile", help="Optional profile path.")
     p_web.set_defaults(func=_cmd_web)
 
     p_el = sub.add_parser("electron", help="Launch local interactive macOS Electron app.")
@@ -285,19 +323,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_stop.add_argument("--json", action="store_true", help="Emit machine-readable JSON.")
     p_stop.set_defaults(func=_cmd_stop)
 
-    p_logs = sub.add_parser("logs", help="Read and filter a session's universal NDJSON event log.")
-    p_logs.add_argument("session_id", help="Session ID whose events.ndjson to inspect.")
-    p_logs.add_argument("--level", choices=("debug", "info", "warn", "error"), help="Exact log level.")
-    p_logs.add_argument("--min-level", choices=("debug", "info", "warn", "error"), help="Minimum log level.")
-    p_logs.add_argument("--source", help="Comma-separated sources (renderer,worker,main,preload,utility,engine,browser-console,pageerror,cli).")
-    p_logs.add_argument("--category", help="Exact category match.")
-    p_logs.add_argument("--grep", help="Substring or regex filter on category/message/data.")
-    p_logs.add_argument("--since", help="Filter from seq number, duration (30s/5m/1h), or ISO timestamp.")
-    p_logs.add_argument("--tail", type=int, help="Keep only the last N matching entries.")
-    p_logs.add_argument("--limit", type=int, help="Cap returned entries to N.")
-    p_logs.add_argument("--follow", action="store_true", help="Stream new matching entries until interrupted.")
-    p_logs.add_argument("--json", action="store_true", help="Emit raw NDJSON lines instead of concise text.")
-    p_logs.set_defaults(func=_cmd_logs)
+    _QA_CLI.register_logs_subparser(sub, _cmd_logs)
 
     return parser
 
