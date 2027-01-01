@@ -329,11 +329,7 @@ fn reload_after_discard_turn_rearrange_does_not_duplicate_undo_point() {
         if view.phase == SessionPhase::Discard && view.human_decision.is_some() {
             break;
         }
-        let action = view
-            .human_decision
-            .expect("setup decision")
-            .legal_actions[0]
-            .clone();
+        let action = view.human_decision.expect("setup decision").legal_actions[0].clone();
         session
             .submit_action(SubmitActionRequest {
                 action,

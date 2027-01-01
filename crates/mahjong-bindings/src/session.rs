@@ -437,7 +437,8 @@ impl MahjongSession {
         self.game = forked;
         self.access = self.game.bind_seats();
         self.event_cursor = None;
-        let (undo_points, current_undo_window) = reconstruct_undo_points(&self.game, self.human_seat)?;
+        let (undo_points, current_undo_window) =
+            reconstruct_undo_points(&self.game, self.human_seat)?;
         self.undo_points = undo_points;
         self.current_undo_window = current_undo_window;
         self.record_current_human_boundary()?;
