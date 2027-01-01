@@ -29,9 +29,9 @@ function startUtilityWorker(
     'nodejs',
     'mahjong_bindings.js',
   );
-  const args: string[] = ['--wasm-path', wasmPath];
+  const args: string[] = ['--wasm-path', wasmPath, '--session-id', launch.sessionId];
   if (launch.profileDir !== null) {
-    args.push('--profile', launch.profileDir);
+    args.push('--profile', path.resolve(launch.profileDir));
   }
   const child = utilityProcess.fork(utilityScript, args);
   child.on('message', (message: unknown) => {
@@ -65,7 +65,7 @@ function startUtilityWorker(
 export async function bootElectronApp(argv: readonly string[] = process.argv): Promise<void> {
   const launch = parseElectronCliArgs(argv);
   if (launch.profileDir !== null) {
-    app.setPath('userData', launch.profileDir);
+    app.setPath('userData', path.resolve(launch.profileDir));
   }
   if (launch.dpr !== null) {
     app.commandLine.appendSwitch('force-device-scale-factor', String(launch.dpr));

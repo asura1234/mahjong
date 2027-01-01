@@ -7,6 +7,7 @@ import path from 'node:path';
 import type { Page } from 'playwright';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
+import { applyCdpDeviceMetrics, startWebServerWithProfilePort } from '../src/daemon-helpers.js';
 import { buildElectronLaunchOptions, resolveElectronExecutable } from '../src/daemon.js';
 import { runDaemonEntry } from '../src/daemon-entry.js';
 import { appendLogHealthCheck, summarizeRegressionOutcome } from '../src/regression.js';
@@ -42,6 +43,8 @@ import {
   runSetupCommand,
   runSplitGesture,
   runSwapGesture,
+  runSwipeDiscardGesture,
+  runTapGesture,
   runUndoCommand,
   runViewModeCommand,
   runViewportCommand,
@@ -889,5 +892,181 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
 
     delete (window as unknown as { __MAHJONG_QA__?: unknown }).__MAHJONG_QA__;
     await expect(inspectPage(realEvalPage, session)).rejects.toThrow(/not ready/);
+  });
+
+  it('covers Wave 3 helpers: persisted web port, CDP metrics, tap, swipe-discard, swap variants, disabled action, and modal home nav', async () => {
+    const dir = makeTempDir('qa-wave3-');
+    const webDist = path.join(dir, 'dist');
+    const profileDir = path.join(dir, 'prof');
+    fs.mkdirSync(webDist, { recursive: true });
+    fs.writeFileSync(path.join(webDist, 'index.html'), '<html></html>', 'utf8');
+
+    // Persisted web port: writes port, reuses same port, falls back if busy, handles corrupt file.
+    const srv1 = await startWebServerWithProfilePort(webDist, profileDir, true);
+    const savedPort = srv1.port;
+    // While srv1 holds savedPort, a second call falls back to another free port.
+    const srv2 = await startWebServerWithProfilePort(webDist, profileDir, true);
+    expect(srv2.port).not.toBe(savedPort);
+    await srv1.close();
+    await srv2.close();
+    // Corrupt and zero-port files safely fall back, and persistPort=false skips saving.
+    fs.writeFileSync(path.join(profileDir, '.mahjong-web-port.json'), '{bad json', 'utf8');
+    const srv3 = await startWebServerWithProfilePort(webDist, profileDir, true);
+    const p3 = srv3.port;
+    await srv3.close();
+    const srv4 = await startWebServerWithProfilePort(webDist, profileDir, true);
+    expect(srv4.port).toBe(p3);
+    await srv4.close();
+    fs.writeFileSync(path.join(profileDir, '.mahjong-web-port.json'), '{"app_port":0}', 'utf8');
+    const srv5 = await startWebServerWithProfilePort(webDist, profileDir, true);
+    await srv5.close();
+    const srv6 = await startWebServerWithProfilePort(webDist, profileDir, false);
+    await srv6.close();
+
+    // CDP metrics helper: success + error swallow + missing newCDPSession.
+    const sendMock = vi.fn(() => Promise.resolve());
+    const detachMock = vi.fn(() => Promise.resolve());
+    await applyCdpDeviceMetrics(
+      { context: () => ({ newCDPSession: () => Promise.resolve({ send: sendMock, detach: detachMock }) }) } as unknown as Page,
+      { width: 1024, height: 640 },
+      2,
+    );
+    expect(sendMock).toHaveBeenCalled();
+    await applyCdpDeviceMetrics(
+      { context: () => ({ newCDPSession: () => Promise.reject(new Error('cdp unsupported')) }) } as unknown as Page,
+      { width: 1024, height: 640 },
+      2,
+    );
+    await applyCdpDeviceMetrics({ context: () => ({}) } as unknown as Page, { width: 1024, height: 640 }, 2);
+
+    const session: SessionRecord = {
+      session_id: 'w3',
+      target: 'web',
+      commit_sha: 'abc',
+      pid: process.pid,
+      app_pid: null,
+      control_port: 1,
+      app_port: 2,
+      profile_dir: profileDir,
+      log_path: path.join(dir, 'events.ndjson'),
+      viewport: { width: 1440, height: 900 },
+      dpr: 2,
+      keep_profile: true,
+      started_at: '2027-01-01T00:00:00.000Z',
+    };
+
+    // Multi-row mock page supporting tap, swipe-discard, same-tile swap, non-adjacent swap, cross-row swap, rejected outcome, disabled action, win polling, feltColor/tileBackColor, modal home nav, viewport --dpr.
+    let inspectCalls = 0;
+    let rejectOnNext = false;
+    let modalKind: string | null = 'replay';
+    let screen = 'home';
+    let phase = 'discard';
+    const basePage = createMockPage();
+    const customPage = {
+      ...basePage,
+      evaluate: vi.fn((_fn: unknown, arg?: unknown) => {
+        if (typeof arg === 'boolean') {
+          inspectCalls += 1;
+          const rejCount = rejectOnNext && inspectCalls % 2 === 0 ? 1 : 0;
+          const settled = inspectCalls >= 3 && phase === 'win_poll';
+          return Promise.resolve({
+            raw: {
+              screen,
+              phase: settled ? 'finished' : 'discard',
+              game_id: 'g-1',
+              preset_id: 'sichuan-xuezhan',
+              branch: 0,
+              offline: false,
+              modal_kind: settled ? 'settlement' : modalKind,
+              locale: 'zh-Hans',
+              last_notice: rejCount > 0 ? '定缺限制' : null,
+              practice_god_view_used: false,
+              god_view_open: false,
+              canvas_frame_seq: inspectCalls,
+              layout: {
+                canvas_frame_seq: inspectCalls,
+                canvas_bounds: { x: 0, y: 0, width: 1440, height: 900 },
+                dpr: 2,
+                hand_rows: [
+                  [
+                    { index: 1, handle: 10, tile_kind: {}, row: 0, slot: 0, is_drawn: false, selected: false, raised: false, bbox: { x: 100, y: 780, width: 62, height: 94 }, viewport_bbox: { x: 100, y: 780, width: 62, height: 94 } },
+                    { index: 2, handle: 11, tile_kind: {}, row: 0, slot: 1, is_drawn: false, selected: false, raised: false, bbox: { x: 164, y: 780, width: 62, height: 94 }, viewport_bbox: { x: 164, y: 780, width: 62, height: 94 } },
+                    { index: 3, handle: 12, tile_kind: {}, row: 0, slot: 2, is_drawn: true, selected: false, raised: false, bbox: { x: 250, y: 780, width: 62, height: 94 }, viewport_bbox: { x: 250, y: 780, width: 62, height: 94 } },
+                  ],
+                  [
+                    { index: 4, handle: 13, tile_kind: {}, row: 1, slot: 0, is_drawn: false, selected: false, raised: false, bbox: { x: 100, y: 656, width: 62, height: 94 }, viewport_bbox: { x: 100, y: 656, width: 62, height: 94 } },
+                  ],
+                ],
+                drawn_tile: { index: 3, handle: 12, tile_kind: {}, row: 0, slot: 2, is_drawn: true, selected: false, raised: false, bbox: { x: 250, y: 780, width: 62, height: 94 }, viewport_bbox: { x: 250, y: 780, width: 62, height: 94 } },
+                gap_targets: [
+                  { row: 0, gap: 0, kind: 'insert', bbox: { x: 95, y: 780, width: 10, height: 94 }, viewport_bbox: { x: 95, y: 780, width: 10, height: 94 } },
+                  { row: 0, gap: 3, kind: 'insert', bbox: { x: 312, y: 780, width: 10, height: 94 }, viewport_bbox: { x: 312, y: 780, width: 10, height: 94 } },
+                  { row: 1, gap: 0, kind: 'insert', bbox: { x: 95, y: 656, width: 10, height: 94 }, viewport_bbox: { x: 95, y: 656, width: 10, height: 94 } },
+                ],
+                visible_texts: [],
+              },
+              timers: { discard_remaining_ms: 50000, response_remaining_ms: null, paused: false },
+              gesture_diagnostics: { committed_commands_count: 1, rejected_commands_count: rejCount, cancelled_gestures_count: 0, active_pointer_owners: [] },
+              seat_view: { seat_view: { table: [] }, human_decision: null, result: null },
+              god_view: null,
+            },
+            actionButtons: [],
+            viewportWidth: 1440,
+            viewportHeight: 900,
+            dpr: 2,
+          });
+        }
+        return Promise.resolve(undefined);
+      }),
+      context: () => ({
+        setOffline: vi.fn(() => Promise.resolve()),
+        newCDPSession: () => Promise.resolve({ send: sendMock, detach: detachMock }),
+      }),
+    } as unknown as Page;
+
+    // Navigate home while modal open on home screen
+    expect((await runNavigateCommand(customPage, session, 'home')).status).toBe('ok');
+    screen = 'table';
+    modalKind = null;
+
+    // Tap, swipe-discard, discard --gesture swipe, swap same/non-adjacent/cross-row, and rejected gesture
+    expect((await runTapGesture(customPage, session, '1')).status).toBe('ok');
+    expect((await runTapGesture(customPage, session, '99')).status).toBe('rejected');
+    expect((await runSwipeDiscardGesture(customPage, session, 'drawn')).status).toBe('ok');
+    expect((await runSwipeDiscardGesture(customPage, session, '99')).status).toBe('rejected');
+    expect((await runDiscardGesture(customPage, session, '1', 'swipe')).status).toBe('ok');
+    expect((await runSwapGesture(customPage, session, '1', '1')).status).toBe('ok');
+    expect((await runSwapGesture(customPage, session, '1', '3')).status).toBe('ok');
+    expect((await runSwapGesture(customPage, session, '1', '4')).status).toBe('ok');
+
+    rejectOnNext = true;
+    inspectCalls = 0;
+    expect((await runTapGesture(customPage, session, '1')).status).toBe('rejected');
+    rejectOnNext = false;
+
+    // Disabled action button fast reject + win action settle polling
+    const disabledPage = createMockPage({ disabled: true });
+    expect((await runActionCommand(disabledPage, session, 'confirm-exchange')).status).toBe('rejected');
+    phase = 'win_poll';
+    inspectCalls = 0;
+    expect((await runActionCommand(customPage, session, 'win')).status).toBe('ok');
+
+    // Setting feltColor / tileBackColor + viewport --dpr + daemon-dispatch new commands + CLI payloads
+    expect((await runSettingCommand(customPage, session, 'feltColor', '#14634b', 'table')).status).toBe('ok');
+    expect((await runSettingCommand(customPage, session, 'tileBackColor', '#1d806d', 'table')).status).toBe('ok');
+    expect((await runViewportCommand(customPage, session, '1024x640', 2)).status).toBe('ok');
+    await dispatchDaemonCommand(customPage, session, 'tap', { tile: '1' });
+    await dispatchDaemonCommand(customPage, session, 'swipe-discard', { tile: 'drawn' });
+    await dispatchDaemonCommand(customPage, session, 'discard', { tile: '1', gesture: 'swipe' });
+    await dispatchDaemonCommand(customPage, session, 'load', { fixture: 'multi-ruleset-smoke', preset: 'sanma-nuki', seed: 9 });
+    await dispatchDaemonCommand(customPage, session, 'viewport', { size: '1280x800', dpr: 1.5 });
+    expect(buildRpcPayload(parseCliArgv(['tap', '1']))).toEqual({ tile: '1' });
+    expect(buildRpcPayload(parseCliArgv(['swipe-discard', 'drawn']))).toEqual({ tile: 'drawn' });
+    expect(buildRpcPayload(parseCliArgv(['discard', '1', '--gesture', 'swipe']))).toEqual({ tile: '1', gesture: 'swipe' });
+    expect(buildRpcPayload(parseCliArgv(['load', 'multi-ruleset-smoke', '--preset', 'sanma-nuki']))).toEqual({
+      fixture: 'multi-ruleset-smoke',
+      preset: 'sanma-nuki',
+    });
+    expect(buildRpcPayload(parseCliArgv(['viewport', '1024x640', '--dpr', '2']))).toEqual({ size: '1024x640', dpr: 2 });
   });
 });

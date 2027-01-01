@@ -149,6 +149,27 @@ class RunAndQaCliTests(unittest.TestCase):
             ["drag-interrupt", "--session", "s1", "--json", "1", "--by", "settings"],
         )
 
+        # Pre-subcommand --session normalization works for both --session <id> and --session=<id>.
+        norm1 = qa_cli.normalize_session_argv(["--session", "s1", "inspect", "--json"])
+        self.assertEqual(norm1, ["inspect", "--json", "--session", "s1"])
+        norm2 = qa_cli.normalize_session_argv(["--session=s2", "tap", "1", "--json"])
+        self.assertEqual(norm2, ["tap", "1", "--json", "--session=s2"])
+
+        # New tap, swipe-discard, discard --gesture swipe, load --preset, and setup --search "" flags.
+        tap_args = parser.parse_args(["tap", "drawn", "--session", "s1"])
+        self.assertEqual(qa_cli.build_qa_argv(tap_args), ["tap", "--session", "s1", "drawn"])
+        swipe_args = parser.parse_args(["swipe-discard", "1", "--session", "s1"])
+        self.assertEqual(qa_cli.build_qa_argv(swipe_args), ["swipe-discard", "--session", "s1", "1"])
+        disc_args = parser.parse_args(["discard", "drawn", "--gesture", "swipe"])
+        self.assertEqual(qa_cli.build_qa_argv(disc_args), ["discard", "drawn", "--gesture", "swipe"])
+        load_args = parser.parse_args(["load", "multi-ruleset-smoke", "--preset", "sanma-nuki", "--seed", "7"])
+        self.assertEqual(
+            qa_cli.build_qa_argv(load_args),
+            ["load", "multi-ruleset-smoke", "--seed", "7", "--preset", "sanma-nuki"],
+        )
+        setup_clear = parser.parse_args(["setup", "--search", ""])
+        self.assertEqual(qa_cli.build_qa_argv(setup_clear), ["setup", "--search="])
+
 
 if __name__ == "__main__":
     unittest.main()

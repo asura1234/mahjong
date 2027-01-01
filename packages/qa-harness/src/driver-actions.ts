@@ -3,30 +3,34 @@ import fs from 'node:fs';
 import type { Page } from 'playwright';
 
 import {
+  ACTION_SETTLE_MAX_POLLS,
+  ACTION_SETTLE_POLL_MS,
   WAIT_ACTION_MS,
   WAIT_DISCARD_MS,
   WAIT_SETTLE_MS,
   WAIT_SHORT_MS,
-  WAIT_VIEWPORT_MS,
 } from './constants.js';
 import { buildLogArtifacts, inspectPage } from './driver-inspect.js';
-import { parseViewport } from './session-store.js';
 import type { QaCommandResponse, SessionRecord } from './types.js';
 
-const LOCALE_MAP: Readonly<Record<string, string>> = {
-  'zh-CN': 'zh-Hans',
-  'zh-Hans': 'zh-Hans',
-  'zh-TW': 'zh-Hant',
-  'zh-Hant': 'zh-Hant',
-  en: 'en',
-  ja: 'ja',
-  ko: 'ko',
-};
+export {
+  runClockCommand,
+  runLocaleCommand,
+  runNetworkCommand,
+  runSettingCommand,
+  runViewModeCommand,
+  runViewportCommand,
+} from './driver-session-ops.js';
 
 export async function runLoadCommand(
   page: Page,
   session: SessionRecord,
-  args: { readonly fixture?: string; readonly seed?: number; readonly positionPath?: string },
+  args: {
+    readonly fixture?: string;
+    readonly seed?: number;
+    readonly preset?: string;
+    readonly positionPath?: string;
+  },
 ): Promise<QaCommandResponse> {
   const before = await inspectPage(page, session);
   const cmd = args.positionPath !== undefined
@@ -45,16 +49,20 @@ export async function runLoadCommand(
   } else {
     const fixture = args.fixture ?? 'manual-sorting';
     await page.evaluate(
-      async (params: { readonly fixture: string; readonly seed?: number }) => {
+      async (params: { readonly fixture: string; readonly seed?: number; readonly preset?: string }) => {
         const qa = (window as unknown as {
-          __MAHJONG_QA__?: { loadFixture: (f: string, s?: number) => Promise<void> };
+          __MAHJONG_QA__?: { loadFixture: (f: string, s?: number, p?: string) => Promise<void> };
         }).__MAHJONG_QA__;
         if (qa === undefined) {
           throw new Error('__MAHJONG_QA__ not available');
         }
-        await qa.loadFixture(params.fixture, params.seed);
+        await qa.loadFixture(params.fixture, params.seed, params.preset);
       },
-      args.seed !== undefined ? { fixture, seed: args.seed } : { fixture },
+      {
+        fixture,
+        ...(args.seed !== undefined ? { seed: args.seed } : {}),
+        ...(args.preset !== undefined ? { preset: args.preset } : {}),
+      },
     );
   }
   await page.waitForTimeout(WAIT_ACTION_MS);
@@ -93,10 +101,51 @@ export async function runActionCommand(
       artifacts: buildLogArtifacts(session),
     };
   }
+  if (typeof loc.isDisabled === 'function' && (await loc.isDisabled())) {
+    return {
+      status: 'rejected',
+      command_dispatched: cmd,
+      reason: `Action control "${actionId}" is disabled`,
+      before,
+      after: before,
+      artifacts: buildLogArtifacts(session),
+    };
+  }
   await loc.click();
   await page.waitForTimeout(WAIT_ACTION_MS);
-  const after = await inspectPage(page, session);
+  let after = await inspectPage(page, session);
+  if (actionId === 'win') {
+    for (let i = 0; i < ACTION_SETTLE_MAX_POLLS; i += 1) {
+      if (
+        after.modal_kind === 'settlement' ||
+        after.phase === 'settlement' ||
+        after.phase === 'finished' ||
+        after.settlement !== null ||
+        after.last_notice !== null
+      ) {
+        break;
+      }
+      await page.waitForTimeout(ACTION_SETTLE_POLL_MS);
+      after = await inspectPage(page, session);
+    }
+  }
   return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
+}
+
+async function dismissOpenModals(page: Page): Promise<void> {
+  const closeSelectors = [
+    '[data-testid="god-view-exit-btn"]',
+    '[data-testid="replay-close-btn"]',
+    '[data-testid="settings-close-btn"]',
+    '[data-testid="rules-close-btn"]',
+  ];
+  for (const sel of closeSelectors) {
+    const loc = page.locator(sel).first();
+    if ((await loc.count()) > 0) {
+      await loc.click();
+      await page.waitForTimeout(WAIT_SHORT_MS);
+    }
+  }
 }
 
 export async function runNavigateCommand(
@@ -106,6 +155,13 @@ export async function runNavigateCommand(
 ): Promise<QaCommandResponse> {
   const cmd = `navigate ${route}`;
   const before = await inspectPage(page, session);
+  if (route === 'home' && (before.modal_kind !== null || before.god_view_open)) {
+    await dismissOpenModals(page);
+    if (before.screen === 'home') {
+      const after = await inspectPage(page, session);
+      return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
+    }
+  }
   const routeSelectors: Readonly<Record<string, string>> = {
     setup: '[data-testid="home-start-match-btn"]',
     replay: '[data-testid="home-replay-btn"]',
@@ -172,144 +228,4 @@ export async function runUndoCommand(page: Page, session: SessionRecord): Promis
   await page.waitForTimeout(WAIT_ACTION_MS);
   const after = await inspectPage(page, session);
   return { status: 'ok', command_dispatched: 'undo', before, after, artifacts: buildLogArtifacts(session) };
-}
-
-async function applySettingControl(page: Page, key: string, value: string): Promise<void> {
-  if (key === 'discardTimerSeconds') {
-    await page.locator('[data-testid="setting-discard-timer"]').selectOption(value);
-  } else if (key === 'responseTimerSeconds') {
-    await page.locator('[data-testid="setting-response-timer"]').fill(value);
-  } else if (key === 'promptsEnabled') {
-    const box = page.locator('[data-testid="setting-prompts"]');
-    const want = value === 'true' || value === '1' || value === 'on';
-    if ((await box.isChecked()) !== want) {
-      await box.click();
-    }
-  } else if (key === 'tileFaceStyle') {
-    await page.locator('[data-testid="setting-tile-face-style"]').selectOption(value);
-  } else if (key === 'locale') {
-    await page.locator('[data-testid="setting-language"]').selectOption(LOCALE_MAP[value] ?? value);
-  }
-}
-
-export async function runSettingCommand(
-  page: Page,
-  session: SessionRecord,
-  key: string,
-  value: string,
-  panel: 'game' | 'table' = 'game',
-): Promise<QaCommandResponse> {
-  const cmd = `setting ${key} ${value} --panel ${panel}`;
-  const before = await inspectPage(page, session);
-  const openBtn = panel === 'table' ? '[data-testid="hud-settings-btn"]' : '[data-testid="home-settings-btn"]';
-  const hadModal = before.modal_kind === 'settings';
-  if (!hadModal && (await page.locator(openBtn).count()) > 0) {
-    await page.locator(openBtn).click();
-    await page.waitForTimeout(WAIT_SHORT_MS);
-  }
-  await applySettingControl(page, key, value);
-  if (!hadModal && (await page.locator('[data-testid="settings-close-btn"]').count()) > 0) {
-    await page.locator('[data-testid="settings-close-btn"]').click();
-  }
-  await page.waitForTimeout(WAIT_SETTLE_MS);
-  const after = await inspectPage(page, session);
-  return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
-}
-
-export async function runLocaleCommand(
-  page: Page,
-  session: SessionRecord,
-  rawLocale: string,
-): Promise<QaCommandResponse> {
-  const mapped = LOCALE_MAP[rawLocale];
-  if (mapped === undefined) {
-    const before = await inspectPage(page, session);
-    return {
-      status: 'rejected',
-      command_dispatched: `locale ${rawLocale}`,
-      reason: `Unsupported locale "${rawLocale}"`,
-      before,
-      after: before,
-      artifacts: buildLogArtifacts(session),
-    };
-  }
-  const before = await inspectPage(page, session);
-  const panel = before.screen === 'table' ? 'table' : 'game';
-  return runSettingCommand(page, session, 'locale', mapped, panel);
-}
-
-export async function runViewportCommand(
-  page: Page,
-  session: SessionRecord,
-  viewportRaw: string,
-): Promise<QaCommandResponse> {
-  const before = await inspectPage(page, session);
-  const size = parseViewport(viewportRaw);
-  await page.setViewportSize(size);
-  await page.waitForTimeout(WAIT_VIEWPORT_MS);
-  const after = await inspectPage(page, session);
-  return {
-    status: 'ok',
-    command_dispatched: `viewport ${viewportRaw}`,
-    before,
-    after,
-    artifacts: buildLogArtifacts(session),
-  };
-}
-
-export async function runViewModeCommand(
-  page: Page,
-  session: SessionRecord,
-  mode: 'seat' | 'god',
-): Promise<QaCommandResponse> {
-  const cmd = `view-mode ${mode}`;
-  const before = await inspectPage(page, session);
-  if (mode === 'god' && !before.god_view_open) {
-    await page.locator('[data-testid="hud-god-view-btn"]').click();
-  } else if (mode === 'seat' && before.god_view_open) {
-    await page.locator('[data-testid="god-view-exit-btn"]').click();
-  }
-  await page.waitForTimeout(WAIT_SETTLE_MS);
-  const after = await inspectPage(page, session);
-  return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
-}
-
-export async function runClockCommand(
-  page: Page,
-  session: SessionRecord,
-  sub: 'wait' | 'advance',
-  ms: number,
-): Promise<QaCommandResponse> {
-  const cmd = `clock ${sub} ${String(ms)}`;
-  const before = await inspectPage(page, session);
-  if (sub === 'wait') {
-    await page.waitForTimeout(ms);
-  } else {
-    await page.evaluate(async (delta: number) => {
-      const qa = (window as unknown as {
-        __MAHJONG_QA__?: { advanceClock: (d: number) => Promise<void> };
-      }).__MAHJONG_QA__;
-      await qa?.advanceClock(delta);
-    }, ms);
-  }
-  await page.waitForTimeout(WAIT_SETTLE_MS);
-  const after = await inspectPage(page, session);
-  return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
-}
-
-export async function runNetworkCommand(
-  page: Page,
-  session: SessionRecord,
-  state: 'offline' | 'online',
-): Promise<QaCommandResponse> {
-  const cmd = `network ${state}`;
-  const before = await inspectPage(page, session);
-  await page.context().setOffline(state === 'offline');
-  await page.evaluate((off: boolean) => {
-    const qa = (window as unknown as { __MAHJONG_QA__?: { setOffline: (v: boolean) => void } }).__MAHJONG_QA__;
-    qa?.setOffline(off);
-  }, state === 'offline');
-  await page.waitForTimeout(WAIT_SHORT_MS);
-  const after = await inspectPage(page, session);
-  return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
 }

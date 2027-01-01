@@ -14,15 +14,19 @@ import {
   runViewportCommand,
 } from './driver-actions.js';
 import {
-  runDiscardGesture,
   runDragCancelGesture,
   runDragInterruptGesture,
   runDrawOrSkipGesture,
+  runPressOverOverlay,
+} from './driver-gesture-cancels.js';
+import {
+  runDiscardGesture,
   runMergeGesture,
   runMoveGesture,
-  runPressOverOverlay,
   runSplitGesture,
   runSwapGesture,
+  runSwipeDiscardGesture,
+  runTapGesture,
 } from './driver-gestures.js';
 import { auditPageText, captureScreenshot, inspectPage } from './driver-inspect.js';
 import type { SessionRecord } from './types.js';
@@ -49,23 +53,34 @@ export const DAEMON_COMMAND_HANDLERS: Readonly<Record<string, DaemonCommandHandl
   screenshot: (page, session, args) =>
     captureScreenshot(page, session, asStr(args['out'], 'temp/qa/screenshot.png')),
   load: (page, session, args) => {
-    const req: { fixture?: string; seed?: number; positionPath?: string } = {};
+    const req: { fixture?: string; seed?: number; preset?: string; positionPath?: string } = {};
     if (typeof args['fixture'] === 'string') {
       req.fixture = args['fixture'];
     }
     if (typeof args['seed'] === 'number') {
       req.seed = args['seed'];
     }
+    if (typeof args['preset'] === 'string') {
+      req.preset = args['preset'];
+    }
     if (typeof args['position'] === 'string') {
       req.positionPath = args['position'];
     }
     return runLoadCommand(page, session, req);
   },
+  tap: (page, session, args) => runTapGesture(page, session, asStr(args['tile'])),
   swap: (page, session, args) => runSwapGesture(page, session, asStr(args['from']), asStr(args['to'])),
   move: (page, session, args) => runMoveGesture(page, session, asStr(args['tile']), asStr(args['target'])),
   split: (page, session, args) => runSplitGesture(page, session, asStr(args['gap'])),
   merge: (page, session) => runMergeGesture(page, session),
-  discard: (page, session, args) => runDiscardGesture(page, session, asStr(args['tile'])),
+  discard: (page, session, args) =>
+    runDiscardGesture(
+      page,
+      session,
+      asStr(args['tile']),
+      args['gesture'] === 'swipe' ? 'swipe' : 'tap',
+    ),
+  'swipe-discard': (page, session, args) => runSwipeDiscardGesture(page, session, asStr(args['tile'])),
   'drag-cancel': (page, session, args) =>
     runDragCancelGesture(
       page,
@@ -106,7 +121,13 @@ export const DAEMON_COMMAND_HANDLERS: Readonly<Record<string, DaemonCommandHandl
       args['panel'] === 'table' ? 'table' : 'game',
     ),
   locale: (page, session, args) => runLocaleCommand(page, session, asStr(args['code'])),
-  viewport: (page, session, args) => runViewportCommand(page, session, asStr(args['size'], '1440x900')),
+  viewport: (page, session, args) =>
+    runViewportCommand(
+      page,
+      session,
+      asStr(args['size'], '1440x900'),
+      typeof args['dpr'] === 'number' ? args['dpr'] : undefined,
+    ),
   'view-mode': (page, session, args) =>
     runViewModeCommand(page, session, args['mode'] === 'god' ? 'god' : 'seat'),
   clock: (page, session, args) =>

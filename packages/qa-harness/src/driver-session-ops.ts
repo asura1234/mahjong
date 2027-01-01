@@ -1,0 +1,169 @@
+import type { Page } from 'playwright';
+
+import {
+  WAIT_SETTLE_MS,
+  WAIT_SHORT_MS,
+  WAIT_VIEWPORT_MS,
+} from './constants.js';
+import { applyCdpDeviceMetrics } from './daemon-helpers.js';
+import { buildLogArtifacts, inspectPage } from './driver-inspect.js';
+import { parseViewport } from './session-store.js';
+import type { QaCommandResponse, SessionRecord } from './types.js';
+
+const LOCALE_MAP: Readonly<Record<string, string>> = {
+  'zh-CN': 'zh-Hans',
+  'zh-Hans': 'zh-Hans',
+  'zh-TW': 'zh-Hant',
+  'zh-Hant': 'zh-Hant',
+  en: 'en',
+  ja: 'ja',
+  ko: 'ko',
+};
+
+async function applySettingControl(page: Page, key: string, value: string): Promise<void> {
+  if (key === 'discardTimerSeconds') {
+    await page.locator('[data-testid="setting-discard-timer"]').selectOption(value);
+  } else if (key === 'responseTimerSeconds') {
+    await page.locator('[data-testid="setting-response-timer"]').fill(value);
+  } else if (key === 'promptsEnabled') {
+    const box = page.locator('[data-testid="setting-prompts"]');
+    const want = value === 'true' || value === '1' || value === 'on';
+    if ((await box.isChecked()) !== want) {
+      await box.click();
+    }
+  } else if (key === 'tileFaceStyle') {
+    await page.locator('[data-testid="setting-tile-face-style"]').selectOption(value);
+  } else if (key === 'feltColor') {
+    await page.locator(`[data-testid="setting-felt-${value.replace('#', '')}"]`).first().click();
+  } else if (key === 'tileBackColor') {
+    await page.locator(`[data-testid="setting-back-${value.replace('#', '')}"]`).first().click();
+  } else if (key === 'locale') {
+    await page.locator('[data-testid="setting-language"]').selectOption(LOCALE_MAP[value] ?? value);
+  }
+}
+
+export async function runSettingCommand(
+  page: Page,
+  session: SessionRecord,
+  key: string,
+  value: string,
+  panel: 'game' | 'table' = 'game',
+): Promise<QaCommandResponse> {
+  const cmd = `setting ${key} ${value} --panel ${panel}`;
+  const before = await inspectPage(page, session);
+  const openBtn = panel === 'table' ? '[data-testid="hud-settings-btn"]' : '[data-testid="home-settings-btn"]';
+  const hadModal = before.modal_kind === 'settings';
+  if (!hadModal && (await page.locator(openBtn).count()) > 0) {
+    await page.locator(openBtn).click();
+    await page.waitForTimeout(WAIT_SHORT_MS);
+  }
+  await applySettingControl(page, key, value);
+  if (!hadModal && (await page.locator('[data-testid="settings-close-btn"]').count()) > 0) {
+    await page.locator('[data-testid="settings-close-btn"]').click();
+  }
+  await page.waitForTimeout(WAIT_SETTLE_MS);
+  const after = await inspectPage(page, session);
+  return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
+}
+
+export async function runLocaleCommand(
+  page: Page,
+  session: SessionRecord,
+  rawLocale: string,
+): Promise<QaCommandResponse> {
+  const mapped = LOCALE_MAP[rawLocale];
+  if (mapped === undefined) {
+    const before = await inspectPage(page, session);
+    return {
+      status: 'rejected',
+      command_dispatched: `locale ${rawLocale}`,
+      reason: `Unsupported locale "${rawLocale}"`,
+      before,
+      after: before,
+      artifacts: buildLogArtifacts(session),
+    };
+  }
+  const before = await inspectPage(page, session);
+  const panel = before.screen === 'table' ? 'table' : 'game';
+  return runSettingCommand(page, session, 'locale', mapped, panel);
+}
+
+export async function runViewportCommand(
+  page: Page,
+  session: SessionRecord,
+  viewportRaw: string,
+  dpr?: number,
+): Promise<QaCommandResponse> {
+  const before = await inspectPage(page, session);
+  const size = parseViewport(viewportRaw);
+  await page.setViewportSize(size);
+  if (dpr !== undefined && Number.isFinite(dpr) && dpr > 0) {
+    await applyCdpDeviceMetrics(page, size, dpr);
+  }
+  await page.waitForTimeout(WAIT_VIEWPORT_MS);
+  const after = await inspectPage(page, session);
+  return {
+    status: 'ok',
+    command_dispatched: dpr !== undefined ? `viewport ${viewportRaw} --dpr ${String(dpr)}` : `viewport ${viewportRaw}`,
+    before,
+    after,
+    artifacts: buildLogArtifacts(session),
+  };
+}
+
+export async function runViewModeCommand(
+  page: Page,
+  session: SessionRecord,
+  mode: 'seat' | 'god',
+): Promise<QaCommandResponse> {
+  const cmd = `view-mode ${mode}`;
+  const before = await inspectPage(page, session);
+  if (mode === 'god' && !before.god_view_open) {
+    await page.locator('[data-testid="hud-god-view-btn"]').click();
+  } else if (mode === 'seat' && before.god_view_open) {
+    await page.locator('[data-testid="god-view-exit-btn"]').click();
+  }
+  await page.waitForTimeout(WAIT_SETTLE_MS);
+  const after = await inspectPage(page, session);
+  return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
+}
+
+export async function runClockCommand(
+  page: Page,
+  session: SessionRecord,
+  sub: 'wait' | 'advance',
+  ms: number,
+): Promise<QaCommandResponse> {
+  const cmd = `clock ${sub} ${String(ms)}`;
+  const before = await inspectPage(page, session);
+  if (sub === 'wait') {
+    await page.waitForTimeout(ms);
+  } else {
+    await page.evaluate(async (delta: number) => {
+      const qa = (window as unknown as {
+        __MAHJONG_QA__?: { advanceClock: (d: number) => Promise<void> };
+      }).__MAHJONG_QA__;
+      await qa?.advanceClock(delta);
+    }, ms);
+  }
+  await page.waitForTimeout(WAIT_SETTLE_MS);
+  const after = await inspectPage(page, session);
+  return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
+}
+
+export async function runNetworkCommand(
+  page: Page,
+  session: SessionRecord,
+  state: 'offline' | 'online',
+): Promise<QaCommandResponse> {
+  const cmd = `network ${state}`;
+  const before = await inspectPage(page, session);
+  await page.context().setOffline(state === 'offline');
+  await page.evaluate((off: boolean) => {
+    const qa = (window as unknown as { __MAHJONG_QA__?: { setOffline: (v: boolean) => void } }).__MAHJONG_QA__;
+    qa?.setOffline(off);
+  }, state === 'offline');
+  await page.waitForTimeout(WAIT_SHORT_MS);
+  const after = await inspectPage(page, session);
+  return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
+}

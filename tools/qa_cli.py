@@ -15,11 +15,13 @@ QA_SUBCOMMANDS = (
     "load",
     "inspect",
     "audit-text",
+    "tap",
     "swap",
     "move",
     "split",
     "merge",
     "discard",
+    "swipe-discard",
     "drag-cancel",
     "drag-interrupt",
     "press-over-overlay",
@@ -40,6 +42,32 @@ QA_SUBCOMMANDS = (
     "report",
     "regression",
 )
+
+
+def normalize_session_argv(argv: list[str]) -> list[str]:
+    """Allow --session <id> (or --session=<id>) before OR after a QA subcommand."""
+    session_tokens: list[str] = []
+    rest: list[str] = []
+    i = 0
+    seen_subcommand = False
+    while i < len(argv):
+        tok = argv[i]
+        if not seen_subcommand:
+            if tok == "--session" and i + 1 < len(argv):
+                session_tokens.extend(["--session", argv[i + 1]])
+                i += 2
+                continue
+            if tok.startswith("--session="):
+                session_tokens.append(tok)
+                i += 1
+                continue
+            if not tok.startswith("-"):
+                seen_subcommand = True
+        rest.append(tok)
+        i += 1
+    if session_tokens and rest and rest[0] in QA_SUBCOMMANDS:
+        return [rest[0], *rest[1:], *session_tokens]
+    return argv
 
 
 def normalize_target(raw: str) -> str:
@@ -69,11 +97,15 @@ def build_qa_argv(args: argparse.Namespace) -> list[str]:
             out.append(args.fixture)
         if args.seed is not None:
             out.extend(["--seed", str(args.seed)])
+        if args.preset:
+            out.extend(["--preset", args.preset])
         if args.position:
             out.extend(["--position", args.position])
     elif cmd == "inspect":
         if args.include_text:
             out.append("--include-text")
+    elif cmd == "tap":
+        out.append(args.tile)
     elif cmd == "swap":
         out.extend([args.i, args.j])
     elif cmd == "move":
@@ -81,6 +113,10 @@ def build_qa_argv(args: argparse.Namespace) -> list[str]:
     elif cmd == "split":
         out.append(args.gap_index)
     elif cmd == "discard":
+        out.append(args.tile)
+        if getattr(args, "gesture", None):
+            out.extend(["--gesture", args.gesture])
+    elif cmd == "swipe-discard":
         out.append(args.tile)
     elif cmd == "drag-cancel":
         out.append(args.tile)
@@ -99,8 +135,8 @@ def build_qa_argv(args: argparse.Namespace) -> list[str]:
     elif cmd == "setup":
         if args.preset:
             out.extend(["--preset", args.preset])
-        if args.search:
-            out.extend(["--search", args.search])
+        if args.search is not None:
+            out.append(f"--search={args.search}")
         if args.start:
             out.append("--start")
     elif cmd == "setting":
@@ -166,6 +202,7 @@ def register_qa_subcommands(subparsers: argparse._SubParsersAction) -> None:
     p = subparsers.add_parser("load", help="Load a deterministic QA fixture or SavedPosition JSONL.")
     p.add_argument("fixture", nargs="?", help="Fixture ID (one of the 11 bot:qa fixtures).")
     p.add_argument("--seed", type=int, help="Optional deterministic seed override.")
+    p.add_argument("--preset", help="Optional preset ID override (e.g. for multi-ruleset-smoke).")
     p.add_argument("--position", help="Path to a SavedPosition JSONL file.")
     _add_session_flags(p)
     p.set_defaults(qa_command="load", func=dispatch_qa_args)
@@ -179,7 +216,12 @@ def register_qa_subcommands(subparsers: argparse._SubParsersAction) -> None:
     _add_session_flags(p)
     p.set_defaults(qa_command="audit-text", func=dispatch_qa_args)
 
-    p = subparsers.add_parser("swap", help="Drag tile i onto tile j slot via timed pointer gesture.")
+    p = subparsers.add_parser("tap", help="Single-tap tile i or 'drawn' (exchange selection or raise).")
+    p.add_argument("tile", help="1-based tile index or 'drawn'.")
+    _add_session_flags(p)
+    p.set_defaults(qa_command="tap", func=dispatch_qa_args)
+
+    p = subparsers.add_parser("swap", help="Swap tiles i and j via real Canvas timed pointer drags.")
     p.add_argument("i", help="Source 1-based tile index or 'drawn'.")
     p.add_argument("j", help="Destination 1-based tile index or 'drawn'.")
     _add_session_flags(p)
@@ -200,10 +242,16 @@ def register_qa_subcommands(subparsers: argparse._SubParsersAction) -> None:
     _add_session_flags(p)
     p.set_defaults(qa_command="merge", func=dispatch_qa_args)
 
-    p = subparsers.add_parser("discard", help="Discard tile i or 'drawn' via real tap-raise + tap-discard.")
+    p = subparsers.add_parser("discard", help="Discard tile i or 'drawn' via tap-raise+tap or upward swipe.")
     p.add_argument("tile", help="1-based tile index or 'drawn'.")
+    p.add_argument("--gesture", choices=("tap", "swipe"), default="tap", help="Discard gesture (tap or swipe).")
     _add_session_flags(p)
     p.set_defaults(qa_command="discard", func=dispatch_qa_args)
+
+    p = subparsers.add_parser("swipe-discard", help="Discard tile i or 'drawn' via upward Canvas swipe drag.")
+    p.add_argument("tile", help="1-based tile index or 'drawn'.")
+    _add_session_flags(p)
+    p.set_defaults(qa_command="swipe-discard", func=dispatch_qa_args)
 
     p = subparsers.add_parser("drag-cancel", help="Start a real drag and cancel cleanly via Escape.")
     p.add_argument("tile", help="1-based tile index or 'drawn'.")
@@ -255,7 +303,7 @@ def register_qa_subcommands(subparsers: argparse._SubParsersAction) -> None:
     p.set_defaults(qa_command="undo", func=dispatch_qa_args)
 
     p = subparsers.add_parser("setting", help="Update a game or table setting via Settings modal.")
-    p.add_argument("key", help="Setting key (discardTimerSeconds|responseTimerSeconds|promptsEnabled|tileFaceStyle|locale).")
+    p.add_argument("key", help="Setting key (discardTimerSeconds|responseTimerSeconds|promptsEnabled|tileFaceStyle|feltColor|tileBackColor|locale).")
     p.add_argument("value", help="New setting value.")
     p.add_argument("--panel", choices=("game", "table"), default="game")
     _add_session_flags(p)
@@ -333,7 +381,8 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
-    args = parser.parse_args(argv)
+    raw = list(sys.argv[1:] if argv is None else argv)
+    args = parser.parse_args(normalize_session_argv(raw))
     return int(args.func(args))
 
 

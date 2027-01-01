@@ -43,8 +43,12 @@ export function startUtilityWorkerHost(
   const wasmIdx = argv.indexOf('--wasm-path');
   const wasmPath = wasmIdx !== -1 ? argv[wasmIdx + 1] : undefined;
 
+  const sessionIdx = argv.indexOf('--session-id');
+  const sessionArg = sessionIdx !== -1 ? argv[sessionIdx + 1] : undefined;
+  const sessionId = sessionArg ?? `utility-${String(process.pid)}`;
+
   const logger = createStructuredLogger({
-    sessionId: `utility-${String(process.pid)}`,
+    sessionId,
     platform: 'electron',
     source: 'utility',
     nowIso: () => new Date().toISOString(),

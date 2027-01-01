@@ -13,6 +13,7 @@ import {
 
 import { STOP_EXIT_DELAY_MS } from './constants.js';
 import { DAEMON_COMMAND_HANDLERS, dispatchDaemonCommand } from './daemon-dispatch.js';
+import { applyCdpDeviceMetrics, startWebServerWithProfilePort } from './daemon-helpers.js';
 import {
   createNdjsonFileAdapter,
   createSessionLogWriter,
@@ -25,7 +26,6 @@ import {
   sessionDirPath,
   writeSessionRecord,
 } from './session-store.js';
-import { startStaticWebServer, type StaticWebServer } from './static-server.js';
 import type { LogLevel, NdjsonLogRecord, QaTarget, SessionRecord, ViewportSize } from './types.js';
 
 export interface DaemonLaunchConfig {
@@ -165,9 +165,9 @@ async function launchTargetPage(
   readonly close: () => Promise<void>;
 }> {
   if (config.target === 'web') {
-    const appPort = await allocateFreePort();
     const webDist = path.join(config.repoRoot, 'apps', 'web', 'dist');
-    const server: StaticWebServer = await startStaticWebServer(webDist, appPort);
+    const persistPort = config.keepProfile || config.profileDir !== undefined;
+    const server = await startWebServerWithProfilePort(webDist, profileDir, persistPort);
     const context: BrowserContext = await chromium.launchPersistentContext(profileDir, {
       headless: config.headless,
       viewport: config.viewport,
@@ -193,6 +193,7 @@ async function launchTargetPage(
   );
   const page = await electronApp.firstWindow();
   await page.setViewportSize(config.viewport);
+  await applyCdpDeviceMetrics(page, config.viewport, config.dpr);
   wirePageLogging(page, 'electron', logWriter);
   await waitForQaBridge(page);
   return {
@@ -210,7 +211,10 @@ export async function startSessionDaemon(config: DaemonLaunchConfig): Promise<{
   readonly stop: () => Promise<void>;
 }> {
   const sDir = sessionDirPath(config.repoRoot, config.sessionId);
-  const profileDir = config.profileDir ?? path.join(sDir, 'profile');
+  const profileDir =
+    config.profileDir !== undefined
+      ? path.resolve(config.repoRoot, config.profileDir)
+      : path.join(sDir, 'profile');
   const logPath = path.join(sDir, 'logs', 'events.ndjson');
   const logWriter = createSessionLogWriter(
     config.sessionId,

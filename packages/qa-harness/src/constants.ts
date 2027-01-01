@@ -22,6 +22,9 @@ export const DRAG_ABOVE_HAND_MIN_Y = 40;
 export const DRAG_ABOVE_HAND_OFFSET_Y = 160;
 export const DRAG_INTERRUPT_DX = 24;
 export const DRAG_INTERRUPT_DY = 50;
+export const SWIPE_DISCARD_TARGET_Y_RATIO = 0.56;
+export const ACTION_SETTLE_MAX_POLLS = 25;
+export const ACTION_SETTLE_POLL_MS = 60;
 export const EXPIRY_ADVANCE_MS = 65_000;
 
 export const RECENT_LOG_TAIL_COUNT = -10;

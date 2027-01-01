@@ -1,3 +1,5 @@
+import path from 'node:path';
+
 export interface ElectronLaunchOptions {
   readonly profileDir: string | null;
   readonly viewportWidth: number;
@@ -36,8 +38,9 @@ export function parseElectronCliArgs(argv: readonly string[]): ElectronLaunchOpt
   const parsedSeed = seedRaw !== null ? Number(seedRaw) : null;
   const seed = parsedSeed !== null && Number.isFinite(parsedSeed) ? Math.round(parsedSeed) : null;
 
+  const rawProfile = readFlag(argv, '--profile');
   return {
-    profileDir: readFlag(argv, '--profile'),
+    profileDir: rawProfile !== null ? path.resolve(rawProfile) : null,
     viewportWidth,
     viewportHeight,
     dpr,

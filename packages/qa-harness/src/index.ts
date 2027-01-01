@@ -3,6 +3,7 @@ export * from './logs.js';
 export * from './session-store.js';
 export * from './static-server.js';
 export * from './driver-inspect.js';
+export * from './driver-gesture-cancels.js';
 export * from './driver-gestures.js';
 export * from './driver-actions.js';
 export * from './report.js';

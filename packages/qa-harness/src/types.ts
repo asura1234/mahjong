@@ -145,6 +145,7 @@ export interface QaInspectResult {
   readonly settlement: unknown;
   readonly gesture_diagnostics: {
     readonly committed_commands_count: number;
+    readonly rejected_commands_count?: number;
     readonly cancelled_gestures_count: number;
     readonly active_pointer_owners: readonly number[];
   };
