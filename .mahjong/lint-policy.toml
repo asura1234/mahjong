@@ -1,4 +1,21 @@
 max_file_lines = 800
+ts_max_file_lines = 800
+
+# TypeScript modular import boundary matrix (machine-enforced in eslint.boundaries.mjs):
+#   ui-contract        -> none (pure contract/math leaf; no React/DOM/Canvas/Electron/node:*)
+#   i18n               -> ui-contract
+#   engine-bridge      -> ui-contract (src/host/** subpath may import node:*)
+#   game-storage       -> ui-contract (src/host/** subpath may import node:*)
+#   game-store         -> ui-contract, engine-bridge, game-storage
+#   table-renderer     -> ui-contract ONLY (decoupled from gestures/ui/store/bridge/storage/app)
+#   table-gestures     -> ui-contract ONLY (decoupled from renderer/ui/store/bridge/storage/app)
+#   ui                 -> ui-contract, i18n ONLY (pure React views)
+#   mahjong-app        -> ui-contract, i18n, engine-bridge, game-storage, game-store,
+#                         table-renderer, table-gestures, ui (forbids host subpaths/qa-harness/apps/electron/node:*)
+#   qa-harness         -> none (zero-dependency black-box harness)
+#   app-renderer       -> mahjong-app, ui-contract ONLY
+#   app-host-electron  -> ui-contract, engine-bridge (+host), game-storage (+host), qa-harness (+electron/node:*)
+#   app-host-web       -> ui-contract, engine-bridge (+host), game-storage (+host), qa-harness (no electron/node:*)
 
 # Only after the strict library and binary pass.
 all_targets_test_allow = [
