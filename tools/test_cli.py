@@ -72,7 +72,15 @@ SHARED_POLICY_FILES = frozenset({
     ".mahjong/lint-policy.toml",
     ".mahjong/coverage-policy.json",
 })
-RUST_EXACT_NAMES = frozenset({"Cargo.toml", "Cargo.lock", "clippy.toml"})
+RUST_EXACT_NAMES = frozenset({
+    "Cargo.toml",
+    "Cargo.lock",
+    "clippy.toml",
+    "rustfmt.toml",
+    ".rustfmt.toml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+})
 # Parallel tree searches contend on LLVM counters enough to trip the five-second
 # worker watchdog even with one libtest thread. Keep these exact tests mandatory.
 TIMED_BATCH_TESTS = (
@@ -131,20 +139,20 @@ def is_ts_test_filename(name):
 
 
 def ts_production_sources(root):
-    for base in ("apps", "packages"):
-        base_dir = root / base
-        if not base_dir.is_dir():
-            continue
-        for path in sorted(base_dir.rglob("*")):
-            if not path.is_file():
+    for pattern in ("apps/*/src", "packages/*/src"):
+        for src_dir in sorted(root.glob(pattern)):
+            if not src_dir.is_dir():
                 continue
-            rel = path.relative_to(root)
-            if TS_EXCLUDED_DIRS.intersection(rel.parts):
-                continue
-            if path.name.endswith(".d.ts") or is_ts_test_filename(path.name):
-                continue
-            if path.suffix in TS_SOURCE_EXTENSIONS:
-                yield path
+            for path in sorted(src_dir.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(root)
+                if TS_EXCLUDED_DIRS.intersection(rel.parts):
+                    continue
+                if path.name.endswith(".d.ts") or is_ts_test_filename(path.name):
+                    continue
+                if path.suffix in TS_SOURCE_EXTENSIONS:
+                    yield path
 
 
 def ts_test_files(root):
@@ -197,6 +205,9 @@ def is_rust_path(path):
     rel = normalize_relpath(path)
     if not rel:
         return False
+    parts = Path(rel).parts
+    if parts and parts[0] in ("crates", ".cargo"):
+        return True
     name = Path(rel).name
     return rel.endswith(".rs") or name in RUST_EXACT_NAMES or rel in SHARED_POLICY_FILES
 
@@ -255,18 +266,18 @@ def detect_changed_files(root=ROOT, base_ref=DEFAULT_BASE_REF):
         return None, f"base ref '{base_ref}' is unavailable; falling back to running all domains"
     merge_base = merge_base_proc.stdout.strip()
     commands = (
-        ["git", "diff", "--name-only", merge_base, "HEAD"],
-        ["git", "diff", "--name-only", "--cached"],
-        ["git", "diff", "--name-only"],
-        ["git", "ls-files", "--others", "--exclude-standard"],
+        ["git", "diff", "--name-only", "--no-renames", "-z", merge_base, "HEAD"],
+        ["git", "diff", "--name-only", "--no-renames", "-z", "--cached"],
+        ["git", "diff", "--name-only", "--no-renames", "-z"],
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
     )
     changed = set()
     for cmd in commands:
         proc = subprocess.run(cmd, cwd=root, check=False, text=True, capture_output=True)
         if proc.returncode != 0:
             return None, f"git diff inspection failed ({' '.join(cmd)}); falling back to running all domains"
-        for line in proc.stdout.splitlines():
-            rel = normalize_relpath(line)
+        for entry in proc.stdout.split("\0"):
+            rel = normalize_relpath(entry)
             if rel:
                 changed.add(rel)
     return sorted(changed), f"changes vs {base_ref} (merge-base {merge_base[:12]})"
@@ -902,14 +913,13 @@ def coverage(args=None):
         coverage_rust(policy)
         return
     selected, reasons, note = select_domains(args)
+    selected = {**selected, "python": False}
+    reasons = {**reasons, "python": "no Python coverage gate is configured"}
     announce_selection("coverage", selected, reasons, note)
     if selected["rust"]:
         coverage_rust(policy)
     if selected["ts"]:
         coverage_ts(policy)
-    if selected["python"] and not (selected["rust"] or selected["ts"]):
-        banner("Python coverage")
-        print("Skipping Python coverage: no Python coverage gate is configured.", flush=True)
 
 
 def add_domain_flags(subparser):
@@ -978,7 +988,7 @@ def build_parser():
         help="Run change-aware Rust, TypeScript anti-slop/boundaries/knip, and Python lint gates.",
         description=(
             "Run static analysis and policy gates for affected domains.\n\n"
-            "Rust gates (triggered by .rs, Cargo.toml, Cargo.lock, clippy.toml, policy files):\n"
+            "Rust gates (triggered by crates/**, .rs, Cargo.toml, Cargo.lock, clippy.toml, rustfmt/toolchain/.cargo configs, policy files):\n"
             "  - cargo fmt --all -- --check\n"
             "  - cargo clippy strict libraries/binaries (-D warnings, unfulfilled_lint_expectations)\n"
             "  - cargo clippy all targets with test allowances from .mahjong/lint-policy.toml\n"
@@ -1010,7 +1020,7 @@ def build_parser():
         description=(
             "Run unit test suites for affected domains.\n\n"
             "Rust:   cargo test --locked --workspace (opt-level 2 by default, or --release)\n"
-            "TS:     pnpm exec vitest run (skipped cleanly when no apps/ or packages/ tests exist)\n"
+            "TS:     pnpm exec vitest run --config vitest.coverage.config.ts (skipped cleanly when no apps/ or packages/ tests exist)\n"
             "Python: unittest discovery across tools/tests and skill script test suites"
         ),
         epilog=(
