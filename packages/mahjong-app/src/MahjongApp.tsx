@@ -46,7 +46,7 @@ function useAppHostEffects(
   latestLayoutRef: React.RefObject<HitLayoutSnapshot | null>,
   cancelGesturesRef: React.RefObject<(() => void) | null>,
   rootRef: React.RefObject<HTMLDivElement | null>,
-  getRecordedLogs: (() => readonly LogRecord[]) | undefined,
+  getRecordedLogsRef: React.RefObject<(() => readonly LogRecord[]) | undefined>,
   disableLiveTicker: boolean,
 ): void {
   useEffect(() => {
@@ -56,12 +56,14 @@ function useAppHostEffects(
       }
       return undefined;
     });
+  }, [host, store]);
 
+  useEffect(() => {
     const qaBridge = createReadOnlyQaBridge({
       store,
       getLatestLayout: () => latestLayoutRef.current,
       getLocalizedNotice: () => formatTableNotice(store.getSnapshot().notice, i18n),
-      getLogs: getRecordedLogs ?? (() => []),
+      getLogs: () => getRecordedLogsRef.current?.() ?? [],
       collectDomText: () =>
         (rootRef.current?.innerText ?? '')
           .split('\n')
@@ -91,8 +93,11 @@ function useAppHostEffects(
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
       window.removeEventListener('keydown', onKeyDown);
+      if (window.__MAHJONG_QA__ === qaBridge) {
+        delete window.__MAHJONG_QA__;
+      }
     };
-  }, [host, store, i18n, getRecordedLogs, latestLayoutRef, cancelGesturesRef, rootRef]);
+  }, [store, i18n, latestLayoutRef, cancelGesturesRef, rootRef, getRecordedLogsRef]);
 
   useEffect(() => {
     if (disableLiveTicker) {
@@ -211,8 +216,21 @@ export function MahjongApp({
   const latestLayoutRef = useRef<HitLayoutSnapshot | null>(null);
   const cancelGesturesRef = useRef<(() => void) | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
+  const getRecordedLogsRef = useRef(getRecordedLogs);
+  getRecordedLogsRef.current = getRecordedLogs;
 
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
+  const getI18nLanguage = (): string => i18n.language;
+  useSyncExternalStore(
+    (onStoreChange) => {
+      i18n.on('languageChanged', onStoreChange);
+      return () => {
+        i18n.off('languageChanged', onStoreChange);
+      };
+    },
+    getI18nLanguage,
+    getI18nLanguage,
+  );
 
   useEffect(() => {
     void i18n.changeLanguage(state.preferences.locale);
@@ -225,7 +243,7 @@ export function MahjongApp({
     latestLayoutRef,
     cancelGesturesRef,
     rootRef,
-    getRecordedLogs,
+    getRecordedLogsRef,
     disableLiveTicker,
   );
 

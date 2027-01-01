@@ -286,14 +286,29 @@ describe('mahjong-app composition facade and read-only QA bridge', () => {
     const canvas = h.container.querySelector<HTMLCanvasElement>('[data-testid="mahjong-table-canvas"]');
     expect(canvas).not.toBeNull();
     const firstTile = tableSnap.layout?.hand_rows[0]?.[0];
-    if (canvas !== null && firstTile !== undefined) {
-      await act(async () => {
-        dispatchTapDiscardSequence(canvas, firstTile.viewport_bbox);
-        await new Promise((r) => setTimeout(r, 30));
-      });
+    if (canvas === null || firstTile === undefined) {
+      throw new Error('Expected canvas and first hand tile');
     }
+    const initialCommits = tableSnap.gesture_diagnostics.committed_commands_count;
+    await act(async () => {
+      dispatchTapDiscardSequence(canvas, firstTile.viewport_bbox);
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(qa.inspect().gesture_diagnostics.committed_commands_count).toBeGreaterThan(initialCommits);
 
+    const frameBeforeResize = qa.inspect().canvas_frame_seq;
+    act(() => {
+      window.dispatchEvent(new Event('offline'));
+    });
+    expect(qa.inspect().offline).toBe(true);
+    act(() => {
+      window.dispatchEvent(new Event('online'));
+    });
+    expect(qa.inspect().offline).toBe(false);
     act(dispatchWindowEvents);
+    expect(qa.inspect().canvas_frame_seq).toBeGreaterThan(frameBeforeResize);
+    expect(qa.inspect().offline).toBe(false);
+    expect(qa.inspect().gesture_diagnostics.active_pointer_owners).toEqual([]);
 
     await h.cleanup();
   });
@@ -406,32 +421,37 @@ describe('mahjong-app composition facade and read-only QA bridge', () => {
       await qa.loadFixture('manual-sorting');
     });
     const splitGap = qa.inspect().layout?.gap_targets.find((g) => g.kind === 'split');
-    if (canvas !== null && splitGap !== undefined) {
-      const gx = splitGap.viewport_bbox.x + splitGap.viewport_bbox.width / 2;
-      const gy = splitGap.viewport_bbox.y + splitGap.viewport_bbox.height / 2;
-      await act(async () => {
-        canvas.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: gx, clientY: gy, buttons: 1 }));
-        canvas.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: gx, clientY: gy, buttons: 0 }));
-        await new Promise((r) => setTimeout(r, 20));
-      });
+    if (canvas === null || splitGap === undefined) {
+      throw new Error('Expected canvas and split gap target');
     }
+    const revisionBeforeSplit = qa.inspect().seat_view?.layout_revision ?? 0;
+    const gx = splitGap.viewport_bbox.x + splitGap.viewport_bbox.width / 2;
+    const gy = splitGap.viewport_bbox.y + splitGap.viewport_bbox.height / 2;
+    await act(async () => {
+      canvas.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: gx, clientY: gy, buttons: 1 }));
+      canvas.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: gx, clientY: gy, buttons: 0 }));
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(qa.inspect().seat_view?.layout_revision ?? 0).toBeGreaterThan(revisionBeforeSplit);
     const exported = await h.engine.exportReplay();
-    if (exported.saved_position_jsonl !== null) {
-      await act(async () => {
-        await qa.loadPosition(exported.saved_position_jsonl ?? '');
-      });
-      expect(qa.inspect().screen).toBe('table');
-    }
+    expect(exported.saved_position_jsonl).not.toBeNull();
+    await act(async () => {
+      await qa.loadPosition(exported.saved_position_jsonl ?? '');
+    });
+    expect(qa.inspect().screen).toBe('table');
 
     // Load undo-and-branching -> click undo button -> save -> resume via replay modal + play-again from settlement.
     await act(async () => {
       await qa.loadFixture('undo-and-branching');
     });
+    const branchBeforeUndo = qa.inspect().branch;
     await act(async () => {
       clickTestId(h.container, 'hud-undo-btn');
       await new Promise((r) => setTimeout(r, 25));
     });
+    expect(qa.inspect().branch).not.toBe(branchBeforeUndo);
     const savedGameId = qa.inspect().game_id;
+    expect(savedGameId).not.toBeNull();
     await act(async () => {
       await qa.loadFixture('sichuan-multi-win-settlement');
     });
@@ -456,12 +476,15 @@ describe('mahjong-app composition facade and read-only QA bridge', () => {
       clickTestId(h.container, 'home-replay-btn');
       await new Promise((r) => setTimeout(r, 15));
     });
-    if (savedGameId !== null && h.container.querySelector(`[data-testid="resume-game-${savedGameId}"]`) !== null) {
-      await act(async () => {
-        clickTestId(h.container, `resume-game-${savedGameId}`);
-        await new Promise((r) => setTimeout(r, 20));
-      });
+    if (savedGameId === null) {
+      throw new Error('Expected savedGameId');
     }
+    await act(async () => {
+      clickTestId(h.container, `resume-game-${savedGameId}`);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(qa.inspect().screen).toBe('table');
+    expect(qa.inspect().game_id).toBe(savedGameId);
 
     await h.cleanup();
   });
@@ -546,13 +569,12 @@ describe('mahjong-app composition facade and read-only QA bridge', () => {
       clickTestId(h.container, 'hud-undo-btn');
       await new Promise((r) => setTimeout(r, 25));
     });
-    if (qa.inspect().phase === 'draw') {
-      await act(async () => {
-        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
-        await new Promise((r) => setTimeout(r, 25));
-      });
-      expect(qa.inspect().phase).toBe('discard');
-    }
+    expect(qa.inspect().phase).toBe('draw');
+    await act(async () => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(qa.inspect().phase).toBe('discard');
 
     await h.cleanup();
   });
@@ -620,6 +642,11 @@ describe('mahjong-app composition facade and read-only QA bridge', () => {
     });
     expect(h.container.querySelector('[data-testid="chooseChi-modal"]')).toBeNull();
 
+    // Unmounting does not delete window.__MAHJONG_QA__ if another owner already replaced it.
+    const replacementBridge = { ...qa } as NonNullable<typeof window.__MAHJONG_QA__>;
+    window.__MAHJONG_QA__ = replacementBridge;
     await h.cleanup();
+    expect(window.__MAHJONG_QA__).toBe(replacementBridge);
+    delete window.__MAHJONG_QA__;
   });
 });

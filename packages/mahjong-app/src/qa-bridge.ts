@@ -1,4 +1,4 @@
-import type { GameStore, GameStoreState } from '@mahjong/game-store';
+import { isTimerPaused, type GameStore, type GameStoreState } from '@mahjong/game-store';
 import type {
   HitLayoutSnapshot,
   LogRecord,
@@ -13,16 +13,6 @@ export interface CreateQaBridgeOptions {
   readonly getLocalizedNotice?: () => string | null;
   readonly getLogs: () => readonly LogRecord[];
   readonly collectDomText?: () => readonly string[];
-}
-
-function isTimerPausedState(state: GameStoreState): boolean {
-  return (
-    state.screen !== 'table' ||
-    state.modal !== null ||
-    state.godView !== null ||
-    state.backgroundPaused ||
-    state.animation !== null
-  );
 }
 
 function extractProjectionSummary(proj: GameStoreState['projection']) {
@@ -65,7 +55,7 @@ function buildInspectBase(
     timers: {
       discard_remaining_ms: state.timers.discardRemainingMs,
       response_remaining_ms: state.timers.responseRemainingMs,
-      paused: isTimerPausedState(state),
+      paused: isTimerPaused(state),
     },
     gesture_diagnostics: state.gestureDiagnostics,
     seat_view: state.projection,

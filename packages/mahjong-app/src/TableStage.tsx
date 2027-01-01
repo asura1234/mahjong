@@ -49,6 +49,65 @@ function readCanvasBounds(canvas: HTMLCanvasElement): Rect {
   return { x: 0, y: 0, width: LOGICAL_STAGE_WIDTH, height: LOGICAL_STAGE_HEIGHT };
 }
 
+function attachStageWindowListeners(
+  canvas: HTMLCanvasElement,
+  gestures: TableGestureController,
+  overlayBlockedRef: RefObject<boolean>,
+  onUndoHotkeyRef: RefObject<() => void>,
+  paintNow: () => void,
+): () => void {
+  const onKeyDown = (event: KeyboardEvent): void => {
+    if (
+      !overlayBlockedRef.current &&
+      (event.metaKey || event.ctrlKey) &&
+      !event.shiftKey &&
+      event.key.toLowerCase() === 'z'
+    ) {
+      event.preventDefault();
+      gestures.cancelAll();
+      onUndoHotkeyRef.current();
+    }
+  };
+  const onBlur = (): void => {
+    gestures.cancelAll();
+  };
+  const onResize = (): void => {
+    paintNow();
+  };
+  const onWindowPointerUp = (event: PointerEvent): void => {
+    if (event.target === canvas) {
+      return;
+    }
+    gestures.pointerUp({
+      pointerId: event.pointerId,
+      clientX: event.clientX,
+      clientY: event.clientY,
+      buttons: event.buttons,
+      timeMs: event.timeStamp,
+    });
+  };
+  const onWindowPointerCancel = (event: PointerEvent): void => {
+    if (event.target === canvas) {
+      return;
+    }
+    gestures.pointerCancel(event.pointerId);
+  };
+
+  window.addEventListener('keydown', onKeyDown);
+  window.addEventListener('blur', onBlur);
+  window.addEventListener('resize', onResize);
+  window.addEventListener('pointerup', onWindowPointerUp);
+  window.addEventListener('pointercancel', onWindowPointerCancel);
+
+  return () => {
+    window.removeEventListener('keydown', onKeyDown);
+    window.removeEventListener('blur', onBlur);
+    window.removeEventListener('resize', onResize);
+    window.removeEventListener('pointerup', onWindowPointerUp);
+    window.removeEventListener('pointercancel', onWindowPointerCancel);
+  };
+}
+
 export function TableStage({
   scene,
   overlayBlocked,
@@ -65,6 +124,7 @@ export function TableStage({
   const sceneRef = useRef<TableRenderScene>(scene);
   const previewRef = useRef<GesturePreviewState>(EMPTY_PREVIEW);
   const prevGodViewRef = useRef<boolean>(godViewOpen);
+  const overlayBlockedRef = useRef<boolean>(overlayBlocked);
   const onCommitRef = useRef(onCommit);
   const onUndoHotkeyRef = useRef(onUndoHotkey);
   const onLayoutPublishedRef = useRef(onLayoutPublished);
@@ -74,6 +134,7 @@ export function TableStage({
   const prevDecisionTokenRef = useRef<string>(decisionToken);
 
   sceneRef.current = scene;
+  overlayBlockedRef.current = overlayBlocked;
   onCommitRef.current = onCommit;
   onUndoHotkeyRef.current = onUndoHotkey;
   onLayoutPublishedRef.current = onLayoutPublished;
@@ -97,11 +158,15 @@ export function TableStage({
     if (canvas === null) {
       return;
     }
+    let disposed = false;
     const renderer = createTableCanvasRenderer(canvas);
     rendererRef.current = renderer;
 
     const gestures = createTableGestureController({
       onPreviewChange: (nextPreview) => {
+        if (disposed) {
+          return;
+        }
         previewRef.current = nextPreview;
         paintNow();
       },
@@ -109,6 +174,9 @@ export function TableStage({
         onCommitRef.current(command);
       },
       onDiagnosticsChange: (diagnostics) => {
+        if (disposed) {
+          return;
+        }
         onDiagnosticsChangeRef.current(diagnostics);
       },
     });
@@ -117,29 +185,17 @@ export function TableStage({
       gestures.cancelAll();
     };
     paintNow();
-
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z') {
-        event.preventDefault();
-        gestures.cancelAll();
-        onUndoHotkeyRef.current();
-      }
-    };
-    const onBlur = (): void => {
-      gestures.cancelAll();
-    };
-    const onResize = (): void => {
-      paintNow();
-    };
-
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('blur', onBlur);
-    window.addEventListener('resize', onResize);
+    const detachWindowListeners = attachStageWindowListeners(
+      canvas,
+      gestures,
+      overlayBlockedRef,
+      onUndoHotkeyRef,
+      paintNow,
+    );
 
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('blur', onBlur);
-      window.removeEventListener('resize', onResize);
+      disposed = true;
+      detachWindowListeners();
       gestures.cancelAll();
       renderer.dispose();
       rendererRef.current = null;

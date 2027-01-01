@@ -14,14 +14,17 @@ import {
 function formatTimerLabel(
   phase: string | null,
   discardTimerSeconds: number,
+  responseTimerSeconds: number,
   discardRemainingMs: number | null,
   responseRemainingMs: number | null,
 ): { readonly label: string | null; readonly fraction: number | null; readonly urgent: boolean } {
   if (responseRemainingMs !== null) {
     const sec = Math.ceil(responseRemainingMs / MS_PER_SECOND);
+    const budgetMs =
+      responseTimerSeconds > 0 ? responseTimerSeconds * MS_PER_SECOND : RESPONSE_TIMER_BASE_MS;
     return {
       label: `${String(sec)}s`,
-      fraction: Math.min(1, responseRemainingMs / RESPONSE_TIMER_BASE_MS),
+      fraction: Math.min(1, responseRemainingMs / budgetMs),
       urgent: sec <= RESPONSE_URGENT_SECONDS,
     };
   }
@@ -51,14 +54,16 @@ export function buildTableScene(
   const timer = formatTimerLabel(
     state.projection.phase,
     state.preferences.discardTimerSeconds,
+    state.preferences.responseTimerSeconds,
     state.timers.discardRemainingMs,
     state.timers.responseRemainingMs,
   );
+  const t = i18n.getFixedT(state.preferences.locale);
   const winds: readonly [string, string, string, string] = [
-    i18n.t('table.winds.0'),
-    i18n.t('table.winds.1'),
-    i18n.t('table.winds.2'),
-    i18n.t('table.winds.3'),
+    t('table.winds.0'),
+    t('table.winds.1'),
+    t('table.winds.2'),
+    t('table.winds.3'),
   ];
   const animation =
     state.animation !== null
@@ -66,7 +71,7 @@ export function buildTableScene(
           ...state.animation,
           label:
             state.animation.kind === 'dice'
-              ? i18n.t('table.diceRolling')
+              ? t('table.diceRolling')
               : state.animation.label,
         }
       : null;
@@ -78,12 +83,12 @@ export function buildTableScene(
       tile_face_style: state.preferences.tileFaceStyle,
     },
     seat_names: [
-      i18n.t('setup.names.self'),
-      i18n.t('setup.names.right'),
-      i18n.t('setup.names.across'),
-      i18n.t('setup.names.left'),
+      t('setup.names.self'),
+      t('setup.names.right'),
+      t('setup.names.across'),
+      t('setup.names.left'),
     ],
-    remaining_label: i18n.t('table.remaining'),
+    remaining_label: t('table.remaining'),
     wind_labels: winds,
     timer_label: timer.label,
     timer_fraction: timer.fraction,
@@ -99,12 +104,12 @@ export function handleEscapeKey(
   cancelGesturesRef: RefObject<(() => void) | null>,
 ): void {
   const cur = store.getSnapshot();
-  if (cur.godView !== null) {
-    store.closeGodView();
-    return;
-  }
   if (cur.modal !== null) {
     store.closeModal();
+    return;
+  }
+  if (cur.godView !== null) {
+    store.closeGodView();
     return;
   }
   if (cur.animation !== null) {
