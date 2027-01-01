@@ -1,0 +1,4 @@
+{
+  "rust_line_percent": 70,
+  "exclude_filename_regex": "/tests/|/crates/mahjong-verify/|/build\\.rs$|/\\.cargo/|/rustc/"
+}

@@ -7,16 +7,23 @@ usage() {
     echo "Usage: ./run install-skills [--yes]" >&2
     echo "       ./run remove-skills [--yes]" >&2
     echo "       ./run skills-status" >&2
+    echo "       ./run build [engine] [--debug|--release]" >&2
     echo "" >&2
     echo "Manage cross-provider installation of this repository's canonical skills/ tree." >&2
+    echo "Build the headless game engine without starting it (release by default)." >&2
     echo "" >&2
     echo "Examples:" >&2
     echo "  ./run install-skills --yes" >&2
     echo "  ./run remove-skills --yes" >&2
     echo "  ./run skills-status" >&2
+    echo "  ./run build engine --debug" >&2
 }
 
 case "${1:-}" in
+    build)
+        shift
+        exec python3 -I "$REPO_ROOT/tools/run_build.py" "$@"
+        ;;
     install-skills|remove-skills|skills-status)
         command="$1"
         shift
