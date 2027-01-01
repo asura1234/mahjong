@@ -19,9 +19,21 @@ function formatRatio(ratio: ExactRatio): string {
   return ratio.den === 1 ? String(ratio.num) : `${String(ratio.num)}/${String(ratio.den)}`;
 }
 
-function formatTransferReason(reason: Transfer['reason']): string {
+const KNOWN_OTHER_REASONS: ReadonlySet<string> = new Set([
+  'noten',
+  'bao_ting',
+  'chi_reversal',
+  'jing',
+  'liang_dao',
+]);
+
+function formatTransferReasonKey(reason: Transfer['reason']): string {
   if (typeof reason === 'string') {
     return reason;
+  }
+  const otherReason = reason['Other'];
+  if (typeof otherReason === 'string' && KNOWN_OTHER_REASONS.has(otherReason)) {
+    return otherReason;
   }
   const [key] = Object.keys(reason);
   return key ?? 'Transfer';
@@ -111,7 +123,7 @@ export function SettlementModal({ projection, onPlayAgain, onReturnHome }: Settl
 
   const seatLabel = (account: Transfer['from']): string => {
     if (account === 'DepositPool') {
-      return t('settlement.seat');
+      return t('settlement.depositPool');
     }
     return t(getSeatNameKey(account.Seat, seatCount));
   };
@@ -161,8 +173,8 @@ export function SettlementModal({ projection, onPlayAgain, onReturnHome }: Settl
               {transfers.map((tr, idx) => (
                 <li key={idx}>
                   {seatLabel(tr.from)} → {seatLabel(tr.to)} ·{' '}
-                  {t(`settlement.transferReason.${formatTransferReason(tr.reason)}`, {
-                    defaultValue: formatTransferReason(tr.reason),
+                  {t(`settlement.transferReason.${formatTransferReasonKey(tr.reason)}`, {
+                    defaultValue: t('settlement.transferReason.Other'),
                   })}{' '}
                   ({formatRatio(tr.native)} / {formatRatio(tr.beans)})
                 </li>

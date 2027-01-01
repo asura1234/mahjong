@@ -66,7 +66,7 @@ export function HomeScreen({
           data-testid="home-rules-btn"
           onClick={onOpenRules}
         >
-          {defaultPreset !== null ? presetLabel : t('home.viewRules')} · {t('home.viewRules')}
+          {defaultPreset !== null ? `${presetLabel} · ${t('home.viewRules')}` : t('home.viewRules')}
         </button>
 
         <button

@@ -18,4 +18,4 @@ export {
   type RulesModalProps,
   type SettingsModalProps,
 } from './SettingsAndRulesModals.js';
-export { TableHud, type HudCallKind, type TableHudProps } from './TableHud.js';
+export { TableHud, type TableHudProps } from './TableHud.js';

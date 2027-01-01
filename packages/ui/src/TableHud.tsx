@@ -1,17 +1,16 @@
 import { getPresetDisplayName, getTileDisplayName } from '@mahjong/i18n';
-import type {
-  Action,
-  LocaleCode,
-  PresetCatalogEntry,
-  SeatProjectionResponse,
-  Suit,
+import {
+  EXCHANGE_TILE_COUNT,
+  matchesCallKind,
+  type CallButtonKind,
+  type LocaleCode,
+  type PresetCatalogEntry,
+  type SeatProjectionResponse,
+  type Suit,
 } from '@mahjong/ui-contract';
 import { useTranslation } from 'react-i18next';
 
-import { EXCHANGE_REQUIRED_COUNT } from './constants.js';
 import { getSeatNameKey, getSeatVisualPosition } from './seat-labels.js';
-
-export type HudCallKind = 'chi' | 'pong' | 'kong' | 'win' | 'pass';
 
 export interface TableHudProps {
   readonly projection: SeatProjectionResponse;
@@ -23,7 +22,7 @@ export interface TableHudProps {
   readonly exchangeSelectedCount: number;
   readonly toastMessage: string | null;
   readonly hasAnimation: boolean;
-  readonly onCall: (kind: HudCallKind) => void;
+  readonly onCall: (kind: CallButtonKind) => void;
   readonly onDraw: () => void;
   readonly onConfirmExchange: () => void;
   readonly onChooseMissingSuit: (suit: Suit) => void;
@@ -33,27 +32,6 @@ export interface TableHudProps {
   readonly onOpenRules: () => void;
   readonly onReturnHome: () => void;
   readonly onSkipAnimation: () => void;
-}
-
-function hasLegalKind(actions: readonly Action[], kind: HudCallKind): boolean {
-  return actions.some((action) => {
-    if (kind === 'win') {
-      return action === 'Win' || action === 'FlowerWin' || action === 'OpeningWin';
-    }
-    if (kind === 'pass') {
-      return action === 'Pass';
-    }
-    if (typeof action !== 'object') {
-      return false;
-    }
-    if (kind === 'chi') {
-      return 'Chi' in action;
-    }
-    if (kind === 'pong') {
-      return 'Pong' in action;
-    }
-    return 'Kong' in action;
-  });
 }
 
 function suitLabelKey(suit: Suit): 'table.suitWan' | 'table.suitTong' | 'table.suitTiao' {
@@ -78,7 +56,11 @@ function HudTopBar(props: Pick<
   | 'onReturnHome'
 >) {
   const { t } = useTranslation();
-  const canUndo = props.projection.undo_points.length > 1;
+  const canUndo =
+    props.projection.undo_points.length > 1 ||
+    (props.projection.human_decision === null &&
+      props.projection.pending_bot_seats.length === 0 &&
+      props.projection.undo_points.length > 0);
   const presetLabel = getPresetDisplayName(
     props.projection.preset_id,
     props.projection.preset_name,
@@ -139,7 +121,7 @@ function HudPhaseBanner(props: Pick<
           type="button"
           className="mj-primary-btn"
           data-testid="exchange-confirm-btn"
-          disabled={props.exchangeSelectedCount !== EXCHANGE_REQUIRED_COUNT}
+          disabled={props.exchangeSelectedCount !== EXCHANGE_TILE_COUNT}
           onClick={props.onConfirmExchange}
         >
           {t('table.exchangeConfirm')}
@@ -186,19 +168,28 @@ function HudCallBar(props: {
   readonly locale: LocaleCode;
   readonly promptsEnabled: boolean;
   readonly seatNames: readonly string[];
-  readonly onCall: (kind: HudCallKind) => void;
+  readonly onCall: (kind: CallButtonKind) => void;
 }) {
   const { t } = useTranslation();
   const decision = props.projection.human_decision;
   const phase = props.projection.phase;
   const showCallBar =
-    decision !== null && (phase === 'discard' || phase === 'response' || phase === 'rob_kong');
+    decision !== null &&
+    (phase === 'discard' ||
+      phase === 'response' ||
+      phase === 'rob_kong' ||
+      phase === 'opening_bonus');
   if (!showCallBar) {
     return null;
   }
-  const callOrder: readonly HudCallKind[] = props.allowsChi
-    ? ['chi', 'pong', 'kong', 'win', 'pass']
-    : ['pong', 'kong', 'win', 'pass'];
+  let callOrder: readonly CallButtonKind[];
+  if (phase === 'opening_bonus') {
+    callOrder = ['win', 'pass'];
+  } else {
+    callOrder = props.allowsChi
+      ? ['chi', 'pong', 'kong', 'win', 'pass']
+      : ['pong', 'kong', 'win', 'pass'];
+  }
   const offered = decision.offered;
   const offeredText =
     offered?.kind !== null && offered?.kind !== undefined
@@ -215,7 +206,9 @@ function HudCallBar(props: {
         if (kind === 'pass' && phase === 'discard') {
           return null;
         }
-        const highlight = props.promptsEnabled && hasLegalKind(decision.legal_actions, kind);
+        const highlight =
+          props.promptsEnabled &&
+          decision.legal_actions.some((action) => matchesCallKind(action, kind));
         return (
           <button
             key={kind}

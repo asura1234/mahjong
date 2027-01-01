@@ -1,5 +1,5 @@
 import { getPresetDisplayName } from '@mahjong/i18n';
-import type { DifficultyId, PresetCatalogEntry } from '@mahjong/ui-contract';
+import type { DifficultyId, OpponentSeat, PresetCatalogEntry } from '@mahjong/ui-contract';
 import { useTranslation } from 'react-i18next';
 
 import {
@@ -7,7 +7,6 @@ import {
   OPPONENT_SEATS_4,
   SEAT_COUNT_3,
   SEAT_COUNT_4,
-  type OpponentSeat,
 } from './constants.js';
 import { resolveUiLocale } from './seat-labels.js';
 
