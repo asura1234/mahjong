@@ -1,8 +1,10 @@
-import type { Suit, TileFaceStyle, TileKind } from '@mahjong/ui-contract';
+import type { JokerSlot, Suit, TileFaceStyle, TileKind, Wind } from '@mahjong/ui-contract';
 
 import {
+  FULL_CIRCLE_RAD,
   HONOR_ART,
   MAX_RENDER_DPR,
+  SUITED_STYLE_ART,
   TILE_BLUE,
   TILE_CANVAS_H,
   TILE_CANVAS_W,
@@ -22,12 +24,27 @@ const SUIT_COLOR: Readonly<Record<Suit, string>> = {
   Tong: TILE_BLUE,
   Tiao: TILE_GREEN,
 };
-const WIND_CHAR: Readonly<Record<string, string>> = {
+const WIND_CHAR: Readonly<Record<Wind, string>> = {
   East: '東',
   South: '南',
   West: '西',
   North: '北',
 };
+
+const DAI_HOA_JOKER_SLOT = 7;
+
+function resolveJokerLabel(slot: JokerSlot): string {
+  if (slot === 'General') {
+    return '百搭';
+  }
+  if (slot === 'HonorRestricted') {
+    return '字搭';
+  }
+  if ('SuitRestricted' in slot) {
+    return `${SUIT_CHAR[slot.SuitRestricted]}搭`;
+  }
+  return slot.Specific === DAI_HOA_JOKER_SLOT ? '大花' : `搭${String(slot.Specific + 1)}`;
+}
 
 export function tileKindCacheKey(kind: TileKind): string {
   if ('Suited' in kind) {
@@ -63,7 +80,7 @@ function drawHonorOrBonusFace(ctx: CanvasRenderingContext2D, kind: TileKind): vo
   if ('Wind' in kind) {
     ctx.font = '900 50px "Kaiti SC", "STKaiti", "Songti SC", serif';
     ctx.fillStyle = TILE_INK;
-    ctx.fillText(WIND_CHAR[kind.Wind] ?? '北', TILE_CENTER_X, HONOR_ART.windY);
+    ctx.fillText(WIND_CHAR[kind.Wind], TILE_CENTER_X, HONOR_ART.windY);
     return;
   }
   if ('Dragon' in kind) {
@@ -106,27 +123,29 @@ function drawHonorOrBonusFace(ctx: CanvasRenderingContext2D, kind: TileKind): vo
     ctx.fillText(kind.Animal.slice(0, HONOR_ART.animalPrefixLen), TILE_CENTER_X, TILE_CENTER_Y);
     return;
   }
-  ctx.font = '900 32px "Kaiti SC", serif';
-  ctx.fillStyle = TILE_GOLD;
-  ctx.fillText('百搭', TILE_CENTER_X, TILE_CENTER_Y);
+  if ('Joker' in kind) {
+    ctx.font = '900 32px "Kaiti SC", serif';
+    ctx.fillStyle = TILE_GOLD;
+    ctx.fillText(resolveJokerLabel(kind.Joker), TILE_CENTER_X, TILE_CENTER_Y);
+  }
 }
 
 function drawSuitBadge(ctx: CanvasRenderingContext2D, suit: Suit, rank: number, red: boolean): void {
   ctx.beginPath();
   if (typeof ctx.roundRect === 'function') {
     ctx.roundRect(
-      HONOR_ART.badgePillX,
-      HONOR_ART.badgePillY,
-      HONOR_ART.badgePillW,
-      HONOR_ART.badgePillH,
-      HONOR_ART.badgePillR,
+      SUITED_STYLE_ART.badgePillX,
+      SUITED_STYLE_ART.badgePillY,
+      SUITED_STYLE_ART.badgePillW,
+      SUITED_STYLE_ART.badgePillH,
+      SUITED_STYLE_ART.badgePillR,
     );
   } else {
     ctx.rect(
-      HONOR_ART.badgePillX,
-      HONOR_ART.badgePillY,
-      HONOR_ART.badgePillW,
-      HONOR_ART.badgePillH,
+      SUITED_STYLE_ART.badgePillX,
+      SUITED_STYLE_ART.badgePillY,
+      SUITED_STYLE_ART.badgePillW,
+      SUITED_STYLE_ART.badgePillH,
     );
   }
   ctx.fillStyle = 'rgba(255, 251, 238, 0.94)';
@@ -138,8 +157,14 @@ function drawSuitBadge(ctx: CanvasRenderingContext2D, suit: Suit, rank: number, 
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
   ctx.font = '700 13px system-ui, sans-serif';
-  ctx.fillStyle = red ? TILE_RED : SUIT_COLOR[suit];
-  ctx.fillText(`${String(rank)}${SUIT_CHAR[suit]}`, HONOR_ART.badgeX, HONOR_ART.badgeY);
+  let badgeColor: string;
+  if (red) {
+    badgeColor = TILE_RED;
+  } else {
+    badgeColor = suit === 'Wan' ? TILE_INK : SUIT_COLOR[suit];
+  }
+  ctx.fillStyle = badgeColor;
+  ctx.fillText(`${String(rank)}${SUIT_CHAR[suit]}`, SUITED_STYLE_ART.badgeX, SUITED_STYLE_ART.badgeY);
 }
 
 function drawNumbersStyle(ctx: CanvasRenderingContext2D, kind: TileKind): void {
@@ -148,13 +173,27 @@ function drawNumbersStyle(ctx: CanvasRenderingContext2D, kind: TileKind): void {
     return;
   }
   const { suit, rank, red } = kind.Suited;
+  const isRed = red === true;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.font = '800 44px system-ui, sans-serif';
-  ctx.fillStyle = red === true ? TILE_RED : SUIT_COLOR[suit];
-  ctx.fillText(String(rank), TILE_CENTER_X, HONOR_ART.numbersRankY);
+  let rankColor: string;
+  if (isRed) {
+    rankColor = TILE_RED;
+  } else {
+    rankColor = suit === 'Wan' ? TILE_INK : SUIT_COLOR[suit];
+  }
+  ctx.fillStyle = rankColor;
+  ctx.fillText(String(rank), TILE_CENTER_X, SUITED_STYLE_ART.numbersRankY);
   ctx.font = '700 26px "PingFang SC", sans-serif';
-  ctx.fillText(SUIT_CHAR[suit], TILE_CENTER_X, HONOR_ART.numbersSuitY);
+  ctx.fillStyle = isRed ? TILE_RED : SUIT_COLOR[suit];
+  ctx.fillText(SUIT_CHAR[suit], TILE_CENTER_X, SUITED_STYLE_ART.numbersSuitY);
+  if (isRed) {
+    ctx.beginPath();
+    ctx.arc(SUITED_STYLE_ART.redDotX, SUITED_STYLE_ART.redDotY, SUITED_STYLE_ART.redDotR, 0, FULL_CIRCLE_RAD);
+    ctx.fillStyle = TILE_RED;
+    ctx.fill();
+  }
 }
 
 export function drawTileFaceVector(

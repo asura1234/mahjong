@@ -23,6 +23,7 @@ import {
   MELD_TILE_H,
   MELD_TILE_STEP_X,
   MELD_TILE_W,
+  OPP_MELD,
   OPPONENT_BACKS,
   TABLE_BG_GRADIENT,
   TILE_BACK_Y,
@@ -130,15 +131,19 @@ function drawCompass(ctx: CanvasRenderingContext2D, scene: TableRenderScene): vo
   ];
   const isThreeSeat = scene.projection.seat_count === COMPASS.seatCount3;
   const seatCount = isThreeSeat ? COMPASS.seatCount3 : COMPASS.seatCount4;
-  for (let i = 0; i < seatCount; i += 1) {
-    const posIdx = isThreeSeat && i === COMPASS.seatAcrossIdx ? DISCARD_GRID.seatLeftRel : i;
+  const humanSeat = scene.projection.human_seat;
+  const dealer = scene.projection.seat_view.dealer;
+  for (let rel = 0; rel < seatCount; rel += 1) {
+    const posIdx = isThreeSeat && rel === COMPASS.seatAcrossIdx ? DISCARD_GRID.seatLeftRel : rel;
     const pos = offsets[posIdx];
     if (pos === undefined) {
       continue;
     }
-    ctx.fillStyle = scene.projection.seat_view.turn === i ? '#ffdf80' : '#d8c89c';
+    const absSeat = (humanSeat + rel) % seatCount;
+    const windIdx = (absSeat - dealer + seatCount) % seatCount;
+    ctx.fillStyle = scene.projection.seat_view.turn === absSeat ? '#ffdf80' : '#d8c89c';
     ctx.font = '700 18px "Songti SC", serif';
-    ctx.fillText(winds[i] ?? '', cx + pos[0], cy + pos[1]);
+    ctx.fillText(winds[windIdx] ?? '', cx + pos[0], cy + pos[1]);
   }
 }
 
@@ -211,27 +216,33 @@ function drawMelds(
   layout: HitLayoutSnapshot,
   dpr: number,
 ): void {
-  const humanTable = scene.projection.seat_view.table[scene.projection.human_seat];
-  if (humanTable === undefined) {
-    return;
-  }
   const style = scene.appearance.tile_face_style;
   const backColor = scene.appearance.tile_back_color;
-  humanTable.melds.forEach((meld, idx) => {
-    const target = layout.meld_targets[idx];
-    if (target === undefined) {
-      return;
-    }
-    meld.tiles.forEach((tile, tIdx) => {
-      const tx = target.bbox.x + tIdx * MELD_TILE_STEP_X;
-      const ty = target.bbox.y;
-      if (tile === null) {
-        drawRoundedBox(ctx, tx, ty, MELD_TILE_W, MELD_TILE_H, MELD_RADIUS, backColor, '#082c23');
-      } else {
-        drawTileFaceIntoRect(ctx, cache, tile, style, dpr, tx, ty, MELD_TILE_W, MELD_TILE_H, backColor);
+  const targetsByKey = new Map(
+    layout.meld_targets.map((target) => [`${String(target.seat)}:${String(target.meld_id)}`, target]),
+  );
+
+  for (const pub of scene.projection.seat_view.table) {
+    const isHuman = pub.seat === scene.projection.human_seat;
+    const stepX = isHuman ? MELD_TILE_STEP_X : OPP_MELD.stepX;
+    const tileW = isHuman ? MELD_TILE_W : OPP_MELD.tileW;
+    const tileH = isHuman ? MELD_TILE_H : OPP_MELD.tileH;
+    for (const meld of pub.melds) {
+      const target = targetsByKey.get(`${String(pub.seat)}:${String(meld.id)}`);
+      if (target === undefined) {
+        continue;
       }
-    });
-  });
+      meld.tiles.forEach((tile, tIdx) => {
+        const tx = target.bbox.x + tIdx * stepX;
+        const ty = target.bbox.y;
+        if (tile === null) {
+          drawRoundedBox(ctx, tx, ty, tileW, tileH, MELD_RADIUS, backColor, '#082c23');
+        } else {
+          drawTileFaceIntoRect(ctx, cache, tile, style, dpr, tx, ty, tileW, tileH, backColor);
+        }
+      });
+    }
+  }
 }
 
 function drawDraggedOverlay(
@@ -271,7 +282,7 @@ function drawPlayerHand(
 
   for (let r = layout.hand_rows.length - 1; r >= 0; r -= 1) {
     for (const tile of layout.hand_rows[r] ?? []) {
-      if (preview.dragging_handle === tile.handle) {
+      if (preview.dragging_handle === tile.handle && preview.drag_point !== null) {
         draggedTile = tile;
         continue;
       }

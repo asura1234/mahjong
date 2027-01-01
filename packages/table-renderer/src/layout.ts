@@ -12,6 +12,8 @@ import {
 } from '@mahjong/ui-contract';
 
 import {
+  COMPASS,
+  DISCARD_GRID,
   DRAWN_TILE_GAP,
   GAP_HIT_END_WIDTH,
   GAP_HIT_EXTRA_HEIGHT,
@@ -28,21 +30,12 @@ import {
   MELD_ROW_Y,
   MELD_TILE_STEP_X,
   MERGE_BBOX,
+  OPP_MELD,
   PROMOTE_BBOX,
   SEAM_HEIGHT,
   SEAM_OFFSET_X,
   SEAM_OFFSET_Y,
   SEAM_WIDTH,
-  SELECTED_RAISE_PX,
-  UPPER_ROW_Y,
-} from './constants.js';
-
-export {
-  DRAWN_TILE_GAP,
-  HAND_TILE_GAP,
-  HAND_TILE_HEIGHT,
-  HAND_TILE_WIDTH,
-  LOWER_ROW_Y,
   SELECTED_RAISE_PX,
   UPPER_ROW_Y,
 } from './constants.js';
@@ -55,7 +48,7 @@ function findTileKind(
   if (found !== undefined) {
     return found.kind;
   }
-  return { Suited: { suit: 'Wan', rank: 1 } };
+  throw new Error(`Tile handle ${String(handle)} is missing from seat_view.hand`);
 }
 
 function rowWidth(length: number, hasTrailingDrawn: boolean): number {
@@ -97,11 +90,12 @@ function buildRowTargets(
     if (isDrawn && slot > 0 && hasTrailingDrawn) {
       cursorX += DRAWN_TILE_GAP;
     }
+    const gapHeight = visualRow === 1 ? HAND_TILE_HEIGHT : HAND_TILE_HEIGHT + GAP_HIT_EXTRA_HEIGHT;
     const gapBbox: Rect = {
       x: cursorX - GAP_HIT_LEFT_OFFSET,
       y: yBase,
       width: GAP_HIT_WIDTH,
-      height: HAND_TILE_HEIGHT + GAP_HIT_EXTRA_HEIGHT,
+      height: gapHeight,
     };
     gaps.push({
       row: visualRow,
@@ -135,11 +129,12 @@ function buildRowTargets(
     cursorX += HAND_TILE_WIDTH + HAND_TILE_GAP;
   }
 
+  const endGapHeight = visualRow === 1 ? HAND_TILE_HEIGHT : HAND_TILE_HEIGHT + GAP_HIT_EXTRA_HEIGHT;
   const endGapBbox: Rect = {
     x: cursorX - GAP_HIT_LEFT_OFFSET,
     y: yBase,
     width: GAP_HIT_END_WIDTH,
-    height: HAND_TILE_HEIGHT + GAP_HIT_EXTRA_HEIGHT,
+    height: endGapHeight,
   };
   gaps.push({
     row: visualRow,
@@ -152,22 +147,52 @@ function buildRowTargets(
   return { tiles, gaps };
 }
 
-function buildMeldTargets(scene: TableRenderScene): readonly HitMeldTarget[] {
+function buildSeatMeldTargets(
+  pub: TableRenderScene['projection']['seat_view']['table'][number],
+  rel: number,
+  seatCount: number,
+): readonly HitMeldTarget[] {
   const targets: HitMeldTarget[] = [];
-  const humanTable = scene.projection.seat_view.table[scene.projection.human_seat];
-  if (humanTable === undefined) {
+  if (rel === 0) {
+    let rightEdge = MELD_RIGHT_EDGE_X;
+    for (const meld of pub.melds) {
+      const width = meld.tiles.length * MELD_TILE_STEP_X + MELD_BOX_PAD_W;
+      const x = rightEdge - width;
+      targets.push({ seat: pub.seat, meld_id: meld.id, label: meld.kind, bbox: { x, y: MELD_ROW_Y, width, height: MELD_BOX_H } });
+      rightEdge = x - MELD_GAP_X;
+    }
     return targets;
   }
-  humanTable.melds.forEach((meld, idx) => {
-    const width = meld.tiles.length * MELD_TILE_STEP_X + MELD_BOX_PAD_W;
-    const x = MELD_RIGHT_EDGE_X - (idx + 1) * (width + MELD_GAP_X);
-    targets.push({
-      seat: scene.projection.human_seat,
-      meld_id: meld.id,
-      label: meld.kind,
-      bbox: { x, y: MELD_ROW_Y, width, height: MELD_BOX_H },
-    });
-  });
+  if (seatCount === COMPASS.seatCount4 && rel === DISCARD_GRID.seatAcrossRel) {
+    let cursorX = OPP_MELD.topStartX;
+    for (const meld of pub.melds) {
+      const width = meld.tiles.length * OPP_MELD.stepX + OPP_MELD.padW;
+      targets.push({ seat: pub.seat, meld_id: meld.id, label: meld.kind, bbox: { x: cursorX, y: OPP_MELD.topY, width, height: OPP_MELD.boxH } });
+      cursorX += width + OPP_MELD.gap;
+    }
+    return targets;
+  }
+  const sideX = rel === DISCARD_GRID.seatRightRel ? OPP_MELD.rightX : OPP_MELD.leftX;
+  let cursorY = OPP_MELD.sideStartY;
+  for (const meld of pub.melds) {
+    const width = meld.tiles.length * OPP_MELD.stepX + OPP_MELD.padW;
+    targets.push({ seat: pub.seat, meld_id: meld.id, label: meld.kind, bbox: { x: sideX, y: cursorY, width, height: OPP_MELD.boxH } });
+    cursorY += OPP_MELD.boxH + OPP_MELD.gap;
+  }
+  return targets;
+}
+
+function buildMeldTargets(scene: TableRenderScene): readonly HitMeldTarget[] {
+  const targets: HitMeldTarget[] = [];
+  const seatCount = scene.projection.seat_count;
+  const humanSeat = scene.projection.human_seat;
+  for (const pub of scene.projection.seat_view.table) {
+    if (pub.melds.length === 0) {
+      continue;
+    }
+    const rel = (pub.seat - humanSeat + seatCount) % seatCount;
+    targets.push(...buildSeatMeldTargets(pub, rel, seatCount));
+  }
   return targets;
 }
 
@@ -175,16 +200,29 @@ function buildOneRowSplitTargets(
   tiles: readonly HitTileTarget[],
   canvasBounds: Rect,
 ): HitGapTarget[] {
-  if (tiles.length < 2) {
+  const firstTile = tiles[0];
+  const lastTile = tiles[tiles.length - 1];
+  if (tiles.length < 2 || firstTile === undefined || lastTile === undefined) {
     return [];
   }
+  const promoteX = Math.min(PROMOTE_BBOX.x, firstTile.bbox.x);
+  const promoteRight = Math.max(
+    PROMOTE_BBOX.x + PROMOTE_BBOX.width,
+    lastTile.bbox.x + lastTile.bbox.width,
+  );
+  const promoteBbox: Rect = {
+    x: promoteX,
+    y: PROMOTE_BBOX.y,
+    width: promoteRight - promoteX,
+    height: PROMOTE_BBOX.height,
+  };
   const targets: HitGapTarget[] = [
     {
       row: 1,
       gap: 0,
       kind: 'promote_upper',
-      bbox: PROMOTE_BBOX,
-      viewport_bbox: tableRectToViewport(PROMOTE_BBOX, canvasBounds),
+      bbox: promoteBbox,
+      viewport_bbox: tableRectToViewport(promoteBbox, canvasBounds),
     },
   ];
   for (let i = 0; i < tiles.length - 1; i += 1) {
@@ -282,7 +320,7 @@ export function computeTableHitLayout(
   if (scene.timer_label !== null) {
     visibleTexts.push(scene.timer_label);
   }
-  if (scene.animation !== null) {
+  if (scene.animation !== null && !scene.reduce_motion) {
     visibleTexts.push(scene.animation.label);
   }
 

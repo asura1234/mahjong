@@ -19,7 +19,7 @@ export const HAND_TILE_HEIGHT = 94;
 export const HAND_TILE_GAP = 2;
 export const DRAWN_TILE_GAP = 22;
 export const LOWER_ROW_Y = 766;
-export const UPPER_ROW_Y = 656;
+export const UPPER_ROW_Y = 640;
 export const SELECTED_RAISE_PX = 16;
 
 export const GAP_HIT_LEFT_OFFSET = 10;
@@ -37,12 +37,26 @@ export const MELD_TILE_W = 42;
 export const MELD_TILE_H = 60;
 export const MELD_RADIUS = 5;
 
+export const OPP_MELD = {
+  tileW: 30,
+  tileH: 42,
+  stepX: 32,
+  padW: 8,
+  boxH: 46,
+  gap: 10,
+  topStartX: 980,
+  topY: 96,
+  rightX: 1240,
+  leftX: 60,
+  sideStartY: 160,
+} as const;
+
 export const PROMOTE_BBOX = { x: 240, y: UPPER_ROW_Y, width: 960, height: HAND_TILE_HEIGHT } as const;
-export const MERGE_BBOX = { x: 520, y: 748, width: 400, height: 18 } as const;
+export const MERGE_BBOX = { x: 520, y: 736, width: 400, height: 12 } as const;
 export const SEAM_OFFSET_X = 4;
-export const SEAM_OFFSET_Y = 16;
+export const SEAM_OFFSET_Y = 30;
 export const SEAM_WIDTH = 12;
-export const SEAM_HEIGHT = 14;
+export const SEAM_HEIGHT = 12;
 
 export const TILE_FACE_RADIUS = 7;
 export const TILE_SHADOW_Y = 6;
@@ -91,20 +105,20 @@ export const OPPONENT_BACKS = {
 
 export const DISCARD_GRID = {
   cols: 6,
-  tileW: 38,
-  tileH: 48,
-  bottomX: 594,
-  bottomY: 468,
-  bottomStepX: 42,
-  bottomStepY: 50,
-  rightX: 838,
-  rightY: 460,
-  rightStepX: 44,
-  rightStepY: 46,
-  topX: 804,
-  topY: 222,
-  leftX: 528,
-  leftY: 250,
+  tileW: 34,
+  tileH: 42,
+  bottomX: 613,
+  bottomY: 460,
+  bottomStepX: 36,
+  bottomStepY: 44,
+  rightX: 842,
+  rightY: 459,
+  rightStepX: 36,
+  rightStepY: 44,
+  topX: 793,
+  topY: 238,
+  leftX: 564,
+  leftY: 239,
   seatRightRel: 1,
   seatAcrossRel: 2,
   seatLeftRel: 3,
@@ -133,6 +147,10 @@ export const HONOR_ART = {
   windY: 50,
   whiteOuter: { x: 14, y: 16, w: 44, h: 64, lw: 4 },
   whiteInner: { x: 19, y: 21, w: 34, h: 54, lw: 1.5 },
+  animalPrefixLen: 3,
+} as const;
+
+export const SUITED_STYLE_ART = {
   badgeX: 6,
   badgeY: 5,
   badgePillX: 3,
@@ -142,7 +160,9 @@ export const HONOR_ART = {
   badgePillR: 4,
   numbersRankY: 36,
   numbersSuitY: 74,
-  animalPrefixLen: 3,
+  redDotX: 58,
+  redDotY: 14,
+  redDotR: 4.5,
 } as const;
 
 export const WAN_ART = {

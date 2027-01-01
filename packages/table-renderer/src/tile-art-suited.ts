@@ -152,7 +152,10 @@ function drawTiaoBird(ctx: CanvasRenderingContext2D): void {
 }
 
 export function drawWanFace(ctx: CanvasRenderingContext2D, rank: number, red: boolean): void {
-  const numeral = NUMERALS[rank - 1] ?? String(rank);
+  const numeral = NUMERALS[rank - 1];
+  if (numeral === undefined) {
+    throw new RangeError(`Invalid Wan tile rank: ${String(rank)}`);
+  }
   ctx.textAlign = 'center';
   ctx.textBaseline = 'alphabetic';
   ctx.font = '900 42px "Kaiti SC", "STKaiti", "Songti SC", serif';
@@ -168,7 +171,10 @@ export function drawTongFace(ctx: CanvasRenderingContext2D, rank: number, red: b
     drawTongOne(ctx);
     return;
   }
-  const pips = TONG_PIP_TABLE[rank] ?? TONG_PIP_TABLE[9] ?? [];
+  const pips = TONG_PIP_TABLE[rank];
+  if (pips === undefined) {
+    throw new RangeError(`Invalid Tong tile rank: ${String(rank)}`);
+  }
   for (const pip of pips) {
     drawPip(ctx, pip.x, pip.y, pip.r, resolveTone(pip.tone, red));
   }
@@ -179,7 +185,10 @@ export function drawTiaoFace(ctx: CanvasRenderingContext2D, rank: number, red: b
     drawTiaoBird(ctx);
     return;
   }
-  const sticks = TIAO_STICK_TABLE[rank] ?? TIAO_STICK_TABLE[8] ?? [];
+  const sticks = TIAO_STICK_TABLE[rank];
+  if (sticks === undefined) {
+    throw new RangeError(`Invalid Tiao tile rank: ${String(rank)}`);
+  }
   for (const stick of sticks) {
     const color = resolveTone(stick.tone, red);
     if (stick.tiltDeg !== undefined) {
