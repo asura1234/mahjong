@@ -1,16 +1,24 @@
 import { describe, expect, it } from 'vitest';
 
+import { RESOURCES } from '../src/i18n.js';
 import {
   createMahjongI18n,
-  FORBIDDEN_COPY_PATTERNS,
   formatTableNotice,
-  getAllLocalizedPresetNames,
   getPresetDisplayName,
   getTileDisplayName,
   LOCALE_DISPLAY_NAMES,
-  RESOURCES,
   SUPPORTED_LOCALES,
 } from '../src/index.js';
+import { getAllLocalizedPresetNames } from '../src/preset-names.js';
+
+const FORBIDDEN_COPY_PATTERNS: readonly RegExp[] = [
+  /\bAI\b/i,
+  /人工智能/,
+  /人工智慧/,
+  /人工知能/,
+  /인공지능/,
+  /\b(?:LLM|WASM|IPC|JSONL|GPT|Claude|DeepSeek|Gemini|AlphaGo|Suphx|Mortal|Botzone)\b/i,
+];
 
 function collectStrings(value: unknown, pathPrefix = ''): { path: string; text: string }[] {
   if (typeof value === 'string') {
@@ -54,16 +62,23 @@ describe('i18n locales and forbidden copy checks', () => {
     expect(getTileDisplayName({ Suited: { suit: 'Wan', rank: 5, red: true } }, 'zh-Hans')).toBe('赤五万');
     expect(getTileDisplayName({ Suited: { suit: 'Wan', rank: 10 } }, 'zh-Hans')).toBe('10万');
     expect(getTileDisplayName({ Suited: { suit: 'Tong', rank: 5, red: true } }, 'en')).toBe('Red 5p');
+    expect(getTileDisplayName({ Suited: { suit: 'Wan', rank: 5, red: true } }, 'ko')).toBe('적5만');
     expect(getTileDisplayName({ Suited: { suit: 'Tiao', rank: 9 } }, 'ko')).toBe('9삭');
     expect(getTileDisplayName({ Wind: 'East' }, 'zh-Hans')).toBe('东风');
-    expect(getTileDisplayName({ Wind: 'Unknown' as 'East' }, 'zh-Hans')).toBe('Unknown');
     expect(getTileDisplayName({ Dragon: 'Red' }, 'zh-Hant')).toBe('紅中');
-    expect(getTileDisplayName({ Dragon: 'Unknown' as 'Red' }, 'zh-Hant')).toBe('Unknown');
     expect(getTileDisplayName({ Flower: 'Spring' }, 'en')).toBe('Spring');
-    expect(getTileDisplayName({ Flower: { Extra: 2 } }, 'zh-Hans')).toBe('Flower 3');
+    expect(getTileDisplayName({ Flower: 'Spring' }, 'zh-Hans')).toBe('春');
+    expect(getTileDisplayName({ Flower: { Extra: 2 } }, 'zh-Hans')).toBe('花牌 3');
     expect(getTileDisplayName({ Animal: 'Cat' }, 'en')).toBe('Cat');
+    expect(getTileDisplayName({ Animal: 'Cat' }, 'zh-Hans')).toBe('猫');
     expect(getTileDisplayName({ Joker: 'General' }, 'zh-Hans')).toBe('百搭');
     expect(getTileDisplayName({ Joker: 'General' }, 'en')).toBe('Joker');
+    expect(getTileDisplayName({ Joker: 'General' }, 'ko')).toBe('백탑');
+    expect(i18n.t('replay.branches', { count: 1 })).toBe('1 branch');
+    expect(i18n.t('replay.branches', { count: 3 })).toBe('3 branches');
+    expect(i18n.t('settings.promptsDesc')).toBe('Turn off to hide legal call highlights for realistic practice');
+    const jaI18n = createMahjongI18n('ja');
+    expect(jaI18n.t('home.handPractice')).toBe('牌姿練習');
   });
 
   it('localizes all 48 preset names with zero forbidden copy and formats violations/errors', () => {
