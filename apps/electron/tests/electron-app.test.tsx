@@ -266,7 +266,20 @@ describe('apps/electron main, preload, utility worker, and renderer host', () =>
       msg: 'm',
     });
     expect(ipcRendererInvokeMock).toHaveBeenCalledTimes(3);
+    expect(ipcRendererInvokeMock).toHaveBeenNthCalledWith(1, 'mahjong:engine', 'listPresets', undefined);
+    expect(ipcRendererInvokeMock).toHaveBeenNthCalledWith(2, 'mahjong:storage', 'listGames', undefined);
+    expect(ipcRendererInvokeMock).toHaveBeenNthCalledWith(3, 'mahjong:launch-info');
     expect(ipcRendererSendMock).toHaveBeenCalledTimes(1);
+    expect(ipcRendererSendMock).toHaveBeenCalledWith(
+      'mahjong:log',
+      expect.objectContaining({
+        sessionId: 's',
+        platform: 'electron',
+        source: 'preload',
+        category: 'c',
+        msg: 'm',
+      }),
+    );
 
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'el-main-'));
     tempDirs.push(dir);
@@ -429,62 +442,113 @@ describe('apps/electron main, preload, utility worker, and renderer host', () =>
     // Malformed message ignored cleanly.
     dispatch({ data: 'bad-msg' });
 
-    expect((await sendRpc(1, 'engine', 'engineVersion')).ok).toBe(true);
-    expect((await sendRpc(2, 'engine', 'listPresets')).ok).toBe(true);
-    expect((await sendRpc(3, 'engine', 'presetSummary', 'sichuan-xuezhan')).ok).toBe(true);
-    expect((await sendRpc(4, 'engine', 'listFixtures')).ok).toBe(true);
-    expect((await sendRpc(5, 'engine', 'newGame', { preset_id: 'sichuan-xuezhan', seed: 9, human_seat: 0 })).ok).toBe(true);
-    expect((await sendRpc(6, 'engine', 'loadFixture', { fixture_id: 'manual-sorting' })).ok).toBe(true);
-    expect((await sendRpc(7, 'engine', 'seatView')).ok).toBe(true);
-    expect((await sendRpc(8, 'engine', 'godView')).ok).toBe(true);
-    expect((await sendRpc(9, 'engine', 'visibleSince', true)).ok).toBe(true);
-    expect((await sendRpc(10, 'engine', 'classifyAction', { Pong: null })).ok).toBe(true);
+    const verRes = await sendRpc(1, 'engine', 'engineVersion');
+    expect(verRes.ok).toBe(true);
+    expect(typeof verRes.result).toBe('string');
+    const presetsRes = await sendRpc(2, 'engine', 'listPresets');
+    expect(presetsRes.ok).toBe(true);
+    expect((presetsRes.result as readonly unknown[]).length).toBeGreaterThan(0);
+    const summaryRes = await sendRpc(3, 'engine', 'presetSummary', 'sichuan-xuezhan');
+    expect(summaryRes.ok).toBe(true);
+    expect((summaryRes.result as { id: string }).id).toBe('sichuan-xuezhan');
+    const fixturesRes = await sendRpc(4, 'engine', 'listFixtures');
+    expect(fixturesRes.ok).toBe(true);
+    expect((fixturesRes.result as readonly unknown[]).length).toBeGreaterThan(0);
+    const newGameRes = await sendRpc(5, 'engine', 'newGame', { preset_id: 'sichuan-xuezhan', seed: 9, human_seat: 0 });
+    expect(newGameRes.ok).toBe(true);
+    expect((newGameRes.result as { preset_id: string }).preset_id).toBe('sichuan-xuezhan');
+    const loadFixRes = await sendRpc(6, 'engine', 'loadFixture', { fixture_id: 'manual-sorting' });
+    expect(loadFixRes.ok).toBe(true);
+    expect((loadFixRes.result as { phase: string }).phase).toBe('discard');
+    const seatViewRes = await sendRpc(7, 'engine', 'seatView');
+    expect(seatViewRes.ok).toBe(true);
+    expect((seatViewRes.result as { human_seat: number }).human_seat).toBe(0);
+    const godViewRes = await sendRpc(8, 'engine', 'godView');
+    expect(godViewRes.ok).toBe(true);
+    expect((godViewRes.result as { practice_god_view_used: boolean }).practice_god_view_used).toBe(true);
+    const visRes = await sendRpc(9, 'engine', 'visibleSince', true);
+    expect(visRes.ok).toBe(true);
+    expect(Array.isArray((visRes.result as { events: unknown[] }).events)).toBe(true);
+    const classifyRes = await sendRpc(10, 'engine', 'classifyAction', { Pong: null });
+    expect(classifyRes.ok).toBe(true);
+    expect(typeof classifyRes.result).toBe('object');
+    expect(Object.keys(classifyRes.result as Record<string, unknown>).length).toBe(1);
     const viewRes = await sendRpc(11, 'engine', 'seatView');
     const firstHandle = (
       viewRes.result as { seat_view: { layout: { rows: number[][] } } }
     ).seat_view.layout.rows[0]?.[0];
-    expect(
-      (await sendRpc(12, 'engine', 'rearrange', { operation: { kind: 'move_to_upper_row', tile: firstHandle } })).ok,
-    ).toBe(true);
-    expect((await sendRpc(13, 'engine', 'expireHuman', { step_bots_after: false })).ok).toBe(true);
-    expect((await sendRpc(14, 'engine', 'stepBots', { max_steps: 1 })).ok).toBe(true);
-    expect((await sendRpc(140, 'engine', 'loadFixture', { fixture_id: 'undo-and-branching' })).ok).toBe(true);
-    expect((await sendRpc(15, 'engine', 'undo', { steps: 1 })).ok).toBe(true);
+    const rearrangeRes = await sendRpc(12, 'engine', 'rearrange', {
+      operation: { kind: 'move_to_upper_row', tile: firstHandle },
+    });
+    expect(rearrangeRes.ok).toBe(true);
+    expect((rearrangeRes.result as { view: { seat_view: { layout: { rows: number[][] } } } }).view.seat_view.layout.rows.length).toBe(2);
+    const expireRes = await sendRpc(13, 'engine', 'expireHuman', { step_bots_after: false });
+    expect(expireRes.ok).toBe(true);
+    expect((expireRes.result as { view: { game_id: string } }).view.game_id.length).toBeGreaterThan(0);
+    const stepBotsRes = await sendRpc(14, 'engine', 'stepBots', { max_steps: 1 });
+    expect(stepBotsRes.ok).toBe(true);
+    expect(Array.isArray((stepBotsRes.result as { bot_steps: unknown[] }).bot_steps)).toBe(true);
+    const undoFixRes = await sendRpc(140, 'engine', 'loadFixture', { fixture_id: 'undo-and-branching' });
+    expect(undoFixRes.ok).toBe(true);
+    const undoRes = await sendRpc(15, 'engine', 'undo', { steps: 1 });
+    expect(undoRes.ok).toBe(true);
+    expect((undoRes.result as { view: { branch: number } }).view.branch).toBeGreaterThan(0);
     const exported = await sendRpc(16, 'engine', 'exportReplay');
+    expect(exported.ok).toBe(true);
     const exp = exported.result as { meta: Record<string, unknown>; events_jsonl: string; saved_position_jsonl: string | null };
-    expect((await sendRpc(17, 'engine', 'loadReplay', { meta: exp.meta, events_jsonl: exp.events_jsonl })).ok).toBe(true);
+    expect(exp.events_jsonl.length).toBeGreaterThan(0);
+    const loadReplayRes = await sendRpc(17, 'engine', 'loadReplay', { meta: exp.meta, events_jsonl: exp.events_jsonl });
+    expect(loadReplayRes.ok).toBe(true);
+    expect((loadReplayRes.result as { branch: number }).branch).toBeGreaterThan(0);
     if (exp.saved_position_jsonl !== null) {
-      expect((await sendRpc(18, 'engine', 'loadPosition', { position_jsonl: exp.saved_position_jsonl })).ok).toBe(true);
+      const loadPosRes = await sendRpc(18, 'engine', 'loadPosition', { position_jsonl: exp.saved_position_jsonl });
+      expect(loadPosRes.ok).toBe(true);
+      expect((loadPosRes.result as { game_id: string }).game_id).toContain('-resumed');
     }
     expect((await sendRpc(190, 'engine', 'loadFixture', { fixture_id: 'manual-sorting' })).ok).toBe(true);
-    expect((await sendRpc(19, 'engine', 'submitAction', { action: { Pong: null } })).ok).toBe(true);
-    expect((await sendRpc(20, 'engine', 'noSuchEngine')).ok).toBe(false);
-    expect((await sendRpc(21, 'engine', 'dispose')).ok).toBe(true);
+    const submitRes = await sendRpc(19, 'engine', 'submitAction', { action: { Pong: null } });
+    expect(submitRes.ok).toBe(true);
+    expect((submitRes.result as { view: { phase: string } }).view.phase).toBe('discard');
+    const badEngine = await sendRpc(20, 'engine', 'noSuchEngine');
+    expect(badEngine.ok).toBe(false);
+    expect(badEngine.error?.message).toContain('noSuchEngine');
+    const disposeRes = await sendRpc(21, 'engine', 'dispose');
+    expect(disposeRes.ok).toBe(true);
 
-    // Storage RPCs.
-    expect((await sendRpc(22, 'storage', 'listGames')).ok).toBe(true);
-    expect(
-      (
-        await sendRpc(23, 'storage', 'saveGame', {
-          summary: {
-            game_id: 'u-1',
-            preset_id: 'sichuan-xuezhan',
-            preset_name: '四川血战到底',
-            status: 'in_progress',
-            updated_at: '2027-01-01T00:00:00Z',
-            branch_count: 1,
-            active_branch: 0,
-            practice_god_view_used: false,
-          },
-          meta: { game_id: 'u-1' },
-          events_jsonl: '{"seq":1}\n',
-        })
-      ).ok,
-    ).toBe(true);
-    expect((await sendRpc(24, 'storage', 'loadGame', 'u-1')).ok).toBe(true);
-    expect((await sendRpc(25, 'storage', 'rebuildIndex')).ok).toBe(true);
-    expect((await sendRpc(26, 'storage', 'deleteGame', 'u-1')).ok).toBe(true);
-    expect((await sendRpc(27, 'storage', 'noSuchStorage')).ok).toBe(false);
+    // Storage RPCs with full persistence and post-delete verification.
+    const initialList = await sendRpc(22, 'storage', 'listGames');
+    expect(initialList.ok).toBe(true);
+    expect(initialList.result).toEqual([]);
+    const saveRes = await sendRpc(23, 'storage', 'saveGame', {
+      summary: {
+        game_id: 'u-1',
+        preset_id: 'sichuan-xuezhan',
+        preset_name: '四川血战到底',
+        status: 'in_progress',
+        updated_at: '2027-01-01T00:00:00Z',
+        branch_count: 1,
+        active_branch: 0,
+        practice_god_view_used: false,
+      },
+      meta: { game_id: 'u-1' },
+      events_jsonl: '{"seq":1}\n',
+    });
+    expect(saveRes.ok).toBe(true);
+    const loadedGame = await sendRpc(24, 'storage', 'loadGame', 'u-1');
+    expect(loadedGame.ok).toBe(true);
+    expect((loadedGame.result as { summary: { game_id: string }; events_jsonl: string }).summary.game_id).toBe('u-1');
+    expect((loadedGame.result as { events_jsonl: string }).events_jsonl).toBe('{"seq":1}\n');
+    const rebuilt = await sendRpc(25, 'storage', 'rebuildIndex');
+    expect(rebuilt.ok).toBe(true);
+    expect((rebuilt.result as readonly { game_id: string }[]).map((g) => g.game_id)).toEqual(['u-1']);
+    const delRes = await sendRpc(26, 'storage', 'deleteGame', 'u-1');
+    expect(delRes.ok).toBe(true);
+    const afterDelete = await sendRpc(260, 'storage', 'loadGame', 'u-1');
+    expect(afterDelete.ok).toBe(true);
+    expect(afterDelete.result).toBeNull();
+    const badStorage = await sendRpc(27, 'storage', 'noSuchStorage');
+    expect(badStorage.ok).toBe(false);
+    expect(badStorage.error?.message).toContain('noSuchStorage');
     expect((await sendRpc(28, 'storage', 'loadGame', 123)).ok).toBe(false);
     expect((await sendRpc(29, 'storage', 'deleteGame', 'sub/escape')).ok).toBe(false);
   });
@@ -540,18 +604,34 @@ describe('apps/electron main, preload, utility worker, and renderer host', () =>
     await bundle.host.engine.undo({ steps: 1 });
     await bundle.host.engine.exportReplay();
     await bundle.host.engine.dispose();
-    expect(invokeEngine).toHaveBeenCalledTimes(19);
-    expect(invokeEngine).toHaveBeenCalledWith('presetSummary', 'sichuan-xuezhan');
-    expect(invokeEngine).toHaveBeenCalledWith('submitAction', { action: 'Pass' });
+    expect(invokeEngine.mock.calls).toEqual([
+      ['engineVersion'],
+      ['listPresets'],
+      ['presetSummary', 'sichuan-xuezhan'],
+      ['listFixtures'],
+      ['newGame', { preset_id: 'sichuan-xuezhan', seed: 1, human_seat: 0 }],
+      ['loadReplay', { meta: {}, events_jsonl: '' }],
+      ['loadPosition', { position_jsonl: '' }],
+      ['loadFixture', { fixture_id: 'manual-sorting' }],
+      ['seatView'],
+      ['godView'],
+      ['visibleSince', false],
+      ['classifyAction', { Pong: null }],
+      ['submitAction', { action: 'Pass' }],
+      ['rearrange', { operation: { kind: 'move_to_upper_row', tile: 1 } }],
+      ['expireHuman', {}],
+      ['stepBots', {}],
+      ['undo', { steps: 1 }],
+      ['exportReplay'],
+      ['dispose'],
+    ]);
 
-    expect(await bundle.host.storage.listGames()).toEqual([]);
-    await bundle.host.storage.loadGame('g1');
-    await bundle.host.storage.saveGame({
+    const savedGamePayload = {
       summary: {
         game_id: 'g1',
         preset_id: 'sichuan-xuezhan',
         preset_name: '四川血战到底',
-        status: 'in_progress',
+        status: 'in_progress' as const,
         updated_at: '2027-01-01T00:00:00Z',
         branch_count: 1,
         active_branch: 0,
@@ -559,12 +639,19 @@ describe('apps/electron main, preload, utility worker, and renderer host', () =>
       },
       meta: {},
       events_jsonl: '',
-    });
+    };
+    expect(await bundle.host.storage.listGames()).toEqual([]);
+    await bundle.host.storage.loadGame('g1');
+    await bundle.host.storage.saveGame(savedGamePayload);
     await bundle.host.storage.deleteGame('g1');
     await bundle.host.storage.rebuildIndex();
-    expect(invokeStorage).toHaveBeenCalledTimes(5);
-    expect(invokeStorage).toHaveBeenCalledWith('loadGame', 'g1');
-    expect(invokeStorage).toHaveBeenCalledWith('deleteGame', 'g1');
+    expect(invokeStorage.mock.calls).toEqual([
+      ['listGames'],
+      ['loadGame', 'g1'],
+      ['saveGame', savedGamePayload],
+      ['deleteGame', 'g1'],
+      ['rebuildIndex'],
+    ]);
 
     // Render AppRoot and mountElectronApp with #root present (no initialFixtureId).
     window.mahjongElectron = {
@@ -590,6 +677,7 @@ describe('apps/electron main, preload, utility worker, and renderer host', () =>
       directRoot.render(<AppRoot host={plainHost} getRecordedLogs={bundle.getRecordedLogs} />);
       await new Promise((r) => setTimeout(r, 15));
     });
+    expect(directDiv.querySelector('[data-testid="home-start-match-btn"]')).not.toBeNull();
     act(() => {
       directRoot.unmount();
     });

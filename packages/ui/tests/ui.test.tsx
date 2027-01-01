@@ -507,6 +507,11 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
         onStart={vi.fn()}
       />,
     );
+    const ruleBullets = singleSetup.container.querySelector('.mj-rule-bullets');
+    expect(ruleBullets).not.toBeNull();
+    expect(ruleBullets?.querySelectorAll('li')).toHaveLength(4);
+    expect(ruleBullets?.textContent).toContain('13');
+    expect(ruleBullets?.textContent).toContain('关');
     act(() => {
       getButton(singleSetup.container, 'preset-card-mcr-144').click();
       getButton(singleSetup.container, 'preset-expand-mcr-144').click();
@@ -611,6 +616,10 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
     expect(onUpdate).toHaveBeenCalledWith({ tileBackColor: '#1d806d' });
     expect(onResume).toHaveBeenCalledWith('g-done');
     expect(onSelect).toHaveBeenCalledWith({ Chi: [0, 1] });
+    const replayModals = setEl.container.querySelectorAll('[data-testid="replay-modal"]');
+    expect(replayModals).toHaveLength(2);
+    expect(replayModals[0]?.querySelector('.mj-empty-note')?.textContent).toContain('暂无');
+    expect(replayModals[1]?.querySelector('.mj-empty-note')).toBeNull();
     expect(setEl.container.querySelectorAll('[data-testid="settlement-modal"]')).toHaveLength(1);
     expect(setEl.container.querySelector('[data-testid="settlement-modal"]')?.textContent).toContain('5/2');
     const rulesModals = setEl.container.querySelectorAll('[data-testid="rules-modal"]');

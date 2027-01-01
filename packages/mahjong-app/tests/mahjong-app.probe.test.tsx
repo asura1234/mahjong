@@ -10,7 +10,7 @@ import {
   type SeatProjectionResponse,
   type SessionPhase,
 } from '@mahjong/ui-contract';
-import { act } from 'react';
+import { act, StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -628,5 +628,64 @@ describe('mahjong-app behavioral probes', () => {
       window.dispatchEvent(makePointerEvent('pointerup', { clientX: cx, clientY: 10, buttons: 0, pointerId: 1 }));
     });
     expect(qa.inspect().gesture_diagnostics.active_pointer_owners).toEqual([]);
+  });
+
+  it('skips initialFixtureId load when MahjongApp unmounts before initialize resolves', async () => {
+    const h = createHarness();
+    let resolvePresets: ((presets: readonly PresetCatalogEntry[]) => void) | null = null;
+    let loadFixtureCalls = 0;
+    const controlledHost: MahjongHostBindings = {
+      ...h.host,
+      initialFixtureId: 'sichuan-opening-setup',
+      engine: {
+        ...h.host.engine,
+        listPresets: () =>
+          new Promise((resolve) => {
+            resolvePresets = resolve;
+          }),
+        loadFixture: (req) => {
+          loadFixtureCalls += 1;
+          return h.host.engine.loadFixture(req);
+        },
+      },
+    };
+
+    await act(async () => {
+      h.root.render(<MahjongApp host={controlledHost} disableLiveTicker={true} />);
+      await Promise.resolve();
+    });
+    await h.cleanup();
+
+    await act(async () => {
+      resolvePresets?.([DEFAULT_PRESET]);
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(loadFixtureCalls).toBe(0);
+  });
+
+  it('loads initialFixtureId only once when mounted inside React StrictMode', async () => {
+    const h = createHarness();
+    let loadFixtureCalls = 0;
+    const controlledHost: MahjongHostBindings = {
+      ...h.host,
+      initialFixtureId: 'sichuan-opening-setup',
+      engine: {
+        ...h.host.engine,
+        loadFixture: (req) => {
+          loadFixtureCalls += 1;
+          return h.host.engine.loadFixture(req);
+        },
+      },
+    };
+
+    await act(async () => {
+      h.root.render(
+        <StrictMode>
+          <MahjongApp host={controlledHost} disableLiveTicker={true} />
+        </StrictMode>,
+      );
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(loadFixtureCalls).toBe(1);
   });
 });

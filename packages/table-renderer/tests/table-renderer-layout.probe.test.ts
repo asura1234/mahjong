@@ -1,6 +1,7 @@
 import { createTableGestureController, type GestureCommand } from '@mahjong/table-gestures';
 import {
   hitTestGap,
+  LOGICAL_STAGE_WIDTH,
   type PublicSeat,
   type SeatProjectionResponse,
   type TableRenderScene,
@@ -511,5 +512,79 @@ describe('table-renderer layout and rendering behavioral probes', () => {
 
     expect(hitTestGap(layout, { x: firstCenterX, y: promoteY })?.kind).toBe('promote_upper');
     expect(hitTestGap(layout, { x: lastCenterX, y: promoteY })?.kind).toBe('promote_upper');
+  });
+
+  it('keeps across opponent melds within stage width for a Kong plus three melds', () => {
+    const wan1: TileKind = { Suited: { suit: 'Wan', rank: 1 } };
+    const tong2: TileKind = { Suited: { suit: 'Tong', rank: 2 } };
+    const tiao5: TileKind = { Suited: { suit: 'Tiao', rank: 5 } };
+    const scene = makeScene(
+      makeProjection({
+        table: [
+          makePublicSeat(0),
+          makePublicSeat(1),
+          makePublicSeat(2, {
+            concealed_count: 1,
+            melds: [
+              { id: 1, kind: 'OpenKong', tiles: [wan1, wan1, wan1, wan1], from: 1 },
+              { id: 2, kind: 'Pong', tiles: [tong2, tong2, tong2], from: 1 },
+              { id: 3, kind: 'Pong', tiles: [tiao5, tiao5, tiao5], from: 3 },
+              { id: 4, kind: 'Chi', tiles: [wan1, tong2, tiao5], from: 1 },
+            ],
+          }),
+          makePublicSeat(3),
+        ],
+      }),
+    );
+
+    const layout = computeTableHitLayout(scene, EMPTY_PREVIEW, BOUNDS, 1, 1);
+    const rec = createRecordingCanvas2dContext();
+    drawTableFrame(rec.ctx, NOOP_TILE_CACHE, scene, layout, EMPTY_PREVIEW, 1);
+
+    const acrossTargets = layout.meld_targets.filter((m) => m.seat === 2);
+    expect(acrossTargets).toHaveLength(4);
+    const maxRight = Math.max(...acrossTargets.map((m) => m.bbox.x + m.bbox.width));
+    expect(maxRight).toBeLessThanOrEqual(LOGICAL_STAGE_WIDTH);
+
+    const drawnMeldFaces = rec.boxes.filter((b) => b.fillStyle === '#fff9e8' && b.y === 96);
+    expect(drawnMeldFaces).toHaveLength(13);
+    const maxTileRight = Math.max(...drawnMeldFaces.map((b) => b.x + b.w));
+    expect(maxTileRight).toBeLessThanOrEqual(LOGICAL_STAGE_WIDTH);
+  });
+
+  it('keeps across opponent melds within stage width for a five-meld 16-tile hand', () => {
+    const tong2: TileKind = { Suited: { suit: 'Tong', rank: 2 } };
+    const scene = makeScene(
+      makeProjection({
+        table: [
+          makePublicSeat(0),
+          makePublicSeat(1),
+          makePublicSeat(2, {
+            concealed_count: 1,
+            melds: [1, 2, 3, 4, 5].map((id) => ({
+              id,
+              kind: 'Pong' as const,
+              tiles: [tong2, tong2, tong2],
+              from: 1,
+            })),
+          }),
+          makePublicSeat(3),
+        ],
+      }),
+    );
+
+    const layout = computeTableHitLayout(scene, EMPTY_PREVIEW, BOUNDS, 1, 2);
+    const rec = createRecordingCanvas2dContext();
+    drawTableFrame(rec.ctx, NOOP_TILE_CACHE, scene, layout, EMPTY_PREVIEW, 1);
+
+    const acrossTargets = layout.meld_targets.filter((m) => m.seat === 2);
+    expect(acrossTargets).toHaveLength(5);
+    const maxRight = Math.max(...acrossTargets.map((m) => m.bbox.x + m.bbox.width));
+    expect(maxRight).toBeLessThanOrEqual(LOGICAL_STAGE_WIDTH);
+
+    const drawnMeldFaces = rec.boxes.filter((b) => b.fillStyle === '#fff9e8' && b.y === 96);
+    expect(drawnMeldFaces).toHaveLength(15);
+    const maxTileRight = Math.max(...drawnMeldFaces.map((b) => b.x + b.w));
+    expect(maxTileRight).toBeLessThanOrEqual(LOGICAL_STAGE_WIDTH);
   });
 });

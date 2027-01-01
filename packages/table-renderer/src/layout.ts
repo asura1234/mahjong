@@ -164,11 +164,12 @@ function buildSeatMeldTargets(
     return targets;
   }
   if (seatCount === COMPASS.seatCount4 && rel === DISCARD_GRID.seatAcrossRel) {
-    let cursorX = OPP_MELD.topStartX;
+    let rightEdge = MELD_RIGHT_EDGE_X;
     for (const meld of pub.melds) {
       const width = meld.tiles.length * OPP_MELD.stepX + OPP_MELD.padW;
-      targets.push({ seat: pub.seat, meld_id: meld.id, label: meld.kind, bbox: { x: cursorX, y: OPP_MELD.topY, width, height: OPP_MELD.boxH } });
-      cursorX += width + OPP_MELD.gap;
+      const x = rightEdge - width;
+      targets.push({ seat: pub.seat, meld_id: meld.id, label: meld.kind, bbox: { x, y: OPP_MELD.topY, width, height: OPP_MELD.boxH } });
+      rightEdge = x - OPP_MELD.gap;
     }
     return targets;
   }

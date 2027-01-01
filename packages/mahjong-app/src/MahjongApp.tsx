@@ -50,12 +50,16 @@ function useAppHostEffects(
   disableLiveTicker: boolean,
 ): void {
   useEffect(() => {
+    let cancelled = false;
     void store.initialize().then(() => {
-      if (host.initialFixtureId !== undefined) {
+      if (!cancelled && host.initialFixtureId !== undefined) {
         return store.loadFixture(host.initialFixtureId, host.initialSeed);
       }
       return undefined;
     });
+    return () => {
+      cancelled = true;
+    };
   }, [host, store]);
 
   useEffect(() => {
