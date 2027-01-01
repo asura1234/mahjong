@@ -1,9 +1,15 @@
 commit_style = "conventional"
 
 [worktree]
+disk_estimate_gib = 12
+prepare = [
+  {cwd = ".", argv = ["./run", "setup"]},
+]
 smoke = [
   {cwd = ".", argv = ["cargo", "build", "--locked"]},
   {cwd = ".", argv = ["cargo", "test", "--locked", "--lib"]},
-  {cwd = ".", argv = ["python3", "-m", "unittest", "discover", "-s", "tools/tests", "-p", "*_test.py"]},
-  {cwd = ".", argv = ["python3", "-m", "unittest", "discover", "-s", "skills/pr/scripts/tests", "-p", "*_test.py"]},
+  {cwd = ".", argv = ["pnpm", "exec", "tsc", "--noEmit"]},
+  {cwd = ".", argv = ["pnpm", "exec", "vitest", "run", "--config", "vitest.coverage.config.ts"]},
+  {cwd = ".", argv = ["./test", "unit", "--python-only"]},
 ]
+private_paths = ["temp/sessions"]

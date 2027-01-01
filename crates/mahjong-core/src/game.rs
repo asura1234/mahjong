@@ -20,7 +20,7 @@ use mahjong_types::{
     ProjectionScope, PublicFact, Recovery, ResolvedRuleset, RevealedTile, Ruling, SeatCursor,
     SeatDelta, SeatId, SeatMap, SeatRestrictions, SeatScoringContext, SeatSnapshot, SeatTileId,
     SeatView, SettlementReason, ShuffleSeed, SortPlan, StartingSeat, TileCounts, TileInventorySpec,
-    TileKind, TileRef, Transition, VisibleDiscard, VisibleEvent, VisibleLayout, VisibleMovement,
+    TileKind, Transition, VisibleDiscard, VisibleEvent, VisibleLayout, VisibleMovement,
     VisibleSlot,
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -798,6 +798,11 @@ impl Game {
                     Phase::Discard if self.s.expired => return Err(EngineError::DuplicateReply),
                     Phase::Discard => Action::EndTurn,
                     Phase::DiscardClaims | Phase::RobKong | Phase::Setup => Action::Pass,
+                    Phase::Draw
+                        if matches!(self.s.replacement, Some(Replacement::Candidates { .. })) =>
+                    {
+                        Action::Pass
+                    }
                     Phase::Draw | Phase::Settlement => return Err(EngineError::InvalidArgument),
                 };
                 (key, a, true)
@@ -940,41 +945,8 @@ impl Game {
         retained: Option<SeatTileId>,
     ) -> ResultOf<()> {
         let plan = self.sorting.get(p).copied().unwrap_or(SortPlan::Manual);
-        if plan == SortPlan::Manual {
-            return Ok(());
-        }
-        let seat = self.seat(p);
-        let refs = seat
-            .hand
-            .iter()
-            .map(|&(_, handle, kind)| TileRef { handle, kind })
-            .collect::<Vec<_>>();
-        if let Some(h) = retained {
-            if plan != SortPlan::OpeningOnly && !self.s.edited {
-                if let Some(edit) =
-                    arrangement::insert_retained_draw(&mut seat.layout.clone(), &refs, h)
-                {
-                    self.edit(p, edit, EditOrigin::Automatic)?;
-                }
-            }
-        } else {
-            let target = arrangement::sort_opening(&refs);
-            if seat.layout.rows.len() > 1 {
-                self.edit(p, LayoutEdit::Merge, EditOrigin::Automatic)?;
-            }
-            for (i, tile) in target.rows.into_iter().flatten().enumerate() {
-                if self.seat(p).layout.rows[0][i] != tile {
-                    self.edit(
-                        p,
-                        LayoutEdit::Move {
-                            tile,
-                            row: 0,
-                            gap: arrangement::layout_index(i),
-                        },
-                        EditOrigin::Automatic,
-                    )?;
-                }
-            }
+        for edit in arrangement::plan_auto_sort_edits(plan, self.s.edited, self.seat(p), retained) {
+            self.edit(p, edit, EditOrigin::Automatic)?;
         }
         Ok(())
     }
@@ -1263,10 +1235,12 @@ impl Game {
                     for tile in tiles {
                         self.add_tile(p, tile, false);
                     }
-                    if p == self.dealer && self.seat(p).drawn.is_none() {
-                        self.seat_mut(p).drawn = self.seat(p).hand.last().map(|t| t.1);
-                    }
                     self.sort_hand_automatic(p, None)?;
+                    if let Some(edit) =
+                        arrangement::plan_pin_drawn_trailing(p == self.dealer, self.seat_mut(p))
+                    {
+                        self.edit(p, edit, EditOrigin::Automatic)?;
+                    }
                 }
                 self.s.opening = Opening::Missing;
             }

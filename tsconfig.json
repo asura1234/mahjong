@@ -1,7 +1,24 @@
 {
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
-    "types": ["node"]
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@mahjong/ui-contract": ["./packages/ui-contract/src/index.ts"],
+      "@mahjong/i18n": ["./packages/i18n/src/index.ts"],
+      "@mahjong/engine-bridge": ["./packages/engine-bridge/src/index.ts"],
+      "@mahjong/engine-bridge/host": ["./packages/engine-bridge/src/host/index.ts"],
+      "@mahjong/game-storage": ["./packages/game-storage/src/index.ts"],
+      "@mahjong/game-storage/host": ["./packages/game-storage/src/host/index.ts"],
+      "@mahjong/game-store": ["./packages/game-store/src/index.ts"],
+      "@mahjong/table-renderer": ["./packages/table-renderer/src/index.ts"],
+      "@mahjong/table-gestures": ["./packages/table-gestures/src/index.ts"],
+      "@mahjong/ui": ["./packages/ui/src/index.ts"],
+      "@mahjong/mahjong-app": ["./packages/mahjong-app/src/index.ts"],
+      "@mahjong/qa-harness": ["./packages/qa-harness/src/index.ts"]
+    }
   },
   "include": [
     "vitest.coverage.config.ts",
@@ -22,6 +39,7 @@
     "temp",
     "tmp",
     "coverage",
-    "target"
+    "target",
+    "packages/engine-bridge/wasm"
   ]
 }

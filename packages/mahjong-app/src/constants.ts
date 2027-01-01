@@ -1,0 +1,6 @@
+export const MS_PER_SECOND = 1000;
+export const RESPONSE_TIMER_BASE_MS = 3000;
+export const DISCARD_TIMER_BASE_MS = 60_000;
+export const RESPONSE_URGENT_SECONDS = 2;
+export const DISCARD_URGENT_SECONDS = 5;
+export const LIVE_TICKER_INTERVAL_MS = 250;

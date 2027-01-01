@@ -54,7 +54,7 @@ Run `python3 "$SKILL_DIR/scripts/worktree_remove.py" --repo "<main_worktree>" --
 IF nonzero
   STOP removal; return the helper's refusal and next steps verbatim.
   Finish only authorized non-destructive cleanup, report the final result, and hand closeout to the orchestrator.
-IF warning
+IF warning or NOTE (e.g. Bus unreachable warning or active ./run session note)
   Retain it in the final report; continue the existing checks below.
 
 ========== CHECK FOR UNSAVED WORK ==========
@@ -102,9 +102,8 @@ IF any of dirty_super, in_progress, unpushed_super, dirty_subs, moved_subs, unpu
 ========== RESCUE CLAUDE MEMORY ==========
 
 -- Claude Code keys auto-memory by ABSOLUTE project path (~/.claude/projects/<slug>/memory/, slug =
---   abs path with every "/" → "-"). worktree-new symlinks the worktree's memory dir to the main
---   repo's, so normally there is nothing to rescue. But a worktree created BEFORE that linking
---   existed holds a REAL memory dir that would be silently orphaned once this worktree is gone.
+--   abs path with every "/" → "-"). worktree-new never copies or touches provider memory stores,
+--   so any real memory dir created in this worktree would be silently orphaned once the worktree is gone.
 -- (Codex needs nothing: ~/.codex/memories is a single global store.)
 
 main_slug = <main_worktree> abs path with every "/" replaced by "-"
@@ -130,7 +129,9 @@ ELSE
 IF nonzero
   STOP; return a launch-directory refusal verbatim and hand closeout to the orchestrator.
   For a Git unsaved-work rejection, go back to CHECK FOR UNSAVED WORK; never retry with force automatically.
--- This also removes .git/worktrees/<name>/ and the ignored target/ inside the worktree.
+-- This also stops any live `./run` QA sessions inside `<worktree_path>/temp/sessions/`
+-- and removes .git/worktrees/<name>/ along with ignored Rust (`target/`), TypeScript
+-- (`node_modules/`, `apps/*/dist/`, `packages/engine-bridge/wasm/`), and `temp/sessions/` artifacts.
 
 `git -C <main_worktree> worktree prune`
 

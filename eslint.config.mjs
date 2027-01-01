@@ -97,6 +97,7 @@ export default tseslint.config(
     ignores: [
       "node_modules/**",
       "dist/**",
+      "**/dist/**",
       "out/**",
       "release/**",
       "temp/**",
@@ -108,6 +109,9 @@ export default tseslint.config(
       "skills/**",
       "tools/**",
       "scripts/**",
+      "apps/*/scripts/**",
+      "packages/*/scripts/**",
+      "packages/engine-bridge/wasm/**",
       "design/**",
       "**/*.d.ts",
     ],

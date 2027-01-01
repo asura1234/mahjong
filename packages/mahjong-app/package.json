@@ -1,0 +1,29 @@
+{
+  "name": "@mahjong/mahjong-app",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "default": "./src/index.ts"
+    }
+  },
+  "dependencies": {
+    "@mahjong/engine-bridge": "workspace:*",
+    "@mahjong/game-storage": "workspace:*",
+    "@mahjong/game-store": "workspace:*",
+    "@mahjong/i18n": "workspace:*",
+    "@mahjong/table-gestures": "workspace:*",
+    "@mahjong/table-renderer": "workspace:*",
+    "@mahjong/ui": "workspace:*",
+    "@mahjong/ui-contract": "workspace:*",
+    "react": "^19.1.0",
+    "react-i18next": "^15.5.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "react-dom": "^19.1.0"
+  }
+}

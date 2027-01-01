@@ -1,0 +1,17 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "rootDir": "../..",
+    "declaration": false,
+    "sourceMap": true
+  },
+  "include": [
+    "src/main/**/*.ts",
+    "src/preload/**/*.ts",
+    "src/utility/**/*.ts",
+    "../../packages/ui-contract/src/**/*.ts",
+    "../../packages/engine-bridge/src/**/*.ts",
+    "../../packages/game-storage/src/**/*.ts"
+  ]
+}

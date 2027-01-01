@@ -33,6 +33,7 @@ call this same scanner to refresh it before consuming policy or recipes.
 
 IF the repo needs an explicit recipe
   Use the documented .mahjong/repo.toml override for a build plus a headless run/test.
+  When the repository provides `./run setup`, delegate multi-toolchain (Rust + TypeScript + WASM + Electron/Playwright verification) provisioning to `./run setup` in `worktree.prepare` and verify both Rust and TypeScript in `worktree.smoke`.
   Commit repository configuration before provisioning; do not fabricate a GUI target.
 
 Set caller-required build environment (for example the authorized CARGO_TARGET_DIR).

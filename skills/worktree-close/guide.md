@@ -27,8 +27,12 @@ reachable response with malformed roster data or another command error blocks
 removal. A clean roster is a current snapshot, not a reservation: coordinate
 closeout so nobody launches a new agent in the target while it is being removed.
 
-`--check` performs a non-destructive preflight. Without `--check`, the helper
-refreshes the roster and invokes Git only after the guards pass. `--force` only
-forwards the previously authorized Git flag; it never overrides the guard. Exit
-zero means the requested check or removal succeeded; nonzero means stop. Keep
-warnings and refusals visible in the closeout report.
+`--check` performs a non-destructive preflight and also inspects `<worktree>/temp/sessions/`
+for active `./run` QA sessions, emitting a `NOTE:` line on stderr when live daemon or Electron
+processes will be stopped before removal. Without `--check`, the helper refreshes the roster,
+validates Git worktree preconditions (registered, unlocked, and clean unless `--force` was
+authorized), stops any live `./run` daemon and `app_pid` processes inside the target worktree's
+own non-symlinked `temp/sessions/` directory, and invokes Git only after every guard passes.
+`--force` only forwards the previously authorized Git flag; it never overrides the launch-directory
+guard. Exit zero means the requested check or removal succeeded; nonzero means stop. Keep
+warnings, notes, and refusals visible in the closeout report.
