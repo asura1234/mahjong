@@ -106,11 +106,19 @@ export function ReplayModal({ savedGames, onResume, onClose }: ReplayModalProps)
 
 export interface SettlementModalProps {
   readonly projection: SeatProjectionResponse;
+  readonly canUndo?: boolean;
+  readonly onUndo?: () => void;
   readonly onPlayAgain: () => void;
   readonly onReturnHome: () => void;
 }
 
-export function SettlementModal({ projection, onPlayAgain, onReturnHome }: SettlementModalProps) {
+export function SettlementModal({
+  projection,
+  canUndo,
+  onUndo,
+  onPlayAgain,
+  onReturnHome,
+}: SettlementModalProps) {
   const { t } = useTranslation();
   const result = projection.result;
   if (result === null) {
@@ -183,6 +191,16 @@ export function SettlementModal({ projection, onPlayAgain, onReturnHome }: Settl
           </div>
         ) : null}
         <footer className="mj-modal-footer">
+          {canUndo === true && onUndo !== undefined ? (
+            <button
+              type="button"
+              className="mj-secondary-btn"
+              data-testid="settlement-undo-btn"
+              onClick={onUndo}
+            >
+              {t('table.undo')}
+            </button>
+          ) : null}
           <button
             type="button"
             className="mj-primary-btn"

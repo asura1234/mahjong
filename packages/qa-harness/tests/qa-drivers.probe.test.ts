@@ -9,8 +9,9 @@ import {
   runActionCommand,
   runNavigateCommand,
   runSetupCommand,
+  runUndoCommand,
 } from '../src/driver-actions.js';
-import { findInsertGap, inspectPage } from '../src/driver-inspect.js';
+import { captureScreenshot, findInsertGap, inspectPage } from '../src/driver-inspect.js';
 import {
   runSettingCommand,
   runViewModeCommand,
@@ -442,5 +443,93 @@ describe('qa-harness action, inspect, and session-ops driver contracts', () => {
     expect(res.before?.screen).toBe('home');
     expect(screen).toBe('setup');
     expect(res.after?.screen).toBe('setup');
+  });
+
+  it('captureScreenshot writes CDP PNG bytes directly on Electron sessions without page.screenshot', async () => {
+    const session: SessionRecord = { ...makeSession(), target: 'electron', dpr: 2 };
+    const samplePng = Buffer.from('89504e470d0a1a0a0000000d', 'hex');
+    const cdpSend = vi.fn((method: string) =>
+      method === 'Page.captureScreenshot'
+        ? Promise.resolve({ data: samplePng.toString('base64') })
+        : Promise.resolve({}),
+    );
+    const pageScreenshot = vi.fn(() => Promise.resolve(Buffer.alloc(0)));
+    const page = {
+      screenshot: pageScreenshot,
+      context: () => ({
+        newCDPSession: () => Promise.resolve({ send: cdpSend }),
+      }),
+    } as unknown as Page;
+
+    const outPath = path.join(session.profile_dir, 'cdp-shot.png');
+    const artifacts = await captureScreenshot(page, session, outPath);
+    expect(artifacts.screenshot).toBe(outPath);
+    expect(pageScreenshot).not.toHaveBeenCalled();
+    expect(fs.readFileSync(outPath).equals(samplePng)).toBe(true);
+    expect(cdpSend).toHaveBeenCalledWith('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+  });
+
+  it('runUndoCommand clicks settlement-undo-btn when settlement modal is open and fast-rejects when absent', async () => {
+    const session = makeSession();
+    let modalKind: string | null = 'settlement';
+    let phase: string | null = 'finished';
+    const clicked: string[] = [];
+    const page = {
+      evaluate: vi.fn(() =>
+        Promise.resolve(
+          makeRawInspect({
+            screen: 'table',
+            phase,
+            modal_kind: modalKind,
+          }),
+        ),
+      ),
+      waitForTimeout: vi.fn(() => Promise.resolve()),
+      locator: vi.fn((selector: string) => {
+        const present = selector === '[data-testid="settlement-undo-btn"]' && modalKind === 'settlement';
+        const loc = {
+          first: () => loc,
+          count: vi.fn(() => Promise.resolve(present ? 1 : 0)),
+          isDisabled: vi.fn(() => Promise.resolve(false)),
+          click: vi.fn(() => {
+            clicked.push(selector);
+            modalKind = null;
+            phase = 'discard';
+            return Promise.resolve();
+          }),
+        };
+        return loc;
+      }),
+    } as unknown as Page;
+
+    const okRes = await runUndoCommand(page, session);
+    expect(okRes.status).toBe('ok');
+    expect(clicked).toEqual(['[data-testid="settlement-undo-btn"]']);
+    expect(okRes.after?.modal_kind).toBeNull();
+    expect(okRes.after?.phase).toBe('discard');
+
+    // When settlement modal is open without a settlement-undo-btn, reject cleanly without hanging.
+    const missingBtnPage = {
+      evaluate: vi.fn(() =>
+        Promise.resolve(makeRawInspect({ screen: 'table', phase: 'finished', modal_kind: 'settlement' })),
+      ),
+      waitForTimeout: vi.fn(() => Promise.resolve()),
+      locator: vi.fn(() => {
+        const loc = {
+          first: () => loc,
+          count: vi.fn(() => Promise.resolve(0)),
+          isDisabled: vi.fn(() => Promise.resolve(false)),
+          click: vi.fn(() => Promise.reject(new Error('Should not click missing button'))),
+        };
+        return loc;
+      }),
+    } as unknown as Page;
+    const rejRes = await runUndoCommand(missingBtnPage, session);
+    expect(rejRes.status).toBe('rejected');
   });
 });

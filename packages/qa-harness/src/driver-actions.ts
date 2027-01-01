@@ -262,8 +262,12 @@ export async function runSetupCommand(
 
 export async function runUndoCommand(page: Page, session: SessionRecord): Promise<QaCommandResponse> {
   const before = await inspectPage(page, session);
-  const btn = page.locator('[data-testid="hud-undo-btn"]');
-  if ((await btn.count()) === 0 || (await btn.isDisabled())) {
+  const selector =
+    before.modal_kind === 'settlement'
+      ? '[data-testid="settlement-undo-btn"]'
+      : '[data-testid="hud-undo-btn"]';
+  const btn = page.locator(selector).first();
+  if ((await btn.count()) === 0 || (typeof btn.isDisabled === 'function' && (await btn.isDisabled()))) {
     return {
       status: 'rejected',
       command_dispatched: 'undo',

@@ -159,6 +159,8 @@ function ActiveModalDialog({
       return state.projection !== null ? (
         <SettlementModal
           projection={state.projection}
+          canUndo={state.projection.undo_points.length > 0}
+          onUndo={() => void store.undo(1)}
           onPlayAgain={() => void store.startMatch()}
           onReturnHome={store.returnHome}
         />

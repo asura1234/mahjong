@@ -688,4 +688,44 @@ describe('mahjong-app behavioral probes', () => {
     });
     expect(loadFixtureCalls).toBe(1);
   });
+
+  it('exposes settlement-undo-btn in SettlementModal and dispatches store.undo(1)', async () => {
+    const h = createHarness();
+    const settled = {
+      ...makeProjection('finished', 2, 0),
+      result: {
+        final_scores: [
+          [0, 12],
+          [1, -4],
+          [2, -4],
+          [3, -4],
+        ] as readonly (readonly [number, number])[],
+        net_beans: [[0, { num: 12, den: 1 }]] as readonly (readonly [number, { readonly num: number; readonly den: number }])[],
+        hands_played: 1,
+        abandoned: false,
+      },
+    };
+    const undoSpy = vi.fn(() => h.host.engine.undo({ steps: 1 }));
+    const settledHost: MahjongHostBindings = {
+      ...h.host,
+      initialFixtureId: 'sichuan-multi-win-settlement',
+      engine: {
+        ...h.host.engine,
+        loadFixture: () => Promise.resolve(settled),
+        undo: undoSpy,
+      },
+    };
+
+    await act(async () => {
+      h.root.render(<MahjongApp host={settledHost} disableLiveTicker={true} />);
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    const undoBtn = h.container.querySelector<HTMLButtonElement>('[data-testid="settlement-undo-btn"]');
+    expect(undoBtn).not.toBeNull();
+    await act(async () => {
+      undoBtn?.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(undoSpy).toHaveBeenCalledTimes(1);
+  });
 });

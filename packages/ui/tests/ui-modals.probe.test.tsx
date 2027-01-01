@@ -231,4 +231,35 @@ describe('SettlementModal transfer breakdown probes', () => {
     expect(breakdownText).not.toContain('PostWinFlip');
     expect(breakdownText).toContain('流局罚分');
   });
+
+  it('renders localized Undo button in SettlementModal footer only when canUndo and onUndo are provided', () => {
+    const projection = makeSettledProjection([]);
+    const onUndo = vi.fn();
+
+    const withUndo = renderWithLocale(
+      <SettlementModal
+        projection={projection}
+        canUndo={true}
+        onUndo={onUndo}
+        onPlayAgain={vi.fn()}
+        onReturnHome={vi.fn()}
+      />,
+      'en',
+    );
+    const undoBtn = withUndo.container.querySelector<HTMLButtonElement>('[data-testid="settlement-undo-btn"]');
+    expect(undoBtn).not.toBeNull();
+    expect(undoBtn?.textContent).toBe('Undo');
+    act(() => {
+      undoBtn?.click();
+    });
+    expect(onUndo).toHaveBeenCalledTimes(1);
+    withUndo.unmount();
+
+    const withoutUndo = renderWithLocale(
+      <SettlementModal projection={projection} onPlayAgain={vi.fn()} onReturnHome={vi.fn()} />,
+      'zh-Hans',
+    );
+    expect(withoutUndo.container.querySelector('[data-testid="settlement-undo-btn"]')).toBeNull();
+    withoutUndo.unmount();
+  });
 });
