@@ -83,17 +83,18 @@ pub(crate) fn describe_visible_movement(
     before: &HandLayout,
     edit: &LayoutEdit,
 ) -> Option<VisibleMovement> {
-    before.apply(*edit)?;
+    let next = before.apply(*edit)?;
     match *edit {
-        LayoutEdit::Move { tile, row, gap } => {
+        LayoutEdit::Move { tile, .. } => {
             let (from_row, from_slot) = before.find_tile(tile)?;
+            let (to_row, to_slot) = next.find_tile(tile)?;
             Some(VisibleMovement {
                 seat,
                 kind: MovementKind::Move,
                 from_row: Some(layout_index(from_row)),
                 from_slot: Some(layout_index(from_slot)),
-                to_row: Some(row),
-                to_slot: Some(gap),
+                to_row: Some(layout_index(to_row)),
+                to_slot: Some(layout_index(to_slot)),
             })
         }
         LayoutEdit::Split { after } => {
@@ -355,32 +356,83 @@ fn find_insertion_slot(
         .map_or((0, 0), |(i, row)| (i, row.len()))
 }
 
-/// Pin `drawn` to the trailing slot of the lower row (`rows.last_mut()`) while preserving
-/// every other tile's relative order.
-pub(crate) fn pin_drawn_trailing(is_dealer: bool, seat: &mut mahjong_types::SeatSnapshot) {
+/// Plan automatic sorting edits for `seat` according to `plan` without mutating `seat`.
+pub(crate) fn plan_auto_sort_edits(
+    plan: mahjong_types::SortPlan,
+    edited: bool,
+    seat: &mahjong_types::SeatSnapshot,
+    retained: Option<SeatTileId>,
+) -> Vec<LayoutEdit> {
+    if plan == mahjong_types::SortPlan::Manual {
+        return Vec::new();
+    }
+    let refs: Vec<TileRef> = seat
+        .hand
+        .iter()
+        .map(|&(_, handle, kind)| TileRef { handle, kind })
+        .collect();
+    if let Some(h) = retained {
+        if plan != mahjong_types::SortPlan::OpeningOnly && !edited {
+            return insert_retained_draw(&mut seat.layout.clone(), &refs, h)
+                .into_iter()
+                .collect();
+        }
+        return Vec::new();
+    }
+    let mut edits = Vec::new();
+    let mut layout = seat.layout.clone();
+    let target = sort_opening(&refs);
+    if layout.rows.len() > 1 {
+        if let Some(next) = layout.apply(LayoutEdit::Merge) {
+            layout = next;
+            edits.push(LayoutEdit::Merge);
+        }
+    }
+    for (i, tile) in target.rows.into_iter().flatten().enumerate() {
+        if layout.rows.first().and_then(|r| r.get(i)) != Some(&tile) {
+            let mv = LayoutEdit::Move {
+                tile,
+                row: 0,
+                gap: layout_index(i),
+            };
+            if let Some(next) = layout.apply(mv) {
+                layout = next;
+                edits.push(mv);
+            }
+        }
+    }
+    edits
+}
+
+/// Initialize dealer's `drawn` handle if absent and plan a [`LayoutEdit::Move`] placing `drawn`
+/// at the trailing slot of the lower row (`rows.last()`), returning `None` when already trailing.
+///
+/// The caller must commit any returned edit through `Game::edit` so validation, `layout_revision`,
+/// and `EventKind::Arranged` stay synchronized.
+pub(crate) fn plan_pin_drawn_trailing(
+    is_dealer: bool,
+    seat: &mut mahjong_types::SeatSnapshot,
+) -> Option<LayoutEdit> {
     if is_dealer && seat.drawn.is_none() {
         seat.drawn = seat.hand.last().map(|t| t.1);
     }
-    let Some(target) = seat.drawn else {
-        return;
-    };
-    let mut found = false;
-    for row in &mut seat.layout.rows {
-        let before = row.len();
-        row.retain(|&h| h != target);
-        if row.len() != before {
-            found = true;
-        }
+    let target = seat.drawn?;
+    let (from_row, from_slot) = seat.layout.find_tile(target)?;
+    let last_row = seat.layout.rows.len().checked_sub(1)?;
+    let last_len = seat.layout.rows.get(last_row)?.len();
+    if from_row == last_row && from_slot + 1 == last_len {
+        return None;
     }
-    if !found {
-        return;
-    }
-    seat.layout.rows.retain(|r| !r.is_empty());
-    if let Some(last) = seat.layout.rows.last_mut() {
-        last.push(target);
+    let gap = if from_row == last_row {
+        last_len.checked_sub(1)?
     } else {
-        seat.layout.rows.push(vec![target]);
-    }
+        last_len
+    };
+    Some(LayoutEdit::Move {
+        tile: target,
+        row: layout_index(last_row),
+        gap: layout_index(gap),
+    })
 }
 
 #[cfg(test)]
