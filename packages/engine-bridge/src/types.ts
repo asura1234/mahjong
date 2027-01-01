@@ -57,8 +57,8 @@ export class EngineBridgeError extends Error {
   public readonly code: string;
   public readonly blockReason: unknown;
 
-  public constructor(wire: WireError) {
-    super(wire.message);
+  public constructor(wire: WireError, options?: ErrorOptions) {
+    super(wire.message, options);
     this.name = 'EngineBridgeError';
     this.code = wire.code;
     this.blockReason = wire.block_reason;
@@ -69,6 +69,7 @@ export function parseBridgeError(error: unknown): EngineBridgeError {
   if (error instanceof EngineBridgeError) {
     return error;
   }
+  const errorOptions: ErrorOptions = { cause: error };
   let raw: string;
   if (typeof error === 'string') {
     raw = error;
@@ -92,12 +93,12 @@ export function parseBridgeError(error: unknown): EngineBridgeError {
         message: parsed.message,
         block_reason: 'block_reason' in parsed ? parsed.block_reason : undefined,
       };
-      return new EngineBridgeError(wire);
+      return new EngineBridgeError(wire, errorOptions);
     }
   } catch {
-    return new EngineBridgeError({ code: 'engine_error', message: raw });
+    return new EngineBridgeError({ code: 'engine_error', message: raw }, errorOptions);
   }
-  return new EngineBridgeError({ code: 'engine_error', message: raw });
+  return new EngineBridgeError({ code: 'engine_error', message: raw }, errorOptions);
 }
 
 function parseRawJson(raw: string): unknown {

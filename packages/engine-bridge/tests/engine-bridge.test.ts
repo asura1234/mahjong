@@ -9,9 +9,9 @@ import {
   attachWorkerEngineHost,
   createWebWorkerEngineBridge,
   EngineBridgeError,
-  parseBridgeError,
   type MessagePortLike,
 } from '../src/index.js';
+import { parseBridgeError } from '../src/types.js';
 import { createNodeWasmEngineBridge, loadNodeWasmModule } from '../src/host/index.js';
 
 function createLinkedPorts(): readonly [MessagePortLike, MessagePortLike] {
@@ -61,7 +61,10 @@ describe('engine-bridge Node WASM and Worker RPC', () => {
     expect(parsed.code).toBe('unknown_preset');
     expect(parseBridgeError(parsed)).toBe(parsed);
     expect(parseBridgeError('plain text failure').code).toBe('engine_error');
-    expect(parseBridgeError(new Error('js error')).message).toBe('js error');
+    const jsErr = new Error('js error');
+    const wrappedJsErr = parseBridgeError(jsErr);
+    expect(wrappedJsErr.message).toBe('js error');
+    expect(wrappedJsErr.cause).toBe(jsErr);
     expect(parseBridgeError(404).message).toBe('404');
     expect(parseBridgeError('{"other":true}').code).toBe('engine_error');
 
@@ -85,7 +88,7 @@ describe('engine-bridge Node WASM and Worker RPC', () => {
     const fixtures = await nodeBridge.listFixtures();
     expect(fixtures).toHaveLength(11);
 
-    await expect(nodeBridge.seatView()).rejects.toThrow();
+    await expect(nodeBridge.seatView()).rejects.toMatchObject({ code: 'no_active_session' });
 
     const loaded = await nodeBridge.loadFixture({ fixture_id: 'manual-sorting' });
     expect(loaded.phase).toBe('discard');
@@ -94,7 +97,7 @@ describe('engine-bridge Node WASM and Worker RPC', () => {
     const delta = await nodeBridge.visibleSince(true);
     expect(delta.events.length).toBeGreaterThan(0);
     const ruling = await nodeBridge.classifyAction({ Pong: null });
-    expect(typeof ruling).toBe('object');
+    expect(ruling).toMatchObject({ Punishable: { code: 'wrong_pong' } });
 
     const exported = await nodeBridge.exportReplay();
     const reloaded = await nodeBridge.loadReplay({
@@ -153,26 +156,47 @@ describe('engine-bridge Node WASM and Worker RPC', () => {
       operation: { kind: 'move_to_upper_row', tile: tile0 },
     });
     expect(rearranged.view.seat_view.layout.rows).toHaveLength(2);
-    await rpcBridge.expireHuman({ step_bots_after: false });
+    const expired = await rpcBridge.expireHuman({ step_bots_after: false });
+    expect(expired.view.phase).toBe('discard');
+    expect(expired.visible_delta.events.length).toBeGreaterThan(0);
 
     await rpcBridge.loadFixture({ fixture_id: 'undo-and-branching' });
     const undone = await rpcBridge.undo({ steps: 1 });
     expect(undone.view.branch).toBe(1);
-    await rpcBridge.stepBots({ max_steps: 1 });
+    const stepped = await rpcBridge.stepBots({ max_steps: 1 });
+    expect(stepped.view.branch).toBe(1);
+    expect(stepped.view.game_id).toBe(undone.view.game_id);
     expect((await rpcBridge.seatView()).branch).toBe(1);
-    expect(typeof (await rpcBridge.classifyAction({ Pong: null }))).toBe('object');
+    expect(await rpcBridge.classifyAction({ Pong: null })).toEqual({ Impossible: 'WrongPhase' });
     expect((await rpcBridge.visibleSince(true)).events.length).toBeGreaterThan(0);
     expect((await rpcBridge.godView()).seats).toHaveLength(4);
-    // Ignore unrelated messages and stale response IDs cleanly.
+    // Ignore unrelated messages and stale response IDs without emitting spurious replies.
+    const clientReceived: unknown[] = [];
+    clientPort.addEventListener('message', (event) => {
+      clientReceived.push(event.data);
+    });
     hostPort.postMessage('not-a-response');
     hostPort.postMessage({ id: 99999, ok: true, result: null });
     clientPort.postMessage('not-a-request');
+    await Promise.resolve();
+    expect(clientReceived).toEqual(['not-a-response', { id: 99999, ok: true, result: null }]);
     const rep = await rpcBridge.exportReplay();
-    await rpcBridge.loadReplay({ meta: rep.meta, events_jsonl: rep.events_jsonl });
-    if (rep.saved_position_jsonl !== null) {
-      await rpcBridge.loadPosition({ position_jsonl: rep.saved_position_jsonl });
-    }
-    await expect(rpcBridge.presetSummary('bad-id')).rejects.toThrow();
+    const replayedRpc = await rpcBridge.loadReplay({
+      meta: rep.meta,
+      events_jsonl: rep.events_jsonl,
+    });
+    expect(replayedRpc.game_id).toBe(undone.view.game_id);
+    expect(replayedRpc.branch).toBe(1);
+    expect(rep.saved_position_jsonl).not.toBeNull();
+    const positionedRpc = await rpcBridge.loadPosition({
+      position_jsonl: rep.saved_position_jsonl ?? '',
+      new_game_id: 'rpc-pos-test',
+    });
+    expect(positionedRpc.game_id).toBe('rpc-pos-test');
+    expect(positionedRpc.phase).toBe(replayedRpc.phase);
+    await expect(rpcBridge.presetSummary('bad-id')).rejects.toMatchObject({
+      code: 'unknown_preset',
+    });
     await rpcBridge.dispose();
     detach();
   });

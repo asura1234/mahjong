@@ -58,16 +58,26 @@ function isWorkerRequest(value: unknown): value is WorkerRequest {
     'id' in value &&
     typeof value.id === 'number' &&
     'method' in value &&
-    typeof value.method === 'string'
+    typeof value.method === 'string' &&
+    Object.hasOwn(WORKER_DISPATCH, value.method)
   );
 }
 
 export function createWebWorkerEngineBridge(
   port: MessagePortLike,
-  logger: LoggerPort,
+  _logger: LoggerPort,
 ): EngineBridge {
   let nextRequestId = 0;
+  let disposed = false;
   const pending = new Map<number, PendingCall>();
+
+  const rejectAllPending = (err: EngineBridgeError): void => {
+    const entries = [...pending.values()];
+    pending.clear();
+    for (const call of entries) {
+      call.reject(err);
+    }
+  };
 
   const onMessage = (event: { readonly data: unknown }): void => {
     if (!isWorkerResponse(event.data)) {
@@ -91,21 +101,28 @@ export function createWebWorkerEngineBridge(
     method: M,
     payload: WorkerPayloadMap[M],
   ): Promise<R> => {
+    if (disposed) {
+      return Promise.reject(
+        new EngineBridgeError({
+          code: 'bridge_disposed',
+          message: 'Web worker engine bridge has been disposed',
+        }),
+      );
+    }
     nextRequestId += 1;
     const id = nextRequestId;
     return new Promise<R>((resolve, reject) => {
       pending.set(id, {
         resolve: (value) => { resolve(value as R); },
-        reject: (err) => {
-          logger.warn('engine-worker-client', `RPC failed: ${method}`, {
-            code: err.code,
-            message: err.message,
-          });
-          reject(err);
-        },
+        reject,
       });
       const request: WorkerRequest<M> = { id, method, payload };
-      port.postMessage(request);
+      try {
+        port.postMessage(request);
+      } catch (error: unknown) {
+        pending.delete(id);
+        reject(parseBridgeError(error));
+      }
     });
   };
 
@@ -137,9 +154,23 @@ export function createWebWorkerEngineBridge(
     undo: (req: UndoRequest) => invoke<'undo', StepResult>('undo', req),
     exportReplay: () => invoke<'exportReplay', ExportReplayResponse>('exportReplay', undefined),
     dispose: async () => {
-      await invoke<'dispose', undefined>('dispose', undefined);
-      port.removeEventListener?.('message', onMessage);
-      port.terminate?.();
+      if (disposed) {
+        return;
+      }
+      const disposeCall = invoke<'dispose', undefined>('dispose', undefined);
+      disposed = true;
+      try {
+        await disposeCall;
+      } finally {
+        port.removeEventListener?.('message', onMessage);
+        port.terminate?.();
+        rejectAllPending(
+          new EngineBridgeError({
+            code: 'bridge_disposed',
+            message: 'Web worker engine bridge was disposed',
+          }),
+        );
+      }
     },
   };
 }
@@ -169,7 +200,7 @@ const WORKER_DISPATCH: Readonly<
 };
 
 function dispatchToBridge(bridge: EngineBridge, req: WorkerRequest): Promise<unknown> {
-  return WORKER_DISPATCH[req.method](bridge, req.payload);
+  return Promise.resolve().then(() => WORKER_DISPATCH[req.method](bridge, req.payload));
 }
 
 export function attachWorkerEngineHost(
