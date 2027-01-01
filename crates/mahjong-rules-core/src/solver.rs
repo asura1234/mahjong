@@ -1,6 +1,10 @@
 //! Structural hand analysis. The winning tile is separate except in matches_pattern.
 use crate::expand_inventory;
-use mahjong_types::*;
+use mahjong_types::{
+    DeclarationKind, Dragon, HandPattern, JokerSlot, Meld, MeldKind, ResolvedRuleset, Suit,
+    TileCounts, TileInventorySpec, TileKind, WildcardConfig, WildcardConstraint, WinInput,
+    WinSource, Wind,
+};
 use std::collections::BTreeSet;
 mod distance;
 pub use distance::{shanten, shanten_with_wildcards};
@@ -137,20 +141,22 @@ pub fn count_roots(tiles: &[TileKind], melds: &[Meld]) -> u8 {
     TileCounts::from_tiles(full(tiles, melds))
         .iter()
         .filter(|(_, n)| *n == 4)
-        .count() as u8
+        .count()
+        .to_le_bytes()[0]
 }
 pub fn has_yaojiu(tiles: &[TileKind], melds: &[Meld]) -> bool {
     full(tiles, melds).iter().any(|t| t.is_terminal_or_honor())
 }
 pub(crate) fn roles(d: &Decomposition, tile: TileKind, locked: usize) -> Vec<WaitRole> {
-    use WaitRole::*;
+    use WaitRole::{ClosedWait, EdgeWait, OpenWait, Other, PairWait, SingleWait};
     let tile = tile.base_kind();
     let mut roles = vec![];
     for set in d.sets.iter().skip(locked) {
         match *set {
-            SetGroup::Sequence(start) if start.suit() == tile.suit() && tile.is_suited() => {
-                let s = start.rank().unwrap();
-                match tile.rank().unwrap().checked_sub(s) {
+            SetGroup::Sequence(TileKind::Suited { suit, rank: s, .. })
+                if tile.suit() == Some(suit) =>
+            {
+                match tile.rank().and_then(|rank| rank.checked_sub(s)) {
                     Some(1) => roles.push(ClosedWait),
                     Some(2) if s == 1 => roles.push(EdgeWait),
                     Some(0) if s == 7 => roles.push(EdgeWait),
@@ -159,7 +165,7 @@ pub(crate) fn roles(d: &Decomposition, tile: TileKind, locked: usize) -> Vec<Wai
                 }
             }
             SetGroup::Triplet(t) if t == tile => roles.push(PairWait),
-            _ => {}
+            SetGroup::Sequence(_) | SetGroup::Triplet(_) | SetGroup::Kong(_) => {}
         }
     }
     if d.pair == Some(tile) || matches!(d.pattern, HandPattern::SevenPairs { .. }) {
@@ -184,12 +190,15 @@ fn index(t: TileKind) -> Option<usize> {
         } => Some(9 * suit as usize + rank as usize - 1),
         TileKind::Wind(w) => Some(27 + w as usize),
         TileKind::Dragon(d) => Some(31 + d as usize),
-        _ => None,
+        TileKind::Suited { .. }
+        | TileKind::Flower(_)
+        | TileKind::Animal(_)
+        | TileKind::Joker(_) => None,
     }
 }
 fn face(i: usize) -> TileKind {
     match i {
-        0..27 => TileKind::suited(Suit::ALL[i / 9], (i % 9 + 1) as u8),
+        0..27 => TileKind::suited(Suit::ALL[i / 9], u8::try_from(i % 9 + 1).unwrap_or(1)),
         27..31 => TileKind::Wind(Wind::ALL[i - 27]),
         _ => TileKind::Dragon(Dragon::ALL[i - 31]),
     }
@@ -211,7 +220,9 @@ struct Wild {
 }
 impl Wild {
     fn permits(self, i: usize, pair: bool) -> bool {
-        use WildcardConstraint::*;
+        use WildcardConstraint::{
+            AnyPlayable, ExcludeBonus, HonorOnly, RestrictedSuit, SetsOnly, SuitedOnly,
+        };
         match self.rule {
             SetsOnly => !pair,
             AnyPlayable | ExcludeBonus => true,
@@ -230,6 +241,12 @@ struct Bag {
     n: Counts,
     wild: Vec<Wild>,
 }
+impl Bag {
+    fn wildcard_count(&self) -> u8 {
+        self.wild.len().to_le_bytes()[0]
+    }
+}
+
 fn wild_config(
     t: TileKind,
     configs: &[WildcardConfig],
@@ -306,7 +323,13 @@ fn declared(melds: &[Meld], fly: bool) -> Option<Vec<SetGroup>> {
                 {
                     Some(SetGroup::Kong(t))
                 }
-                _ => None,
+                MeldKind::Chi
+                | MeldKind::Pong
+                | MeldKind::OpenKong
+                | MeldKind::ConcealedKong
+                | MeldKind::AddedKong
+                | MeldKind::SpecialSingleKong
+                | MeldKind::BonusExpose => None,
             }
         })
         .collect()
@@ -338,7 +361,13 @@ fn called_fly(m: &Meld) -> Vec<SetGroup> {
             })
             .map(|start| SetGroup::Sequence(TileKind::suited(Suit::Tong, start)))
             .collect(),
-        _ => vec![],
+        MeldKind::Chi
+        | MeldKind::Pong
+        | MeldKind::OpenKong
+        | MeldKind::ConcealedKong
+        | MeldKind::AddedKong
+        | MeldKind::SpecialSingleKong
+        | MeldKind::BonusExpose => vec![],
     }
 }
 
@@ -346,19 +375,20 @@ fn fly_calls(melds: &[Meld]) -> Option<impl Iterator<Item = (Vec<Meld>, u8)> + '
     let idx = melds
         .iter()
         .position(|m| ordinary(m) && m.tiles.contains(&TileKind::Joker(JokerSlot::General)))?;
-    let count = melds[idx].tiles.iter().filter(|v| v.is_joker()).count() as u8;
-    Some(called_fly(&melds[idx]).into_iter().map(move |g| {
+    let count = melds[idx].tiles.iter().filter(|v| v.is_joker()).count();
+    Some(called_fly(&melds[idx]).into_iter().filter_map(move |g| {
+        // Only three-tile calls with at least one natural reach this point.
+        let jokers = u8::try_from(count).ok()?;
         let mut expanded = melds.to_owned();
         expanded[idx].tiles = match g {
             SetGroup::Triplet(t) => vec![t; 3],
-            SetGroup::Sequence(t) => vec![
-                t,
-                t.next_in_cycle().unwrap(),
-                t.next_in_cycle().unwrap().next_in_cycle().unwrap(),
-            ],
-            SetGroup::Kong(_) => unreachable!("Fly calls are pongs or runs"),
+            SetGroup::Sequence(t) => {
+                let next = t.next_in_cycle()?;
+                vec![t, next, next.next_in_cycle()?]
+            }
+            SetGroup::Kong(_) => return None,
         };
-        (expanded, count)
+        Some((expanded, jokers))
     }))
 }
 
@@ -548,16 +578,20 @@ struct Hand<'a> {
     locked: Vec<SetGroup>,
     fly: bool,
 }
+
 impl Hand<'_> {
     fn solutions(&self, p: &HandPattern) -> Vec<Decomposition> {
-        use HandPattern::*;
+        use HandPattern::{
+            AllHonors, AllOf, AnyOf, Custom, FlowerHand, Not, SetsAndPair, SevenPairs,
+            ThirteenOrphans,
+        };
         let b = &self.bag;
         let n = self.tiles.len();
         let mut d = Decomposition {
             pattern: p.clone(),
             pair: None,
             sets: self.locked.clone(),
-            wildcards_used: b.wild.len() as u8,
+            wildcards_used: b.wildcard_count(),
             locked: self.locked.len(),
             represented_tiles: None,
         };
@@ -637,104 +671,124 @@ impl Hand<'_> {
                         .flat_map(|m| &m.tiles)
                         .all(|t| t.is_honor())
             }
-            AnyOf(ps) => return ps.iter().flat_map(|p| self.solutions(p)).collect(),
+            AnyOf(ps) => return ps.iter().flat_map(|part| self.solutions(part)).collect(),
             AllOf(ps) => return self.conjunction(ps, d),
             Not(inner) => self.solutions(inner).is_empty(),
-            Custom(id) => match id.as_str() {
-                "san_jin_dao" => b.wild.len() >= 3,
-                "si_hong_zhong" => copies(self.tiles, TileKind::Dragon(Dragon::Red)) == 4,
-                "shi_san_lan" => {
-                    let mut counts = b.n;
-                    closed && n == 14 && separated(&counts) && place_separated(&mut counts, &b.wild)
-                }
-                "zi_shun" if n + self.locked.len() * 3 == 14 => return self.honor_runs(p),
-                "qi_dui" | "long_qi_dui" | "qing_qi_dui" | "qing_long_qi_dui" => {
-                    return self
-                        .solutions(&SevenPairs {
-                            allow_duplicates: true,
-                        })
-                        .into_iter()
-                        .filter(|d| {
-                            d.represented_tiles.as_ref().is_some_and(|v| {
-                                (!id.as_str().contains("long") || count_roots(v, &[]) > 0)
-                                    && (!id.as_str().starts_with("qing") || is_flush_clean(v, &[]))
-                            })
-                        })
-                        .collect()
-                }
-                "shi_san_yao" | "kokushi" => !self.solutions(&ThirteenOrphans).is_empty(),
-                "qing_yi_se" | "hun_yi_se" => {
-                    let mixed = id.as_str() == "hun_yi_se";
-                    let mut fixed = full(&[], self.melds);
-                    fixed.extend((0..34).filter(|&i| b.n[i] > 0).map(face));
-                    if b.wild.is_empty() {
-                        return if flush(&fixed, &[], mixed) {
-                            vec![d]
-                        } else {
-                            vec![]
-                        };
-                    }
-                    Suit::ALL.into_iter().any(|s| {
-                        let suit = |i: usize| i / 9 == s as usize;
-                        let mut has_suit = fixed.iter().any(|t| t.suit() == Some(s));
-                        let mut honors = fixed.iter().any(|t| t.is_honor());
-                        if fixed.iter().any(|t| t.is_suited() && t.suit() != Some(s))
-                            || (honors && !mixed)
-                        {
-                            return false;
-                        }
-                        // Track whether each category can still be supplied by distinct wilds.
-                        let mut flexible = 0;
-                        for &w in &b.wild {
-                            match (
-                                (0..27).any(|i| suit(i) && w.permits(i, false)),
-                                mixed && (27..34).any(|i| w.permits(i, false)),
-                            ) {
-                                (false, false) => return false,
-                                (true, true) => flexible += 1,
-                                (true, false) => has_suit = true,
-                                (false, true) => honors = true,
-                            }
-                        }
-                        flexible >= i32::from(!has_suit) + i32::from(mixed && !honors)
+            Custom(id) => return self.custom_solutions(id.as_str(), p, d),
+        };
+        if ok {
+            vec![d]
+        } else {
+            vec![]
+        }
+    }
+
+    fn custom_solutions(
+        &self,
+        name: &str,
+        pattern: &HandPattern,
+        d: Decomposition,
+    ) -> Vec<Decomposition> {
+        use HandPattern::{SetsAndPair, SevenPairs, ThirteenOrphans};
+        let b = &self.bag;
+        let n = self.tiles.len();
+        let closed = self.locked.is_empty();
+        let ok = match name {
+            "san_jin_dao" => b.wild.len() >= 3,
+            "si_hong_zhong" => copies(self.tiles, TileKind::Dragon(Dragon::Red)) == 4,
+            "shi_san_lan" => {
+                let mut counts = b.n;
+                closed && n == 14 && separated(&counts) && place_separated(&mut counts, &b.wild)
+            }
+            "zi_shun" if n + self.locked.len() * 3 == 14 => return self.honor_runs(pattern),
+            "qi_dui" | "long_qi_dui" | "qing_qi_dui" | "qing_long_qi_dui" => {
+                return self
+                    .solutions(&SevenPairs {
+                        allow_duplicates: true,
                     })
-                }
-                "jiang_jiang_hu" => {
-                    let jiang = |t: TileKind| matches!(t.rank(), Some(2 | 5 | 8));
-                    (0..34).all(|i| b.n[i] == 0 || jiang(face(i)))
-                        && full(&[], self.melds).into_iter().all(jiang)
-                        && b.wild
-                            .iter()
-                            .all(|w| (0..27).any(|i| jiang(face(i)) && w.permits(i, false)))
-                }
-                "yao_jiu" => has_yaojiu(self.tiles, self.melds),
-                "gen" => count_roots(self.tiles, self.melds) > 0,
-                "peng_peng_hu" | "dui_dui_hu" | "toitoi" | "qing_dui" | "jin_gou_diao" => {
-                    let mut s = standard(4);
-                    if let SetsAndPair {
-                        forbid_sequences, ..
-                    } = &mut s
-                    {
-                        *forbid_sequences = true
-                    }
-                    return self
-                        .solutions(&s)
-                        .into_iter()
-                        .filter(|d| match id.as_str() {
-                            "qing_dui" => d.represented().is_some_and(|v| is_flush_clean(&v, &[])),
-                            "jin_gou_diao" => self.locked.len() == 4,
-                            _ => true,
+                    .into_iter()
+                    .filter(|solution| {
+                        solution.represented_tiles.as_ref().is_some_and(|v| {
+                            (!name.contains("long") || count_roots(v, &[]) > 0)
+                                && (!name.starts_with("qing") || is_flush_clean(v, &[]))
                         })
-                        .collect();
+                    })
+                    .collect()
+            }
+            "shi_san_yao" | "kokushi" => !self.solutions(&ThirteenOrphans).is_empty(),
+            "qing_yi_se" | "hun_yi_se" => {
+                let mixed = name == "hun_yi_se";
+                let mut fixed = full(&[], self.melds);
+                fixed.extend((0..34).filter(|&i| b.n[i] > 0).map(face));
+                if b.wild.is_empty() {
+                    return if flush(&fixed, &[], mixed) {
+                        vec![d]
+                    } else {
+                        vec![]
+                    };
                 }
-                name @ ("qi_xing_bu_kao"
-                | "quan_bu_kao"
-                | "zu_he_long"
-                | "greater_honors_and_knitted_tiles"
-                | "lesser_honors_and_knitted_tiles"
-                | "knitted_straight") => return self.knitted(name, &d),
-                _ => false,
-            },
+                Suit::ALL.into_iter().any(|s| {
+                    let suit = |i: usize| i / 9 == s as usize;
+                    let mut has_suit = fixed.iter().any(|t| t.suit() == Some(s));
+                    let mut honors = fixed.iter().any(|t| t.is_honor());
+                    if fixed.iter().any(|t| t.is_suited() && t.suit() != Some(s))
+                        || (honors && !mixed)
+                    {
+                        return false;
+                    }
+                    // Track whether each category can still be supplied by distinct wilds.
+                    let mut flexible = 0;
+                    for &w in &b.wild {
+                        match (
+                            (0..27).any(|i| suit(i) && w.permits(i, false)),
+                            mixed && (27..34).any(|i| w.permits(i, false)),
+                        ) {
+                            (false, false) => return false,
+                            (true, true) => flexible += 1,
+                            (true, false) => has_suit = true,
+                            (false, true) => honors = true,
+                        }
+                    }
+                    flexible >= i32::from(!has_suit) + i32::from(mixed && !honors)
+                })
+            }
+            "jiang_jiang_hu" => {
+                let jiang = |t: TileKind| matches!(t.rank(), Some(2 | 5 | 8));
+                (0..34).all(|i| b.n[i] == 0 || jiang(face(i)))
+                    && full(&[], self.melds).into_iter().all(jiang)
+                    && b.wild
+                        .iter()
+                        .all(|w| (0..27).any(|i| jiang(face(i)) && w.permits(i, false)))
+            }
+            "yao_jiu" => has_yaojiu(self.tiles, self.melds),
+            "gen" => count_roots(self.tiles, self.melds) > 0,
+            "peng_peng_hu" | "dui_dui_hu" | "toitoi" | "qing_dui" | "jin_gou_diao" => {
+                let mut s = standard(4);
+                if let SetsAndPair {
+                    forbid_sequences, ..
+                } = &mut s
+                {
+                    *forbid_sequences = true
+                }
+                return self
+                    .solutions(&s)
+                    .into_iter()
+                    .filter(|solution| match name {
+                        "qing_dui" => solution
+                            .represented()
+                            .is_some_and(|v| is_flush_clean(&v, &[])),
+                        "jin_gou_diao" => self.locked.len() == 4,
+                        _ => true,
+                    })
+                    .collect();
+            }
+            name @ ("qi_xing_bu_kao"
+            | "quan_bu_kao"
+            | "zu_he_long"
+            | "greater_honors_and_knitted_tiles"
+            | "lesser_honors_and_knitted_tiles"
+            | "knitted_straight") => return self.knitted(name, &d),
+            _ => false,
         };
         if ok {
             vec![d]
@@ -745,9 +799,12 @@ impl Hand<'_> {
     // A conjunction needs one source of groups. An alternative can supply
     // those groups only if every branch requires them. In particular, don't
     // bind a nested property conjunction's jokers before choosing the groups.
-    fn structural_candidates(&self, p: &HandPattern) -> Option<Vec<Decomposition>> {
-        use HandPattern::*;
-        match p {
+    fn structural_candidates(&self, pattern: &HandPattern) -> Option<Vec<Decomposition>> {
+        use HandPattern::{
+            AllHonors, AllOf, AnyOf, Custom, FlowerHand, Not, SetsAndPair, SevenPairs,
+            ThirteenOrphans,
+        };
+        match pattern {
             AllOf(ps) => ps.iter().find_map(|p| self.structural_candidates(p)),
             AnyOf(ps) => {
                 let mut candidates = vec![];
@@ -762,21 +819,32 @@ impl Hand<'_> {
             Custom(id) if !self.bag.wild.is_empty() && matches!(id.as_str(), "yao_jiu" | "gen") => {
                 None
             }
-            _ => {
-                let ds = self.solutions(p);
+            SetsAndPair { .. }
+            | SevenPairs { .. }
+            | ThirteenOrphans
+            | AllHonors
+            | FlowerHand { .. }
+            | Custom(_) => {
+                let ds = self.solutions(pattern);
                 ds.iter().all(|d| d.represented().is_some()).then_some(ds)
             }
         }
     }
 
-    fn may_yield_structure(&self, p: &HandPattern) -> bool {
-        match p {
+    fn may_yield_structure(&self, pattern: &HandPattern) -> bool {
+        match pattern {
             HandPattern::AnyOf(ps) | HandPattern::AllOf(ps) => {
                 ps.iter().any(|p| self.may_yield_structure(p))
             }
             // structural_candidates defers negations and wildcard properties.
-            _ => self
-                .structural_candidates(p)
+            HandPattern::SetsAndPair { .. }
+            | HandPattern::SevenPairs { .. }
+            | HandPattern::ThirteenOrphans
+            | HandPattern::AllHonors
+            | HandPattern::FlowerHand { .. }
+            | HandPattern::Not(_)
+            | HandPattern::Custom(_) => self
+                .structural_candidates(pattern)
                 .is_some_and(|ds| !ds.is_empty()),
         }
     }
@@ -832,7 +900,9 @@ impl Hand<'_> {
             return self.bind_properties(flat, &self.bag, d);
         };
         candidates.retain(|candidate| {
-            let mut tiles = candidate.represented().expect("complete interpretation");
+            let Some(mut tiles) = candidate.represented() else {
+                return false;
+            };
             for t in self
                 .melds
                 .iter()
@@ -844,9 +914,12 @@ impl Hand<'_> {
                 };
                 tiles.swap_remove(i);
             }
+            let Some(bag) = bag(&tiles, &[], &[]) else {
+                return false;
+            };
             let h = Hand {
                 tiles: &tiles,
-                bag: bag(&tiles, &[], &[]).expect("represented faces"),
+                bag,
                 locked: self.locked.clone(),
                 ..*self
             };
@@ -919,15 +992,20 @@ impl Hand<'_> {
                     locked: self.locked.clone(),
                     ..*self
                 };
+                let Ok(sets) = u8::try_from((h.tiles.len() - 2) / 3 + h.locked.len()) else {
+                    return;
+                };
                 for mut d in h
-                    .solutions(&standard(((h.tiles.len() - 2) / 3 + h.locked.len()) as u8))
+                    .solutions(&standard(sets))
                     .into_iter()
                     .chain(h.honor_runs(p))
                 {
-                    let mut faces = d.represented().expect("complete groups");
+                    let Some(mut faces) = d.represented() else {
+                        continue;
+                    };
                     faces.extend(group.map(face));
                     d.represented_tiles = Some(faces);
-                    d.wildcards_used = self.bag.wild.len() as u8;
+                    d.wildcards_used = self.bag.wildcard_count();
                     d.sets.push(SetGroup::Sequence(face(group[0])));
                     d.pattern = p.clone();
                     out.push(d)

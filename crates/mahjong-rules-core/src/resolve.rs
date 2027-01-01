@@ -3,12 +3,13 @@
 use std::collections::BTreeSet;
 
 use mahjong_types::{
-    ActionKind, ActionRules, BlockReason, ChangePolicy, ClaimPriorityConfig, ClaimTimingConfig,
-    ContinuationMode, DeclarationKind, DiceSpec, DrawWalkDirection, Effect, EndRules, ExchangeSpec,
-    Fact, HandPattern, Hook, LastTileFlowerPolicy, NativeAmount, OpeningFlowerPolicy, PaymentRules,
-    Predicate, ReferenceWinSpec, ReplacementOrigin, ResolvedRuleset, Rule, RuleChange, RuleError,
-    Ruleset, Ruling, ScoringRules, SelfDrawPaymentRule, SetupRules, StackReadOrder,
-    TileInventorySpec, WallBreakPolicy, WallProcedure, WinRules,
+    ActionKind, ActionRules, BlockReason, BonusConfig, ChangePolicy, ClaimPriorityConfig,
+    ClaimTimingConfig, Clause, ContinuationMode, DeclarationConfig, DeclarationKind, DiceSpec,
+    DrawWalkDirection, Effect, EndRules, ExchangeSpec, Fact, HandPattern, Hook, KongPaymentRule,
+    LastTileFlowerPolicy, NativeAmount, OpeningFlowerPolicy, PaymentRules, Predicate,
+    ReferenceWinSpec, ReplacementOrigin, ResolvedRuleset, Rule, RuleChange, RuleError, Ruleset,
+    Ruling, ScoringRules, SelfDrawPaymentRule, SettlementRule, SetupRules, StackReadOrder,
+    TileInventorySpec, WallBreakPolicy, WallProcedure, WildcardConfig, WinRules,
 };
 
 use crate::validate::{validate_reference_win, validate_rules, validate_wall_geometry};
@@ -39,15 +40,35 @@ fn preserves_payment_ownership(rules: &[Rule], change: &RuleChange) -> bool {
                     std::mem::discriminant(&base.effect) == std::mem::discriminant(&clause.effect)
                 })
             }),
-        _ => true,
+        Effect::Legal
+        | Effect::Impossible(_)
+        | Effect::Punish(_)
+        | Effect::Award(_)
+        | Effect::AdjustKong(_)
+        | Effect::SetSeatCount(_)
+        | Effect::SetStartingHandSize(_)
+        | Effect::SetTileInventory(_)
+        | Effect::SetWallProcedure(_)
+        | Effect::RequireExchange { .. }
+        | Effect::RequireMissingSuit
+        | Effect::AcceptShape(_)
+        | Effect::DenyWin(_)
+        | Effect::RetireWinners
+        | Effect::KeepWinnersActive
+        | Effect::EndHand
+        | Effect::SetMinScore { .. }
+        | Effect::SetCap { .. }
+        | Effect::ConfigureBonus(_)
+        | Effect::ConfigureWildcard(_)
+        | Effect::ConfigureDeclaration(_)
+        | Effect::ConfigureSettlement(_)
+        | Effect::ConfigureClaimTiming(_)
+        | Effect::ConfigurePriority(_)
+        | Effect::ConfigureContinuation(_) => true,
     })
 }
 
-/// Resolve a [`Ruleset`] with bounded [`RuleChange`] overrides into a validated [`ResolvedRuleset`].
-pub fn resolve_ruleset(
-    ruleset: &Ruleset,
-    changes: &[RuleChange],
-) -> Result<ResolvedRuleset, RuleError> {
+fn apply_changes(ruleset: &Ruleset, changes: &[RuleChange]) -> Result<Vec<Rule>, RuleError> {
     // Reject duplicates in the base ruleset before applying changes.
     let mut base_ids = BTreeSet::new();
     for rule in &ruleset.rules {
@@ -89,183 +110,244 @@ pub fn resolve_ruleset(
             }
         }
     }
+    Ok(rules)
+}
 
-    let seat_count = validate_rules(&rules)?;
+struct CompiledRules {
+    starting_hand_size: u8,
+    tile_inventory: TileInventorySpec,
+    explicit_wall_procedure: Option<WallProcedure>,
+    exchange: Option<ExchangeSpec>,
+    require_missing_suit: bool,
+    bonuses: Vec<BonusConfig>,
+    wildcards: Vec<WildcardConfig>,
+    supported_actions: BTreeSet<ActionKind>,
+    declarations: Vec<DeclarationConfig>,
+    priority: ClaimPriorityConfig,
+    timing: ClaimTimingConfig,
+    winning: WinRules,
+    scoring: ScoringRules,
+    self_draw: Option<SelfDrawPaymentRule>,
+    kong_rules: Vec<KongPaymentRule>,
+    settlement_rules: Vec<SettlementRule>,
+    reference_win: Option<ReferenceWinSpec>,
+    continuation: Option<ContinuationMode>,
+    saw_retire: bool,
+    saw_keep_active: bool,
+}
 
-    // Compile the six-part runtime representation from validated rules.
-    let mut starting_hand_size: u8 = 13;
-    let mut tile_inventory = TileInventorySpec::Standard136;
-    let mut explicit_wall_procedure: Option<WallProcedure> = None;
-    let mut exchange: Option<ExchangeSpec> = None;
-    let mut require_missing_suit = false;
-    let mut bonuses = Vec::new();
-    let mut wildcards = Vec::new();
-
-    let mut supported_actions: BTreeSet<ActionKind> = BTreeSet::new();
-    let mut declarations = Vec::new();
-    let mut priority = ClaimPriorityConfig::default();
-    let mut timing = ClaimTimingConfig::default();
-
-    let mut accepted_shapes = Vec::new();
-    let mut min_score_points: i128 = 0;
-    let mut min_score_excludes_bonus = false;
-    let mut allow_opening_win = false;
-    let mut allow_flower_win = false;
-
-    let mut patterns = Vec::new();
-    let mut max_fan: Option<u32> = None;
-    let mut max_native: Option<i128> = None;
-    let base_points: i128 = 1;
-
-    let mut self_draw = None;
-    let mut kong_rules = Vec::new();
-    let mut settlement_rules = Vec::new();
-    let mut reference_win: Option<ReferenceWinSpec> = None;
-
-    let mut continuation: Option<ContinuationMode> = None;
-    let mut saw_retire = false;
-    let mut saw_keep_active = false;
-
-    for rule in &rules {
-        for clause in &rule.clauses {
-            if let Hook::Attempt(action_kind) = clause.hook {
-                if matches!(clause.effect, Effect::Legal | Effect::Punish(_)) {
-                    supported_actions.insert(action_kind);
-                }
-                if action_kind == ActionKind::OpeningWin && matches!(clause.effect, Effect::Legal) {
-                    allow_opening_win = true;
-                }
-                if action_kind == ActionKind::FlowerWin && matches!(clause.effect, Effect::Legal) {
-                    allow_flower_win = true;
-                }
-            }
-            if clause.hook == Hook::OpeningWin {
-                allow_opening_win = true;
-            }
-
-            match &clause.effect {
-                Effect::SetStartingHandSize(sz) => {
-                    if *sz == 0 {
-                        return Err(RuleError::InvalidParameter(
-                            "starting_hand_size must be positive".into(),
-                        ));
-                    }
-                    starting_hand_size = *sz;
-                }
-                Effect::SetTileInventory(inv) => {
-                    tile_inventory = inv.clone();
-                }
-                Effect::SetWallProcedure(wp) => {
-                    explicit_wall_procedure = Some(wp.clone());
-                }
-                Effect::RequireExchange {
-                    count,
-                    same_suit,
-                    direction_rule,
-                } => {
-                    exchange = Some(ExchangeSpec {
-                        count: *count,
-                        same_suit: *same_suit,
-                        direction_rule: *direction_rule,
-                    });
-                    supported_actions.insert(ActionKind::Exchange);
-                }
-                Effect::RequireMissingSuit => {
-                    require_missing_suit = true;
-                    supported_actions.insert(ActionKind::ChooseMissingSuit);
-                }
-                Effect::AcceptShape(pat) => {
-                    if matches!(pat, mahjong_types::HandPattern::FlowerHand { .. }) {
-                        allow_flower_win = true;
-                    }
-                    accepted_shapes.push(pat.clone());
-                }
-                Effect::Award(spec) => {
-                    patterns.push(spec.clone());
-                }
-                Effect::AdjustKong(kr) => {
-                    kong_rules.push(*kr);
-                }
-                Effect::RetireWinners => {
-                    saw_retire = true;
-                }
-                Effect::KeepWinnersActive => {
-                    saw_keep_active = true;
-                }
-                Effect::SetMinScore {
-                    points,
-                    excludes_bonus,
-                } => {
-                    min_score_points = *points;
-                    min_score_excludes_bonus = *excludes_bonus;
-                }
-                Effect::SetCap {
-                    max_fan: mf,
-                    max_native: mn,
-                } => {
-                    max_fan = *mf;
-                    max_native = *mn;
-                }
-                Effect::ConfigureBonus(bc) => {
-                    if bc.flower_win_min.is_some() {
-                        allow_flower_win = true;
-                    }
-                    if bc.auto_replace {
-                        supported_actions.insert(ActionKind::ExposeFlower);
-                    } else {
-                        supported_actions.insert(ActionKind::ExtractBonus);
-                    }
-                    bonuses.push(bc.clone());
-                }
-                Effect::ConfigureWildcard(wc) => {
-                    wildcards.push(wc.clone());
-                }
-                Effect::ConfigureDeclaration(dc) => {
-                    if matches!(
-                        dc.kind,
-                        DeclarationKind::Riichi | DeclarationKind::DoubleRiichi
-                    ) {
-                        supported_actions.insert(ActionKind::Riichi);
-                    }
-                    supported_actions.insert(ActionKind::Declare);
-                    declarations.push(dc.clone());
-                }
-                Effect::ConfigureSettlement(sr) => {
-                    settlement_rules.push(sr.clone());
-                }
-                Effect::ConfigureClaimTiming(ct) => {
-                    timing = ct.clone();
-                }
-                Effect::ConfigurePriority(cp) => {
-                    priority = cp.clone();
-                }
-                Effect::ConfigureSelfDrawPayment(sdp) => {
-                    if self_draw.replace(*sdp).is_some() {
-                        return Err(RuleError::ConflictingEffect(
-                            "multiple self-draw payments".into(),
-                        ));
-                    }
-                }
-                Effect::ConfigureReferenceWin(rw) => {
-                    if reference_win.replace(rw.clone()).is_some() {
-                        return Err(RuleError::ConflictingEffect(
-                            "multiple reference wins".into(),
-                        ));
-                    }
-                }
-                Effect::ConfigureContinuation(mode) => {
-                    continuation = Some(*mode);
-                }
-                Effect::Legal
-                | Effect::Impossible(_)
-                | Effect::Punish(_)
-                | Effect::SetSeatCount(_)
-                | Effect::DenyWin(_)
-                | Effect::EndHand => {}
-            }
+impl CompiledRules {
+    fn new() -> Self {
+        Self {
+            starting_hand_size: 13,
+            tile_inventory: TileInventorySpec::Standard136,
+            explicit_wall_procedure: None,
+            exchange: None,
+            require_missing_suit: false,
+            bonuses: Vec::new(),
+            wildcards: Vec::new(),
+            supported_actions: BTreeSet::new(),
+            declarations: Vec::new(),
+            priority: ClaimPriorityConfig::default(),
+            timing: ClaimTimingConfig::default(),
+            winning: WinRules {
+                accepted_shapes: Vec::new(),
+                min_score_points: 0,
+                min_score_excludes_bonus: false,
+                require_qualifying_pattern: false,
+                allow_opening_win: false,
+                allow_flower_win: false,
+            },
+            scoring: ScoringRules {
+                patterns: Vec::new(),
+                max_fan: None,
+                max_native: None,
+                base_points: 1,
+            },
+            self_draw: None,
+            kong_rules: Vec::new(),
+            settlement_rules: Vec::new(),
+            reference_win: None,
+            continuation: None,
+            saw_retire: false,
+            saw_keep_active: false,
         }
     }
 
+    fn apply(&mut self, clause: &Clause) -> Result<(), RuleError> {
+        if let Hook::Attempt(action_kind) = clause.hook {
+            if matches!(clause.effect, Effect::Legal | Effect::Punish(_)) {
+                self.supported_actions.insert(action_kind);
+            }
+            if action_kind == ActionKind::OpeningWin && matches!(clause.effect, Effect::Legal) {
+                self.winning.allow_opening_win = true;
+            }
+            if action_kind == ActionKind::FlowerWin && matches!(clause.effect, Effect::Legal) {
+                self.winning.allow_flower_win = true;
+            }
+        }
+        if clause.hook == Hook::OpeningWin {
+            self.winning.allow_opening_win = true;
+        }
+
+        match &clause.effect {
+            Effect::SetStartingHandSize(sz) => {
+                if *sz == 0 {
+                    return Err(RuleError::InvalidParameter(
+                        "starting_hand_size must be positive".into(),
+                    ));
+                }
+                self.starting_hand_size = *sz;
+            }
+            Effect::SetTileInventory(inv) => {
+                self.tile_inventory = inv.clone();
+            }
+            Effect::SetWallProcedure(wp) => {
+                self.explicit_wall_procedure = Some(wp.clone());
+            }
+            Effect::RequireExchange {
+                count,
+                same_suit,
+                direction_rule,
+            } => {
+                self.exchange = Some(ExchangeSpec {
+                    count: *count,
+                    same_suit: *same_suit,
+                    direction_rule: *direction_rule,
+                });
+                self.supported_actions.insert(ActionKind::Exchange);
+            }
+            Effect::RequireMissingSuit => {
+                self.require_missing_suit = true;
+                self.supported_actions.insert(ActionKind::ChooseMissingSuit);
+            }
+            Effect::AcceptShape(pat) => {
+                if matches!(pat, mahjong_types::HandPattern::FlowerHand { .. }) {
+                    self.winning.allow_flower_win = true;
+                }
+                self.winning.accepted_shapes.push(pat.clone());
+            }
+            Effect::Award(spec) => {
+                self.scoring.patterns.push(spec.clone());
+            }
+            Effect::AdjustKong(kr) => {
+                self.kong_rules.push(*kr);
+            }
+            Effect::RetireWinners => {
+                self.saw_retire = true;
+            }
+            Effect::KeepWinnersActive => {
+                self.saw_keep_active = true;
+            }
+            Effect::SetMinScore {
+                points,
+                excludes_bonus,
+            } => {
+                self.winning.min_score_points = *points;
+                self.winning.require_qualifying_pattern = *points > 0;
+                self.winning.min_score_excludes_bonus = *excludes_bonus;
+            }
+            Effect::SetCap {
+                max_fan: mf,
+                max_native: mn,
+            } => {
+                self.scoring.max_fan = *mf;
+                self.scoring.max_native = *mn;
+            }
+            Effect::ConfigureBonus(bc) => {
+                if bc.flower_win_min.is_some() {
+                    self.winning.allow_flower_win = true;
+                }
+                if bc.auto_replace {
+                    self.supported_actions.insert(ActionKind::ExposeFlower);
+                } else {
+                    self.supported_actions.insert(ActionKind::ExtractBonus);
+                }
+                self.bonuses.push(bc.clone());
+            }
+            Effect::ConfigureWildcard(wc) => {
+                self.wildcards.push(wc.clone());
+            }
+            Effect::ConfigureDeclaration(dc) => {
+                if matches!(
+                    dc.kind,
+                    DeclarationKind::Riichi | DeclarationKind::DoubleRiichi
+                ) {
+                    self.supported_actions.insert(ActionKind::Riichi);
+                }
+                self.supported_actions.insert(ActionKind::Declare);
+                self.declarations.push(dc.clone());
+            }
+            Effect::ConfigureSettlement(sr) => {
+                self.settlement_rules.push(sr.clone());
+            }
+            Effect::ConfigureClaimTiming(ct) => {
+                self.timing = ct.clone();
+            }
+            Effect::ConfigurePriority(cp) => {
+                self.priority = cp.clone();
+            }
+            Effect::ConfigureSelfDrawPayment(sdp) => {
+                if self.self_draw.replace(*sdp).is_some() {
+                    return Err(RuleError::ConflictingEffect(
+                        "multiple self-draw payments".into(),
+                    ));
+                }
+            }
+            Effect::ConfigureReferenceWin(rw) => {
+                if self.reference_win.replace(rw.clone()).is_some() {
+                    return Err(RuleError::ConflictingEffect(
+                        "multiple reference wins".into(),
+                    ));
+                }
+            }
+            Effect::ConfigureContinuation(mode) => {
+                self.continuation = Some(*mode);
+            }
+            Effect::Legal
+            | Effect::Impossible(_)
+            | Effect::Punish(_)
+            | Effect::SetSeatCount(_)
+            | Effect::DenyWin(_)
+            | Effect::EndHand => {}
+        }
+        Ok(())
+    }
+}
+
+/// Resolve a [`Ruleset`] with bounded [`RuleChange`] overrides into a validated [`ResolvedRuleset`].
+pub fn resolve_ruleset(
+    ruleset: &Ruleset,
+    changes: &[RuleChange],
+) -> Result<ResolvedRuleset, RuleError> {
+    let rules = apply_changes(ruleset, changes)?;
+    let seat_count = validate_rules(&rules)?;
+    let mut compiled = CompiledRules::new();
+    for clause in rules.iter().flat_map(|rule| &rule.clauses) {
+        compiled.apply(clause)?;
+    }
+    let CompiledRules {
+        starting_hand_size,
+        tile_inventory,
+        explicit_wall_procedure,
+        exchange,
+        require_missing_suit,
+        bonuses,
+        wildcards,
+        supported_actions,
+        declarations,
+        priority,
+        timing,
+        mut winning,
+        scoring,
+        self_draw,
+        mut kong_rules,
+        mut settlement_rules,
+        reference_win,
+        continuation,
+        saw_retire,
+        saw_keep_active,
+    } = compiled;
     let wall_procedure = match explicit_wall_procedure {
         Some(wall) => wall,
         None => default_wall_procedure(seat_count, &tile_inventory)?,
@@ -315,8 +397,8 @@ pub fn resolve_ruleset(
     kong_rules.dedup();
     settlement_rules.sort();
     settlement_rules.dedup();
-    accepted_shapes.sort();
-    accepted_shapes.dedup();
+    winning.accepted_shapes.sort();
+    winning.accepted_shapes.dedup();
 
     Ok(ResolvedRuleset {
         id: ruleset.id.clone(),
@@ -338,20 +420,8 @@ pub fn resolve_ruleset(
             priority,
             timing,
         },
-        winning: WinRules {
-            accepted_shapes,
-            min_score_points,
-            min_score_excludes_bonus,
-            require_qualifying_pattern: min_score_points > 0,
-            allow_opening_win,
-            allow_flower_win,
-        },
-        scoring: ScoringRules {
-            patterns,
-            max_fan,
-            max_native,
-            base_points,
-        },
+        winning,
+        scoring,
         payments: PaymentRules {
             self_draw: self_draw.unwrap_or(SelfDrawPaymentRule::AllActiveEqual),
             kong_rules,
@@ -445,7 +515,30 @@ fn effect_to_ruling(effect: &Effect) -> Option<Ruling> {
         Effect::Legal => Some(Ruling::Legal),
         Effect::Impossible(reason) => Some(Ruling::Impossible(reason.clone())),
         Effect::Punish(plan) => Some(Ruling::Punishable(plan.clone())),
-        _ => None,
+        Effect::Award(_)
+        | Effect::AdjustKong(_)
+        | Effect::SetSeatCount(_)
+        | Effect::SetStartingHandSize(_)
+        | Effect::SetTileInventory(_)
+        | Effect::SetWallProcedure(_)
+        | Effect::RequireExchange { .. }
+        | Effect::RequireMissingSuit
+        | Effect::AcceptShape(_)
+        | Effect::DenyWin(_)
+        | Effect::RetireWinners
+        | Effect::KeepWinnersActive
+        | Effect::EndHand
+        | Effect::SetMinScore { .. }
+        | Effect::SetCap { .. }
+        | Effect::ConfigureBonus(_)
+        | Effect::ConfigureWildcard(_)
+        | Effect::ConfigureDeclaration(_)
+        | Effect::ConfigureSettlement(_)
+        | Effect::ConfigureClaimTiming(_)
+        | Effect::ConfigurePriority(_)
+        | Effect::ConfigureSelfDrawPayment(_)
+        | Effect::ConfigureReferenceWin(_)
+        | Effect::ConfigureContinuation(_) => None,
     }
 }
 
@@ -456,8 +549,9 @@ fn default_wall_procedure(
     let seats = seat_count.as_usize();
     let stacks = crate::inventory_len(inventory) / 2;
     let side = |i| {
-        u8::try_from(stacks / seats + usize::from(i < stacks % seats))
-            .map_err(|_| RuleError::InvalidParameter("wall side exceeds stack capacity".into()))
+        u8::try_from(stacks / seats + usize::from(i < stacks % seats)).map_err(|_out_of_range| {
+            RuleError::InvalidParameter("wall side exceeds stack capacity".into())
+        })
     };
     Ok(match (seat_count, inventory) {
         (mahjong_types::SeatCount::Four, TileInventorySpec::Standard108) => {
