@@ -1,37 +1,55 @@
-use super::*;
+use super::{
+    has_yaojiu, is_flush_clean, is_flush_mixed, ordinary, winning_tiles_with_wildcards, BTreeSet,
+    BonusRole, DeclarationKind, Dragon, Flower, HandPattern, Interpretation, MeldKind,
+    SettlementRule, Suit, TileCounts, TileInventorySpec, TileKind, WaitRole, WinSource, Wind,
+};
 use TileKind::{Dragon as D, Wind as W};
-use WaitRole::*;
+use WaitRole::{ClosedWait, EdgeWait, OpenWait, PairWait, SingleWait};
 
 pub(super) fn chicken(name: &str) -> bool {
     name == "wu_fan_hu"
 }
+
+fn hand_count(n: usize) -> u32 {
+    u32::try_from(n).unwrap_or(u32::MAX)
+}
+
 fn frequency(tiles: &[TileKind], t: TileKind) -> u32 {
-    tiles
-        .iter()
-        .filter(|&&v| v.base_kind() == t.base_kind())
-        .count() as u32
+    hand_count(
+        tiles
+            .iter()
+            .filter(|&&v| v.base_kind() == t.base_kind())
+            .count(),
+    )
 }
 fn same_suit_line(groups: &[TileKind], len: u8, step: u8) -> bool {
     groups.iter().any(|t| match *t {
         TileKind::Suited { suit, rank, .. } => {
             (1..len).all(|i| groups.contains(&TileKind::suited(suit, rank + i * step)))
         }
-        _ => false,
+        TileKind::Wind(_)
+        | TileKind::Dragon(_)
+        | TileKind::Flower(_)
+        | TileKind::Animal(_)
+        | TileKind::Joker(_) => false,
     })
 }
 fn mixed_line(groups: &[TileKind], step: u8) -> bool {
     groups.iter().any(|t| match *t {
         TileKind::Suited { suit, rank, .. } => {
             Suit::ALL.into_iter().filter(|&s| s != suit).any(|s| {
-                let third = Suit::ALL
-                    .into_iter()
-                    .find(|&v| v != s && v != suit)
-                    .unwrap();
+                let Some(third) = Suit::ALL.into_iter().find(|&v| v != s && v != suit) else {
+                    return false;
+                };
                 groups.contains(&TileKind::suited(s, rank + step))
                     && groups.contains(&TileKind::suited(third, rank + 2 * step))
             })
         }
-        _ => false,
+        TileKind::Wind(_)
+        | TileKind::Dragon(_)
+        | TileKind::Flower(_)
+        | TileKind::Animal(_)
+        | TileKind::Joker(_) => false,
     })
 }
 fn pair_count(groups: &[TileKind], test: &dyn Fn(TileKind, TileKind) -> bool) -> u32 {
@@ -56,7 +74,7 @@ pub(super) fn standard_flower_number(flower: Flower) -> Option<u8> {
     Flower::STANDARD_EIGHT
         .iter()
         .position(|&v| v == flower)
-        .map(|i| (i % 4 + 1) as u8)
+        .and_then(|i| u8::try_from(i % 4 + 1).ok())
 }
 
 impl Interpretation<'_> {
@@ -94,7 +112,15 @@ impl Interpretation<'_> {
             {
                 Some(i % 4 + 1)
             }
-            _ => standard_flower_number(flower),
+            Flower::Spring
+            | Flower::Summer
+            | Flower::Autumn
+            | Flower::Winter
+            | Flower::Plum
+            | Flower::Orchid
+            | Flower::Bamboo
+            | Flower::Chrysanthemum
+            | Flower::Extra(_) => standard_flower_number(flower),
         }
     }
 
@@ -183,15 +209,32 @@ impl Interpretation<'_> {
         .len()
             == 1
     }
+    fn roots(&self) -> u32 {
+        hand_count(
+            TileCounts::from_tiles(self.physical.iter().copied())
+                .iter()
+                .filter(|&(tile, n)| n == 4 && !self.wild(tile))
+                .count(),
+        )
+    }
+
+    fn suit_count(&self) -> usize {
+        Suit::ALL
+            .into_iter()
+            .filter(|&s| self.all.iter().any(|v| v.suit() == Some(s)))
+            .count()
+    }
+    fn outside_hand(&self) -> bool {
+        let standard = matches!(self.d.pattern, HandPattern::SetsAndPair { .. });
+        standard
+            && self.d.pair.is_some_and(TileKind::is_terminal_or_honor)
+            && self.pungs.iter().all(|v| v.is_terminal_or_honor())
+            && self.runs.iter().all(|v| matches!(v.rank(), Some(1 | 7)))
+    }
     /// None identifies user-defined awards with no built-in matcher.
     pub(super) fn count(&self, name: &str) -> Option<u32> {
-        let c = &self.input.context;
         let h = &self.input.hand;
-        let t = self.all;
-        let pair = self.d.pair;
         let p = &self.pungs;
-        let r = &self.runs;
-        let won = h.winning_tile.base_kind();
         let dragons = p.iter().filter(|v| matches!(v, D(_))).count();
         let winds = p.iter().filter(|v| matches!(v, W(_))).count();
         let concealed = self.concealed_triplets();
@@ -205,41 +248,37 @@ impl Interpretation<'_> {
             .iter()
             .filter(|m| matches!(m.kind, MeldKind::OpenKong | MeldKind::AddedKong))
             .count();
-        let suits = || {
-            Suit::ALL
-                .into_iter()
-                .filter(|&s| t.iter().any(|v| v.suit() == Some(s)))
-                .count()
+
+        let counts = GroupCounts {
+            dragons,
+            winds,
+            concealed,
+            dark,
+            light,
         };
+        self.shape_count(name, &counts)
+            .or_else(|| self.meld_and_wait_count(name, &counts))
+            .or_else(|| self.riichi_count(name))
+            .or_else(|| self.regional_count(name, &counts))
+            .or_else(|| self.flower_count(name))
+    }
+
+    fn shape_count(&self, name: &str, counts: &GroupCounts) -> Option<u32> {
+        let GroupCounts {
+            dragons,
+            winds,
+            concealed,
+            dark,
+            light,
+        } = *counts;
+        let c = &self.input.context;
+        let h = &self.input.hand;
+        let t = self.all;
+        let pair = self.d.pair;
+        let p = &self.pungs;
+        let r = &self.runs;
         let pure = || is_flush_clean(t, &[]);
-        let mixed = || is_flush_mixed(t, &[]);
         let standard = matches!(self.d.pattern, HandPattern::SetsAndPair { .. });
-        let roots = || {
-            TileCounts::from_tiles(self.physical.iter().copied())
-                .iter()
-                .filter(|&(tile, n)| n == 4 && !self.wild(tile))
-                .count() as u32
-        };
-        let first_draw = || self.draw() && c.first_uninterrupted_draw && c.winner != c.dealer;
-        let first_discard = || {
-            c.dealer_opening_hand
-                && matches!(self.input.source, WinSource::Discard {from, ..} if from == c.dealer)
-        };
-        let all_258 = || t.iter().all(|v| matches!(v.rank(), Some(2 | 5 | 8)));
-        let outer = || {
-            standard
-                && pair.is_some_and(TileKind::is_terminal_or_honor)
-                && p.iter().all(|v| v.is_terminal_or_honor())
-                && r.iter().all(|v| matches!(v.rank(), Some(1 | 7)))
-        };
-        let series = |start| {
-            Flower::STANDARD_EIGHT[start..start + 4]
-                .iter()
-                .all(|&f| h.flowers.contains(&TileKind::Flower(f)))
-        };
-        let aligned = |a: TileKind, b: TileKind| {
-            a.is_suited() && a.suit() != b.suit() && a.rank() == b.rank()
-        };
         let ranges = |lo, hi| {
             t.iter()
                 .all(|v| v.rank().is_some_and(|k| (lo..=hi).contains(&k)))
@@ -355,6 +394,32 @@ impl Interpretation<'_> {
             }),
             "san_se_san_tong_shun" | "sanshoku_doujun" => mixed_line(r, 0),
             "san_se_san_jie_gao" => mixed_line(p, 1),
+            _ => return None,
+        };
+        Some(u32::from(ok))
+    }
+
+    fn meld_and_wait_count(&self, name: &str, counts: &GroupCounts) -> Option<u32> {
+        let GroupCounts {
+            dragons,
+            concealed,
+            dark,
+            light,
+            ..
+        } = *counts;
+        let c = &self.input.context;
+        let h = &self.input.hand;
+        let t = self.all;
+        let pair = self.d.pair;
+        let p = &self.pungs;
+        let r = &self.runs;
+        let won = h.winning_tile.base_kind();
+        let mixed = || is_flush_mixed(t, &[]);
+        let standard = matches!(self.d.pattern, HandPattern::SetsAndPair { .. });
+        let aligned = |a: TileKind, b: TileKind| {
+            a.is_suited() && a.suit() != b.suit() && a.rank() == b.rank()
+        };
+        let ok = match name {
             "wu_fan_hu" | "ji_hu" => true,
             "miao_shou_hui_chun" => self.draw() && c.is_last_wall_tile,
             "hai_di_lao_yue" if self.mcr() => {
@@ -371,7 +436,7 @@ impl Interpretation<'_> {
             "hun_yi_se" | "honitsu" => mixed(),
             "san_se_san_bu_gao" => mixed_line(r, 1),
             "wu_men_qi" => {
-                suits() == 3
+                self.suit_count() == 3
                     && t.iter().any(|v| matches!(v, W(_)))
                     && t.iter().any(|v| matches!(v, D(_)))
             }
@@ -384,7 +449,7 @@ impl Interpretation<'_> {
                     && self.wait == SingleWait
             }
             "shuang_jian_ke" => dragons == 2,
-            "quan_dai_yao" | "dai_yao_jiu" => outer(),
+            "quan_dai_yao" | "dai_yao_jiu" => self.outside_hand(),
             "bu_qiu_ren" | "menzen_tsumo" => self.closed && self.draw(),
             // MCR #57 plus #67 gives six for one melded and one concealed kong.
             "shuang_ming_gang" => light == 2 || (self.mcr() && light == 1 && dark == 1),
@@ -398,7 +463,7 @@ impl Interpretation<'_> {
                         .count()
                         == 3
             }
-            "jian_ke" | "dragon_triplet" => return Some(dragons as u32),
+            "jian_ke" | "dragon_triplet" => return Some(hand_count(dragons)),
             "quan_feng_ke" | "round_wind" | "round_wind_triplet" => p.contains(&W(c.round_wind)),
             "men_feng_ke" | "seat_wind" | "seat_wind_triplet" => p.contains(&W(c.seat_wind)),
             "men_qing" => self.closed,
@@ -416,10 +481,10 @@ impl Interpretation<'_> {
                             && h.flowers.is_empty()
                             && t.iter().all(|v| v.is_suited()))
             }
-            "si_gui_yi" => return Some(roots().saturating_sub((light + dark) as u32)),
+            "si_gui_yi" => return Some(self.roots().saturating_sub(hand_count(light + dark))),
             "shuang_tong_ke" => return Some(pair_count(p, &aligned)),
             "shuang_an_ke" => concealed == 2,
-            "an_gang" => return Some(dark as u32),
+            "an_gang" => return Some(hand_count(dark)),
             "duan_yao" | "tanyao" => t.iter().all(|v| v.is_simple()),
             "yi_ban_gao" => return Some(pair_count(r, &|a, b| a == b)),
             "xi_xiang_feng" => return Some(pair_count(r, &aligned)),
@@ -436,16 +501,16 @@ impl Interpretation<'_> {
                 }))
             }
             "yao_jiu_ke" => {
-                return Some(
+                return Some(hand_count(
                     p.iter()
                         .filter(|&&v| {
                             v.is_terminal() || matches!(v,W(w) if w!=c.round_wind && w!=c.seat_wind)
                         })
-                        .count() as u32,
-                )
+                        .count(),
+                ))
             }
-            "ming_gang" => return Some(light as u32),
-            "que_yi_men" => suits() == 2,
+            "ming_gang" => return Some(hand_count(light)),
+            "que_yi_men" => self.suit_count() == 2,
             "wu_zi" => t.iter().all(|v| !v.is_honor()),
             "bian_hu" => self.wait == EdgeWait && (!self.mcr() || self.unique_wait()),
             "jia_hu" | "kan_zhang" => {
@@ -454,7 +519,19 @@ impl Interpretation<'_> {
             "dan_diao_jiang" => self.wait == SingleWait && self.unique_wait(),
             "du_ting" => self.unique_wait(),
             "zi_mo" => self.draw(),
-            "hua_pai" => return Some(h.flowers.len() as u32),
+            "hua_pai" => return Some(hand_count(h.flowers.len())),
+            _ => return None,
+        };
+        Some(u32::from(ok))
+    }
+
+    fn riichi_count(&self, name: &str) -> Option<u32> {
+        let c = &self.input.context;
+        let h = &self.input.hand;
+        let t = self.all;
+        let p = &self.pungs;
+        let r = &self.runs;
+        let ok = match name {
             "riichi" => {
                 self.declared(DeclarationKind::Riichi)
                     && !(self.declared(DeclarationKind::DoubleRiichi)
@@ -489,8 +566,8 @@ impl Interpretation<'_> {
             "yakuhai_white" | "bai_ban" => p.contains(&D(Dragon::White)),
             "yakuhai_green" | "fa_cai" => p.contains(&D(Dragon::Green)),
             "yakuhai_red" | "hong_zhong" => p.contains(&D(Dragon::Red)),
-            "chanta" => outer() && !r.is_empty() && t.iter().any(|v| v.is_honor()),
-            "junchan" => outer() && !r.is_empty() && t.iter().all(|v| v.is_suited()),
+            "chanta" => self.outside_hand() && !r.is_empty() && t.iter().any(|v| v.is_honor()),
+            "junchan" => self.outside_hand() && !r.is_empty() && t.iter().all(|v| v.is_suited()),
             "dora" => return Some(self.dora(&c.dora_indicators)),
             "ura_dora" => {
                 return Some(if self.declared(DeclarationKind::Riichi) {
@@ -500,33 +577,62 @@ impl Interpretation<'_> {
                 })
             }
             "aka_dora" => {
-                return Some(
+                return Some(hand_count(
                     h.concealed
                         .iter()
                         .chain([&h.winning_tile])
                         .chain(h.melds.iter().flat_map(|m| &m.tiles))
                         .filter(|v| v.is_red())
-                        .count() as u32,
-                )
+                        .count(),
+                ))
             }
             "held_north_bonus" => return Some(frequency(t, W(Wind::North))),
-            "long_qi_dui" => self.seven() && roots() > 0,
+            _ => return None,
+        };
+        Some(u32::from(ok))
+    }
+
+    fn regional_count(&self, name: &str, counts: &GroupCounts) -> Option<u32> {
+        let GroupCounts {
+            winds,
+            light,
+            dark,
+            concealed,
+            ..
+        } = *counts;
+        let c = &self.input.context;
+        let h = &self.input.hand;
+        let t = self.all;
+        let pair = self.d.pair;
+        let p = &self.pungs;
+        let r = &self.runs;
+        let won = h.winning_tile.base_kind();
+        let pure = || is_flush_clean(t, &[]);
+        let mixed = || is_flush_mixed(t, &[]);
+        let first_draw = || self.draw() && c.first_uninterrupted_draw && c.winner != c.dealer;
+        let first_discard = || {
+            c.dealer_opening_hand
+                && matches!(self.input.source, WinSource::Discard {from, ..} if from == c.dealer)
+        };
+        let all_258 = || t.iter().all(|v| matches!(v.rank(), Some(2 | 5 | 8)));
+        let ok = match name {
+            "long_qi_dui" => self.seven() && self.roots() > 0,
             "jin_gou_diao" => self.locked == 4 && self.all_pungs(),
             "qing_dui" | "qing_peng" => pure() && self.all_pungs(),
             "hun_peng" => mixed() && self.all_pungs(),
-            "qing_qi_dui" => pure() && self.seven() && roots() == 0,
-            "qing_long_qi_dui" => pure() && self.seven() && roots() > 0,
+            "qing_qi_dui" => pure() && self.seven() && self.roots() == 0,
+            "qing_long_qi_dui" => pure() && self.seven() && self.roots() > 0,
             "jiang_dui" => all_258() && self.all_pungs(),
             "jiang_jiang_hu" => all_258(),
-            "gen" => return Some(roots()),
-            "qi_dui_gen" => return Some(if self.seven() { roots() } else { 0 }),
+            "gen" => return Some(self.roots()),
+            "qi_dui_gen" => return Some(if self.seven() { self.roots() } else { 0 }),
             "hai_di" => {
                 if self
                     .r
                     .payments
                     .settlement_rules
                     .iter()
-                    .any(|r| matches!(r, SettlementRule::JiPingHuCap { .. }))
+                    .any(|rule| matches!(rule, SettlementRule::JiPingHuCap { .. }))
                 {
                     self.draw() && c.is_last_wall_tile
                 } else {
@@ -547,9 +653,9 @@ impl Interpretation<'_> {
                     && (c.first_uninterrupted_draw || first_discard())
             }
             "ka_wu_xing" => won.rank() == Some(5) && self.wait == ClosedWait,
-            "shu_kan" => return Some((concealed + light) as u32),
+            "shu_kan" => return Some(hand_count(concealed + light)),
             "hong_zhong_gang" | "fa_cai_gang" | "lai_zi_gang" | "pi_gang" => {
-                return Some(
+                return Some(hand_count(
                     h.melds
                         .iter()
                         .filter(|m| {
@@ -561,12 +667,12 @@ impl Interpretation<'_> {
                                     _ => *v != D(Dragon::Red) && !c.wildcards.contains(v),
                                 })
                         })
-                        .count() as u32,
-                )
+                        .count(),
+                ))
             }
-            "si_xi" => roots() > 0,
+            "si_xi" => self.roots() > 0,
             "ban_ban_hu" => !t.iter().any(|v| matches!(v.rank(), Some(2 | 5 | 8))),
-            "que_yi_se" => suits() < 3,
+            "que_yi_se" => self.suit_count() < 3,
             "liu_liu_shun" => {
                 TileCounts::from_tiles(t.iter().copied())
                     .iter()
@@ -574,9 +680,9 @@ impl Interpretation<'_> {
                     .count()
                     >= 2
             }
-            "three_suits" => suits() == 3,
-            "one_suit" => suits() == 1,
-            "at_least_two_suits" => suits() >= 2,
+            "three_suits" => self.suit_count() == 3,
+            "one_suit" => self.suit_count() == 1,
+            "at_least_two_suits" => self.suit_count() >= 2,
             "yao_jiu" => has_yaojiu(t, &[]),
             "triplet_kong_or_honor_pair" => !p.is_empty() || pair.is_some_and(TileKind::is_honor),
             "triplet_kong_or_dragon_pair" => !p.is_empty() || matches!(pair, Some(D(_))),
@@ -585,33 +691,49 @@ impl Interpretation<'_> {
             "all_winds" => t.iter().all(|v| matches!(v, W(_))),
             "bao_tou" => self.bao_tou(won),
             "soft_flower" => {
-                return Some(
-                    (winds
+                return Some(hand_count(
+                    winds
                         + light
                         + 2 * dark
                         + usize::from(
                             matches!(self.wait, ClosedWait | EdgeWait)
                                 || self.wait == SingleWait && self.unique_wait(),
-                        )) as u32,
-                )
+                        ),
+                ))
             }
             "can_qiang_jin" => self.d.pair.is_some() && c.wildcards.contains(&won),
-            "jin" => return Some(self.d.wildcards_used as u32),
+            "jin" => return Some(u32::from(self.d.wildcards_used)),
             "jin_que" => {
                 self.d.wildcards_used >= 2 && pair.is_some_and(|v| !self.physical.contains(&v))
             }
+            _ => return None,
+        };
+        Some(u32::from(ok))
+    }
+
+    fn flower_count(&self, name: &str) -> Option<u32> {
+        let c = &self.input.context;
+        let h = &self.input.hand;
+        let pair = self.d.pair;
+        let p = &self.pungs;
+        let series = |start| {
+            Flower::STANDARD_EIGHT[start..start + 4]
+                .iter()
+                .all(|&f| h.flowers.contains(&TileKind::Flower(f)))
+        };
+        let ok = match name {
             "seat_flower" | "zheng_hua" | "fourth_flower" => {
                 let number = if name == "fourth_flower" {
                     4
                 } else {
                     c.seat_wind as u8 + 1
                 };
-                return Some(
+                return Some(hand_count(
                     h.flowers
                         .iter()
                         .filter(|&&v| self.flower_number(v, name == "zheng_hua") == Some(number))
-                        .count() as u32,
-                );
+                        .count(),
+                ));
             }
             "four_seasons" => series(0),
             "four_plants" => series(4),
@@ -626,12 +748,12 @@ impl Interpretation<'_> {
                 )
             }
             "east_or_north_nonseat_triplet" => {
-                return Some(
+                return Some(hand_count(
                     [Wind::East, Wind::North]
                         .iter()
                         .filter(|&&w| w != c.seat_wind && p.contains(&W(w)))
-                        .count() as u32,
-                )
+                        .count(),
+                ))
             }
             "all_runs_dots_pair" => {
                 self.all_runs() && pair.and_then(TileKind::suit) == Some(Suit::Tong)
@@ -640,4 +762,11 @@ impl Interpretation<'_> {
         };
         Some(u32::from(ok))
     }
+}
+struct GroupCounts {
+    dragons: usize,
+    winds: usize,
+    concealed: usize,
+    dark: usize,
+    light: usize,
 }
