@@ -520,15 +520,12 @@ struct BatchGame {
 
 impl BatchGame {
     fn new(ruleset: &ResolvedRuleset, base_seed: u64, index: usize) -> Self {
+        let dealer_index = index % ruleset.seat_count().as_usize();
         Self {
             index,
             id: GameId::new(format!("batch-{}-{base_seed}-{index}", ruleset.id.0)),
             seed: ShuffleSeed(base_seed.wrapping_add(index as u64)),
-            dealer: ruleset
-                .seat_count()
-                .seats()
-                .nth(index % ruleset.seat_count().as_usize())
-                .unwrap_or(SeatId::EAST),
+            dealer: SeatId(dealer_index.to_le_bytes()[0]),
         }
     }
 }

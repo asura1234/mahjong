@@ -270,15 +270,21 @@ impl Game {
             if *a == Action::OpeningWin
                 && self.rules.setup.tile_inventory == TileInventorySpec::Malaysian3p84
             {
-                if let EventKind::HandStarted(deal) = &self.events[0].kind {
-                    if let Some(hand) = deal.hands.get(p) {
-                        return hand
-                            .iter()
-                            .filter(|t| t.1 == TileKind::Joker(JokerSlot::General))
-                            .count()
-                            .to_le_bytes()[0];
-                    }
+                #[expect(
+                    clippy::expect_used,
+                    reason = "HandStarted records every seat's hand before flower replacements"
+                )]
+                let hand = if let EventKind::HandStarted(deal) = &self.events[0].kind {
+                    deal.hands.get(p)
+                } else {
+                    None
                 }
+                .expect("Malaysian opening win requires the seat's initially dealt hand");
+                return hand
+                    .iter()
+                    .filter(|t| t.1 == TileKind::Joker(JokerSlot::General))
+                    .count()
+                    .to_le_bytes()[0];
             }
             seat.hand
                 .iter()

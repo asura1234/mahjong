@@ -6,7 +6,7 @@ use mahjong_rules_presets::{hubei_hunan::hubei_kawuxing, sichuan_xuezhan};
 use mahjong_types::*;
 
 #[path = "../src/lib.rs"]
-pub mod fixture;
+mod fixture;
 use fixture::{furiten_pair, handle, m, p, ring, t, waiting_on_five, Table, E, N, S, W};
 
 // Include the bot manifest in the compilation dependency graph. Catch renamed

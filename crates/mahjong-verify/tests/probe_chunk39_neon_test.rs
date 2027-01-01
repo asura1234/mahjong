@@ -2,7 +2,7 @@ use mahjong_core::input::build_policy_input;
 use mahjong_types::{ArrangementMode, DiscardMode, NativeScore};
 
 #[path = "../src/lib.rs"]
-pub mod fixture;
+mod fixture;
 use fixture::furiten_pair;
 
 #[test]

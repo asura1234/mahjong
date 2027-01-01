@@ -77,17 +77,20 @@ impl Game {
         }
         events
     }
-    fn checkpoint_point(&self, events: &[Event]) -> ReplayPoint {
-        ReplayPoint {
-            sequence: EventId(events.len() as u64),
-            branch: self.s.branch,
-            hand: HAND,
-        }
+    fn checkpoint_point(events: &[Event]) -> ReplayPoint {
+        #[expect(
+            clippy::expect_used,
+            reason = "Every checkpoint includes the mandatory HandStarted event"
+        )]
+        let last = events
+            .last()
+            .expect("a checkpoint must include HandStarted");
+        point(last)
     }
 
     pub fn full_record(&self) -> FullRecord {
         let mut events = self.checkpoint_events();
-        let resume_point = self.checkpoint_point(&events);
+        let resume_point = Self::checkpoint_point(&events);
         // Rewinding changes the active cursor only. Snapshots and saved
         // training positions, in contrast, intentionally omit the future.
         events.extend_from_slice(&self.future);
@@ -112,7 +115,7 @@ impl Game {
     }
     pub fn snapshot(&self) -> Snapshot {
         let events = self.checkpoint_events();
-        let cursor = self.checkpoint_point(&events);
+        let cursor = Self::checkpoint_point(&events);
         let window = &self.s.window;
         let pending_window = self.s.result.is_none().then(|| PendingWindowSnapshot {
             durable_replies: window.durable_replies.len(),
