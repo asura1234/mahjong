@@ -556,4 +556,70 @@ describe('mahjong-app composition facade and read-only QA bridge', () => {
 
     await h.cleanup();
   });
+
+  it('renders localized DisambiguationModal options with zero raw JSON when multiple chi choices exist', async () => {
+    const h = createHarness();
+    const baseLoad = h.engine.loadFixture.bind(h.engine);
+    const wrappedHost: MahjongHostBindings = {
+      ...h.host,
+      engine: {
+        ...h.engine,
+        loadFixture: async (req) => {
+          const proj = await baseLoad(req);
+          const hand = proj.seat_view.hand;
+          const h0 = hand[0]?.handle ?? 0;
+          const h1 = hand[1]?.handle ?? 1;
+          const h2 = hand[2]?.handle ?? 2;
+          return {
+            ...proj,
+            phase: 'response',
+            human_decision:
+              proj.human_decision !== null
+                ? {
+                    ...proj.human_decision,
+                    offered: {
+                      source: 'Discard',
+                      from: 3,
+                      kind: { Suited: { suit: 'Tong', rank: 2 } },
+                    },
+                    legal_actions: [{ Chi: [h0, h1] }, { Chi: [h1, h2] }, 'Pass'],
+                  }
+                : null,
+          };
+        },
+        submitAction: async () => ({
+          bot_steps: [],
+          visible_delta: { branch: 0, hand: 0, seat: 0, cursor_offset: 0, events: [] },
+          view: await h.engine.seatView(),
+        }),
+      },
+    };
+
+    await act(async () => {
+      h.root.render(<MahjongApp host={wrappedHost} disableLiveTicker={true} />);
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    const qa = window.__MAHJONG_QA__;
+    await act(async () => {
+      await qa?.loadFixture('multi-ruleset-smoke', 1010, 'mcr-144');
+    });
+    await act(async () => {
+      clickTestId(h.container, 'call-btn-chi');
+      await new Promise((r) => setTimeout(r, 20));
+    });
+
+    const modal = h.container.querySelector('[data-testid="chooseChi-modal"]');
+    expect(modal).not.toBeNull();
+    const opt0 = h.container.querySelector<HTMLButtonElement>('[data-testid="disambiguation-option-0"]');
+    expect(opt0).not.toBeNull();
+    expect(opt0?.textContent).toContain('·');
+    expect(modal?.textContent).not.toContain('{"');
+    await act(async () => {
+      opt0?.click();
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    expect(h.container.querySelector('[data-testid="chooseChi-modal"]')).toBeNull();
+
+    await h.cleanup();
+  });
 });

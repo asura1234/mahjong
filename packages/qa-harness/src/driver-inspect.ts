@@ -22,6 +22,9 @@ const FORBIDDEN_COPY_PATTERNS: readonly RegExp[] = [
   /人工知能/,
   /인공지능/,
   /\b(?:LLM|WASM|IPC|JSONL|GPT|Claude|DeepSeek|Gemini|AlphaGo|Suphx|Mortal|Botzone)\b/i,
+  /\{\s*"(?:Chi|Pong|Kong|Exchange|Discard|ChooseMissingSuit|Arrange|Declare|Riichi|Open|Concealed|Added|SpecialSingle|Suited|Wind|Dragon|Flower|Animal|Joker)"\s*:/,
+  /\{\s*"[A-Za-z_][A-Za-z0-9_]*"\s*:\s*(?:\[|\{|"|-?\d|true|false|null)/,
+  /\b(?:RestrictedBy|RuleId|EngineError|BindingError|SeatTileId)\s*\(/,
 ];
 
 interface RawQaInspect {

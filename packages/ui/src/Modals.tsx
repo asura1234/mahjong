@@ -6,10 +6,13 @@ import type {
   LocaleCode,
   SavedGameSummary,
   SeatProjectionResponse,
+  TileKind,
+  TileRef,
   Transfer,
 } from '@mahjong/ui-contract';
 import { useTranslation } from 'react-i18next';
 
+import { formatDisambiguationOption } from './disambiguation.js';
 import { getSeatNameKey, resolveUiLocale } from './seat-labels.js';
 
 function formatRatio(ratio: ExactRatio): string {
@@ -193,6 +196,9 @@ export function SettlementModal({ projection, onPlayAgain, onReturnHome }: Settl
 export interface DisambiguationModalProps {
   readonly kind: 'chooseChi' | 'chooseKong';
   readonly options: readonly Action[];
+  readonly hand?: readonly TileRef[];
+  readonly offeredTile?: TileKind | null;
+  readonly locale?: LocaleCode;
   readonly onSelect: (action: Action) => void;
   readonly onClose: () => void;
 }
@@ -200,17 +206,26 @@ export interface DisambiguationModalProps {
 export function DisambiguationModal({
   kind,
   options,
+  hand = [],
+  offeredTile = null,
+  locale,
   onSelect,
   onClose,
 }: DisambiguationModalProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const activeLocale = locale ?? resolveUiLocale(i18n.language);
 
   return (
     <div className="mj-modal-backdrop" role="dialog" aria-modal="true" data-testid={`${kind}-modal`}>
       <div className="mj-modal-panel">
         <header className="mj-modal-header">
           <h2>{kind === 'chooseChi' ? t('table.chooseChiTitle') : t('table.chooseKongTitle')}</h2>
-          <button type="button" className="mj-glass-btn" onClick={onClose}>
+          <button
+            type="button"
+            className="mj-glass-btn"
+            data-testid="disambiguation-cancel-btn"
+            onClick={onClose}
+          >
             {t('app.cancel')}
           </button>
         </header>
@@ -220,9 +235,10 @@ export function DisambiguationModal({
               key={idx}
               type="button"
               className="mj-primary-btn"
+              data-testid={`disambiguation-option-${String(idx)}`}
               onClick={() => { onSelect(option); }}
             >
-              {JSON.stringify(option)}
+              {formatDisambiguationOption(kind, option, hand, offeredTile, activeLocale, t)}
             </button>
           ))}
         </div>

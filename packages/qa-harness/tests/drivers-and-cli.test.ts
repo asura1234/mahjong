@@ -1068,5 +1068,87 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
       preset: 'sanma-nuki',
     });
     expect(buildRpcPayload(parseCliArgv(['viewport', '1024x640', '--dpr', '2']))).toEqual({ size: '1024x640', dpr: 2 });
+
+    // D18 audit-text wire-JSON & Rust-error leak detection.
+    for (const leakedText of [
+      '{"Chi":[2,3]}',
+      '{"Kong":{"Concealed":[1,2,3,4]}}',
+      '{"Exchange":[0,1,2]}',
+      'RestrictedBy(RuleId("ding_que"))',
+    ]) {
+      const leakPage = {
+        ...createMockPage(),
+        evaluate: vi.fn(() =>
+          Promise.resolve({
+            raw: {
+              screen: 'table',
+              phase: 'response',
+              game_id: 'g-leak',
+              preset_id: 'mcr-144',
+              branch: 0,
+              offline: false,
+              modal_kind: 'chooseChi',
+              locale: 'zh-Hans',
+              last_notice: null,
+              practice_god_view_used: false,
+              god_view_open: false,
+              canvas_frame_seq: 1,
+              layout: null,
+              timers: { discard_remaining_ms: null, response_remaining_ms: 3000, paused: true },
+              gesture_diagnostics: { committed_commands_count: 0, cancelled_gestures_count: 0, active_pointer_owners: [] },
+              seat_view: null,
+              god_view: null,
+              visible_text: ['选择吃牌组合', leakedText],
+            },
+            actionButtons: [],
+            viewportWidth: 1440,
+            viewportHeight: 900,
+            dpr: 2,
+          }),
+        ),
+      } as unknown as Page;
+      const audit = await auditPageText(leakPage, session);
+      expect(audit.ok, `Expected auditPageText to flag "${leakedText}"`).toBe(false);
+      expect(audit.violations.length).toBeGreaterThan(0);
+    }
+
+    // Polish 3: locale & setting fast-reject when on setup screen or Settings button absent.
+    const setupPage = {
+      ...createMockPage({ buttonCount: 0 }),
+      evaluate: vi.fn(() =>
+        Promise.resolve({
+          raw: {
+            screen: 'setup',
+            phase: null,
+            game_id: null,
+            preset_id: null,
+            branch: null,
+            offline: false,
+            modal_kind: null,
+            locale: 'zh-Hans',
+            last_notice: null,
+            practice_god_view_used: false,
+            god_view_open: false,
+            canvas_frame_seq: 0,
+            layout: null,
+            timers: { discard_remaining_ms: null, response_remaining_ms: null, paused: true },
+            gesture_diagnostics: { committed_commands_count: 0, cancelled_gestures_count: 0, active_pointer_owners: [] },
+            seat_view: null,
+            god_view: null,
+          },
+          actionButtons: [],
+          viewportWidth: 1440,
+          viewportHeight: 900,
+          dpr: 2,
+        }),
+      ),
+    } as unknown as Page;
+    const locRej = await runLocaleCommand(setupPage, session, 'en');
+    expect(locRej.status).toBe('rejected');
+    expect(locRej.reason).toContain('setup');
+
+    const noBtnPage = createMockPage({ buttonCount: 0 });
+    const setRej = await runSettingCommand(noBtnPage, session, 'promptsEnabled', 'true', 'table');
+    expect(setRej.status).toBe('rejected');
   });
 });

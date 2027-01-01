@@ -135,6 +135,7 @@ export async function runActionCommand(
 async function dismissOpenModals(page: Page): Promise<void> {
   const closeSelectors = [
     '[data-testid="god-view-exit-btn"]',
+    '[data-testid="disambiguation-cancel-btn"]',
     '[data-testid="replay-close-btn"]',
     '[data-testid="settings-close-btn"]',
     '[data-testid="rules-close-btn"]',

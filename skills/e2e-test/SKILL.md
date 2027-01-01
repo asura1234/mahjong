@@ -32,19 +32,21 @@ Always give parallel sessions distinct `--session <id>` names. Ports, profiles (
 
 ## 3. Drive Black-Box QA Scenarios (Zero Backdoors)
 
-All gameplay interactions drive real timed Playwright pointer/keyboard events against published Canvas hit targets and visible DOM controls:
+All gameplay interactions drive real timed Playwright pointer/keyboard events against published Canvas hit targets and visible DOM controls. `--session <id>` is accepted either before or after `<subcommand>`:
 
 ```sh
-# Deterministic fixture or SavedPosition JSONL setup
+# Deterministic fixture (with optional --seed / --preset) or SavedPosition JSONL setup
 ./test load manual-sorting --session qa-web --json
-./test load two-row-hand --seed 1002 --session qa-electron --json
+./test --session qa-electron load two-row-hand --seed 1002 --json
+./test load multi-ruleset-smoke --preset mcr-144 --seed 1010 --session qa-web --json
 ./test load --position path/to/position.jsonl --session qa-web --json
 
-# Read-only inspection & forbidden-copy text audit
+# Read-only inspection & forbidden-copy / wire-JSON text audit
 ./test inspect --include-text --session qa-web --json
 ./test audit-text --session qa-web --json
 
 # Real timed pointer & keyboard gestures
+./test tap 1 --session qa-web --json
 ./test swap 1 2 --session qa-web --json
 ./test move 1 1:0 --session qa-web --json
 ./test split 5 --session qa-web --json
@@ -53,15 +55,21 @@ All gameplay interactions drive real timed Playwright pointer/keyboard events ag
 ./test drag-interrupt 1 --by settings --session qa-web --json
 ./test press-over-overlay hud-settings-btn --release-on-tile 1 --session qa-web --json
 ./test discard 1 --session qa-web --json
+./test discard 1 --gesture swipe --session qa-web --json
+./test swipe-discard drawn --session qa-web --json
 ./test draw-gesture cancel --session qa-web --json
 ./test skip-animation click --session qa-web --json
 
-# HUD actions, navigation, timers, offline mode, settings, locale, god view
+# HUD actions (including disambiguation modal options), navigation, timers, offline, settings, viewport, locale, god view
 ./test action pong --session qa-web --json
+./test action disambiguation-option-0 --session qa-web --json
 ./test undo --session qa-web --json
 ./test view-mode god --session qa-web --json
 ./test view-mode seat --session qa-web --json
 ./test setting promptsEnabled true --panel table --session qa-web --json
+./test setting feltColor "#1b4f5c" --panel table --session qa-web --json
+./test setting tileBackColor "#1d4f91" --panel table --session qa-web --json
+./test viewport 1024x640 --dpr 1 --session qa-web --json
 ./test locale en --session qa-web --json
 ./test clock advance 3000 --session qa-web --json
 ./test network offline --session qa-web --json
@@ -70,8 +78,9 @@ All gameplay interactions drive real timed Playwright pointer/keyboard events ag
 
 ### Mandatory Assertions
 - `inspect`: verify `concealed_tiles` is strictly `null` for all opponent seats unless `god_view_open` is `true`, and `drawn_tile.row === 0` (lower row).
-- `audit-text`: verify `ok: true` and `violations: []` (zero forbidden AI/model/acronym copy).
+- `audit-text`: verify `ok: true` and `violations: []` (zero forbidden AI/model/acronym copy and zero wire-JSON or raw-handle leaks).
 - `discard`: never auto-retry blindly if `status === "target_changed"`.
+- `locale`: requires a screen with the Settings button (`home` or `table`, or open Settings modal); fast-rejects with `status: "rejected"` on screens like `setup`.
 
 ## 4. Inspect Universal NDJSON Logs
 

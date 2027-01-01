@@ -600,4 +600,134 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
     c3.remove();
     await bridge.dispose();
   });
+
+  it('formats chooseChi and chooseKong disambiguation options across all 5 locales with stable testids and zero raw JSON', () => {
+    const sampleHand = [
+      { handle: 10, kind: { Suited: { suit: 'Tong', rank: 1 } } },
+      { handle: 11, kind: { Suited: { suit: 'Tong', rank: 3 } } },
+      { handle: 12, kind: { Suited: { suit: 'Tong', rank: 4 } } },
+      { handle: 20, kind: { Suited: { suit: 'Wan', rank: 5 } } },
+      { handle: 21, kind: { Wind: 'East' } },
+      { handle: 22, kind: { Dragon: 'Red' } },
+    ] as const;
+    const offeredTile = { Suited: { suit: 'Tong', rank: 2 } } as const;
+
+    const assertLocaleRendering = (locale: 'zh-Hans' | 'zh-Hant' | 'en' | 'ja' | 'ko'): void => {
+      const i18n = createMahjongI18n(locale);
+      const container = document.createElement('div');
+      document.body.appendChild(container);
+      const root = createRoot(container);
+      const onSelect = vi.fn();
+      const onClose = vi.fn();
+
+      act(() => {
+        root.render(
+          <I18nextProvider i18n={i18n}>
+            <DisambiguationModal
+              kind="chooseChi"
+              options={[
+                { Chi: [11, 10] },
+                { Chi: [11, 12] },
+                { Chi: null },
+                { Chi: [999, 998] },
+                'Pass',
+              ]}
+              hand={sampleHand}
+              offeredTile={offeredTile}
+              locale={locale}
+              onSelect={onSelect}
+              onClose={onClose}
+            />
+            <DisambiguationModal
+              kind="chooseKong"
+              options={[
+                { Kong: 'Unspecified' },
+                { Kong: { Open: [20, 20, 20] } },
+                { Kong: { Open: [999, 998, 997] } },
+                { Kong: { Concealed: [21, 21, 21, 21] } },
+                { Kong: { Concealed: [999, 998, 997, 996] } },
+                { Kong: { Added: [0, 22] } },
+                { Kong: { Added: [0, 999] } },
+                { Kong: { SpecialSingle: 21 } },
+                { Kong: { SpecialSingle: 999 } },
+                'Pass',
+              ]}
+              hand={sampleHand}
+              offeredTile={offeredTile}
+              locale={locale}
+              onSelect={onSelect}
+              onClose={onClose}
+            />
+          </I18nextProvider>,
+        );
+      });
+
+      const chiModal = container.querySelector<HTMLElement>('[data-testid="chooseChi-modal"]');
+      const kongModal = container.querySelector<HTMLElement>('[data-testid="chooseKong-modal"]');
+      if (chiModal === null || kongModal === null) {
+        throw new Error('Expected disambiguation modals to render');
+      }
+
+      const chiOpt0 = getButton(chiModal, 'disambiguation-option-0');
+      const chiOpt1 = getButton(chiModal, 'disambiguation-option-1');
+      expect(chiOpt0.textContent).toContain('·');
+      expect(chiOpt1.textContent).toContain('·');
+
+      const expectedByLocale: Partial<
+        Record<
+          typeof locale,
+          { readonly chi0: string; readonly chi1: string; readonly kong1: string; readonly kong2: string; readonly kong3: string; readonly kong5: string; readonly kong7: string }
+        >
+      > = {
+        'zh-Hans': {
+          chi0: '一筒 · 三筒',
+          chi1: '三筒 · 四筒',
+          kong1: '明杠 · 五万',
+          kong2: '明杠 · 二筒',
+          kong3: '暗杠 · 东风',
+          kong5: '补杠 · 红中',
+          kong7: '杠 · 东风',
+        },
+        en: {
+          chi0: '1p · 3p',
+          chi1: '3p · 4p',
+          kong1: 'Open Kong · 5m',
+          kong2: 'Open Kong · 2p',
+          kong3: 'Concealed Kong · East',
+          kong5: 'Added Kong · Red Dragon',
+          kong7: 'Kong · East',
+        },
+      };
+      const expected = expectedByLocale[locale];
+      if (expected !== undefined) {
+        expect(chiOpt0.textContent).toBe(expected.chi0);
+        expect(chiOpt1.textContent).toBe(expected.chi1);
+        expect(getButton(kongModal, 'disambiguation-option-1').textContent).toBe(expected.kong1);
+        expect(getButton(kongModal, 'disambiguation-option-2').textContent).toBe(expected.kong2);
+        expect(getButton(kongModal, 'disambiguation-option-3').textContent).toBe(expected.kong3);
+        expect(getButton(kongModal, 'disambiguation-option-5').textContent).toBe(expected.kong5);
+        expect(getButton(kongModal, 'disambiguation-option-7').textContent).toBe(expected.kong7);
+      }
+
+      const fullText = container.textContent;
+      expect(fullText).not.toContain('{"');
+      expect(fullText).not.toContain('999');
+
+      act(() => {
+        chiOpt0.click();
+        getButton(chiModal, 'disambiguation-cancel-btn').click();
+      });
+      expect(onSelect).toHaveBeenCalledWith({ Chi: [11, 10] });
+      expect(onClose).toHaveBeenCalled();
+
+      act(() => {
+        root.unmount();
+      });
+      container.remove();
+    };
+
+    for (const locale of ['zh-Hans', 'zh-Hant', 'en', 'ja', 'ko'] as const) {
+      assertLocaleRendering(locale);
+    }
+  });
 });

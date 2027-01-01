@@ -53,7 +53,17 @@ export async function runSettingCommand(
   const before = await inspectPage(page, session);
   const openBtn = panel === 'table' ? '[data-testid="hud-settings-btn"]' : '[data-testid="home-settings-btn"]';
   const hadModal = before.modal_kind === 'settings';
-  if (!hadModal && (await page.locator(openBtn).count()) > 0) {
+  if (!hadModal) {
+    if ((await page.locator(openBtn).count()) === 0) {
+      return {
+        status: 'rejected',
+        command_dispatched: cmd,
+        reason: `Settings control is not accessible from screen "${before.screen}"`,
+        before,
+        after: before,
+        artifacts: buildLogArtifacts(session),
+      };
+    }
     await page.locator(openBtn).click();
     await page.waitForTimeout(WAIT_SHORT_MS);
   }
@@ -71,19 +81,29 @@ export async function runLocaleCommand(
   session: SessionRecord,
   rawLocale: string,
 ): Promise<QaCommandResponse> {
+  const cmd = `locale ${rawLocale}`;
+  const before = await inspectPage(page, session);
   const mapped = LOCALE_MAP[rawLocale];
   if (mapped === undefined) {
-    const before = await inspectPage(page, session);
     return {
       status: 'rejected',
-      command_dispatched: `locale ${rawLocale}`,
+      command_dispatched: cmd,
       reason: `Unsupported locale "${rawLocale}"`,
       before,
       after: before,
       artifacts: buildLogArtifacts(session),
     };
   }
-  const before = await inspectPage(page, session);
+  if (before.modal_kind !== 'settings' && before.screen !== 'table' && before.screen !== 'home') {
+    return {
+      status: 'rejected',
+      command_dispatched: cmd,
+      reason: `Locale cannot be changed from screen "${before.screen}" without Settings button`,
+      before,
+      after: before,
+      artifacts: buildLogArtifacts(session),
+    };
+  }
   const panel = before.screen === 'table' ? 'table' : 'game';
   return runSettingCommand(page, session, 'locale', mapped, panel);
 }

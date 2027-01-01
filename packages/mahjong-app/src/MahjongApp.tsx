@@ -113,6 +113,63 @@ function useAppHostEffects(
   }, [disableLiveTicker, host.clock, store]);
 }
 
+function ActiveModalDialog({
+  state,
+  activePreset,
+  store,
+}: {
+  readonly state: GameStoreState;
+  readonly activePreset: PresetCatalogEntry | null;
+  readonly store: GameStore;
+}) {
+  const modal = state.modal;
+  if (modal === null) {
+    return null;
+  }
+  switch (modal.kind) {
+    case 'settings':
+      return (
+        <SettingsModal
+          scope={modal.scope}
+          preferences={state.preferences}
+          onUpdate={store.updatePreferences}
+          onClose={store.closeModal}
+        />
+      );
+    case 'rules':
+      return <RulesModal preset={activePreset} onClose={store.closeModal} />;
+    case 'replay':
+      return (
+        <ReplayModal
+          savedGames={state.savedGames}
+          onResume={(gameId) => void store.resumeSavedGame(gameId)}
+          onClose={store.closeModal}
+        />
+      );
+    case 'settlement':
+      return state.projection !== null ? (
+        <SettlementModal
+          projection={state.projection}
+          onPlayAgain={() => void store.startMatch()}
+          onReturnHome={store.returnHome}
+        />
+      ) : null;
+    case 'chooseChi':
+    case 'chooseKong':
+      return state.projection !== null ? (
+        <DisambiguationModal
+          kind={modal.kind}
+          options={modal.options}
+          hand={state.projection.seat_view.hand}
+          offeredTile={state.projection.human_decision?.offered?.kind ?? null}
+          locale={state.preferences.locale}
+          onSelect={(action) => void store.submitAction(action, true)}
+          onClose={store.closeModal}
+        />
+      ) : null;
+  }
+}
+
 function MahjongModalHost({
   state,
   activePreset,
@@ -131,44 +188,7 @@ function MahjongModalHost({
           onExit={store.closeGodView}
         />
       ) : null}
-
-      {state.modal?.kind === 'settings' ? (
-        <SettingsModal
-          scope={state.modal.scope}
-          preferences={state.preferences}
-          onUpdate={store.updatePreferences}
-          onClose={store.closeModal}
-        />
-      ) : null}
-
-      {state.modal?.kind === 'rules' ? (
-        <RulesModal preset={activePreset} onClose={store.closeModal} />
-      ) : null}
-
-      {state.modal?.kind === 'replay' ? (
-        <ReplayModal
-          savedGames={state.savedGames}
-          onResume={(gameId) => void store.resumeSavedGame(gameId)}
-          onClose={store.closeModal}
-        />
-      ) : null}
-
-      {state.modal?.kind === 'settlement' && state.projection !== null ? (
-        <SettlementModal
-          projection={state.projection}
-          onPlayAgain={() => void store.startMatch()}
-          onReturnHome={store.returnHome}
-        />
-      ) : null}
-
-      {state.modal?.kind === 'chooseChi' || state.modal?.kind === 'chooseKong' ? (
-        <DisambiguationModal
-          kind={state.modal.kind}
-          options={state.modal.options}
-          onSelect={(action) => void store.submitAction(action, true)}
-          onClose={store.closeModal}
-        />
-      ) : null}
+      <ActiveModalDialog state={state} activePreset={activePreset} store={store} />
     </>
   );
 }
