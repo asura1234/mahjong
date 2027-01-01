@@ -914,9 +914,11 @@ impl Hand<'_> {
                 };
                 tiles.swap_remove(i);
             }
-            let Some(bag) = bag(&tiles, &[], &[]) else {
-                return false;
-            };
+            #[expect(
+                clippy::expect_used,
+                reason = "Preserve the fail-fast invariant when rebuilding represented faces overflows u8 capacity so Not(AllOf(..)) cannot turn overflow into a false positive."
+            )]
+            let bag = bag(&tiles, &[], &[]).expect("represented faces");
             let h = Hand {
                 tiles: &tiles,
                 bag,
