@@ -1,4 +1,4 @@
-import { getTileDisplayName } from '@mahjong/i18n';
+import { getPresetDisplayName, getTileDisplayName } from '@mahjong/i18n';
 import type {
   Action,
   LocaleCode,
@@ -9,6 +9,7 @@ import type {
 import { useTranslation } from 'react-i18next';
 
 import { EXCHANGE_REQUIRED_COUNT } from './constants.js';
+import { getSeatNameKey, getSeatVisualPosition } from './seat-labels.js';
 
 export type HudCallKind = 'chi' | 'pong' | 'kong' | 'win' | 'pass';
 
@@ -68,6 +69,7 @@ function suitLabelKey(suit: Suit): 'table.suitWan' | 'table.suitTong' | 'table.s
 function HudTopBar(props: Pick<
   TableHudProps,
   | 'projection'
+  | 'locale'
   | 'godViewOpen'
   | 'onUndo'
   | 'onToggleGodView'
@@ -77,11 +79,16 @@ function HudTopBar(props: Pick<
 >) {
   const { t } = useTranslation();
   const canUndo = props.projection.undo_points.length > 1;
+  const presetLabel = getPresetDisplayName(
+    props.projection.preset_id,
+    props.projection.preset_name,
+    props.locale,
+  );
   return (
     <header className="mj-hud-topbar">
       <div className="mj-hud-group">
         <button type="button" className="mj-glass-btn" data-testid="hud-rules-btn" onClick={props.onOpenRules}>
-          {props.projection.preset_name}
+          {presetLabel}
         </button>
         <span className="mj-hud-chip" data-testid="hud-remaining">
           {t('table.remaining')} {props.projection.seat_view.remaining}
@@ -229,12 +236,10 @@ function HudCallBar(props: {
 export function TableHud(props: TableHudProps) {
   const { t } = useTranslation();
   const allowsChi = props.preset?.rules_summary.capabilities.supported_calls.includes('chi') ?? false;
-  const seatNames = [
-    t('setup.names.self'),
-    t('setup.names.right'),
-    t('setup.names.across'),
-    t('setup.names.left'),
-  ] as const;
+  const seatCount = props.projection.seat_count;
+  const seatNames = props.projection.seat_view.table.map((pub) =>
+    t(getSeatNameKey(pub.seat, seatCount)),
+  );
 
   return (
     <div className="mj-hud" data-testid="table-hud">
@@ -249,13 +254,16 @@ export function TableHud(props: TableHudProps) {
       <div className="mj-player-plaques">
         {props.projection.seat_view.table.map((pub) => {
           const isTurn = props.projection.seat_view.turn === pub.seat;
+          const pos = getSeatVisualPosition(pub.seat, seatCount);
+          const seatLabel = t(getSeatNameKey(pub.seat, seatCount));
           return (
             <div
               key={pub.seat}
-              className={`mj-plaque seat-${String(pub.seat)}${isTurn ? ' active' : ''}${pub.active ? '' : ' retired'}`}
+              className={`mj-plaque pos-${pos} seat-${String(pub.seat)}${isTurn ? ' active' : ''}${pub.active ? '' : ' retired'}`}
               data-testid={`plaque-seat-${String(pub.seat)}`}
+              data-seat-pos={pos}
             >
-              <span className="mj-plaque-name">{seatNames[pub.seat] ?? `Seat ${String(pub.seat)}`}</span>
+              <span className="mj-plaque-name">{seatLabel}</span>
               <span className="mj-plaque-score">{pub.score}</span>
               {pub.missing_suit !== null ? (
                 <span className="mj-missing-badge">

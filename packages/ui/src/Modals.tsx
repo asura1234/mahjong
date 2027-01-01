@@ -1,14 +1,28 @@
-import { getTileDisplayName } from '@mahjong/i18n';
+import { getPresetDisplayName, getTileDisplayName } from '@mahjong/i18n';
 import type {
   Action,
+  ExactRatio,
   GodViewResponse,
   LocaleCode,
   SavedGameSummary,
   SeatProjectionResponse,
+  Transfer,
 } from '@mahjong/ui-contract';
 import { useTranslation } from 'react-i18next';
 
-import { GOD_VIEW_WALL_PREVIEW_LIMIT } from './constants.js';
+import { getSeatNameKey, resolveUiLocale } from './seat-labels.js';
+
+function formatRatio(ratio: ExactRatio): string {
+  return ratio.den === 1 ? String(ratio.num) : `${String(ratio.num)}/${String(ratio.den)}`;
+}
+
+function formatTransferReason(reason: Transfer['reason']): string {
+  if (typeof reason === 'string') {
+    return reason;
+  }
+  const [key] = Object.keys(reason);
+  return key ?? 'Transfer';
+}
 
 export interface ReplayModalProps {
   readonly savedGames: readonly SavedGameSummary[];
@@ -17,7 +31,8 @@ export interface ReplayModalProps {
 }
 
 export function ReplayModal({ savedGames, onResume, onClose }: ReplayModalProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = resolveUiLocale(i18n.language);
 
   return (
     <div className="mj-modal-backdrop" role="dialog" aria-modal="true" data-testid="replay-modal">
@@ -41,7 +56,7 @@ export function ReplayModal({ savedGames, onResume, onClose }: ReplayModalProps)
               {savedGames.map((entry) => (
                 <li key={entry.game_id} className="mj-replay-item">
                   <div>
-                    <strong>{entry.preset_name}</strong>
+                    <strong>{getPresetDisplayName(entry.preset_id, entry.preset_name, locale)}</strong>
                     <div className="mj-replay-meta">
                       <span>
                         {entry.status === 'in_progress'
@@ -86,6 +101,17 @@ export function SettlementModal({ projection, onPlayAgain, onReturnHome }: Settl
   if (result === null) {
     return null;
   }
+  const seatCount = projection.seat_count;
+  const settlement = projection.settlement ?? null;
+  const reasonKey = settlement !== null ? `settlement.reason.${settlement.reason}` : null;
+  const transfers = settlement?.transfers ?? [];
+
+  const seatLabel = (account: Transfer['from']): string => {
+    if (account === 'DepositPool') {
+      return t('settlement.seat');
+    }
+    return t(getSeatNameKey(account.Seat, seatCount));
+  };
 
   return (
     <div
@@ -97,6 +123,11 @@ export function SettlementModal({ projection, onPlayAgain, onReturnHome }: Settl
       <div className="mj-modal-panel">
         <header className="mj-modal-header">
           <h2>{t('settlement.title')}</h2>
+          {reasonKey !== null ? (
+            <span className="mj-hud-chip" data-testid="settlement-reason">
+              {t('settlement.reasonLabel')}: {t(reasonKey, { defaultValue: settlement?.reason ?? '' })}
+            </span>
+          ) : null}
         </header>
         <table className="mj-settlement-table">
           <thead>
@@ -109,16 +140,10 @@ export function SettlementModal({ projection, onPlayAgain, onReturnHome }: Settl
           <tbody>
             {result.final_scores.map(([seat, score]) => {
               const beanEntry = result.net_beans.find(([s]) => s === seat);
-              let beanText = '0';
-              if (beanEntry !== undefined) {
-                beanText =
-                  beanEntry[1].den === 1
-                    ? String(beanEntry[1].num)
-                    : `${String(beanEntry[1].num)}/${String(beanEntry[1].den)}`;
-              }
+              const beanText = beanEntry !== undefined ? formatRatio(beanEntry[1]) : '0';
               return (
                 <tr key={seat}>
-                  <td>{seat}</td>
+                  <td>{t(getSeatNameKey(seat, seatCount))}</td>
                   <td>{score}</td>
                   <td>{beanText}</td>
                 </tr>
@@ -126,6 +151,22 @@ export function SettlementModal({ projection, onPlayAgain, onReturnHome }: Settl
             })}
           </tbody>
         </table>
+        {transfers.length > 0 ? (
+          <div className="mj-settlement-breakdown" data-testid="settlement-breakdown">
+            <h3>{t('settlement.breakdownTitle')}</h3>
+            <ul>
+              {transfers.map((tr, idx) => (
+                <li key={idx}>
+                  {seatLabel(tr.from)} → {seatLabel(tr.to)} ·{' '}
+                  {t(`settlement.transferReason.${formatTransferReason(tr.reason)}`, {
+                    defaultValue: formatTransferReason(tr.reason),
+                  })}{' '}
+                  ({formatRatio(tr.native)} / {formatRatio(tr.beans)})
+                </li>
+              ))}
+            </ul>
+          </div>
+        ) : null}
         <footer className="mj-modal-footer">
           <button
             type="button"
@@ -198,6 +239,7 @@ export interface GodViewOverlayProps {
 
 export function GodViewOverlay({ godView, locale, onExit }: GodViewOverlayProps) {
   const { t } = useTranslation();
+  const seatCount = godView.seats.length;
 
   return (
     <aside className="mj-god-overlay" data-testid="god-view-overlay">
@@ -217,7 +259,7 @@ export function GodViewOverlay({ godView, locale, onExit }: GodViewOverlayProps)
         {godView.seats.map((seat) => (
           <div key={seat.seat} className="mj-god-seat">
             <strong>
-              Seat {seat.seat} ({seat.score})
+              {t(getSeatNameKey(seat.seat, seatCount))} ({seat.score})
             </strong>
             <div className="mj-god-tiles">
               {seat.hand.map((tile) => (
@@ -229,15 +271,8 @@ export function GodViewOverlay({ godView, locale, onExit }: GodViewOverlayProps)
           </div>
         ))}
       </div>
-      <div className="mj-god-wall">
-        <strong>{t('godView.wallRemaining', { count: godView.wall_remaining.length })}</strong>
-        <div className="mj-god-tiles">
-          {godView.wall_remaining.slice(0, GOD_VIEW_WALL_PREVIEW_LIMIT).map((kind, idx) => (
-            <span key={idx} className="mj-tile-pill">
-              {getTileDisplayName(kind, locale)}
-            </span>
-          ))}
-        </div>
+      <div className="mj-god-wall" data-testid="god-view-wall-count">
+        <strong>{t('godView.wallRemaining', { count: godView.remaining_wall_count })}</strong>
       </div>
     </aside>
   );

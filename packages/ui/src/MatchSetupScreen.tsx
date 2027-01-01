@@ -1,3 +1,4 @@
+import { getPresetDisplayName } from '@mahjong/i18n';
 import type { DifficultyId, PresetCatalogEntry } from '@mahjong/ui-contract';
 import { useTranslation } from 'react-i18next';
 
@@ -8,6 +9,7 @@ import {
   SEAT_COUNT_4,
   type OpponentSeat,
 } from './constants.js';
+import { resolveUiLocale } from './seat-labels.js';
 
 const DIFFICULTIES: readonly DifficultyId[] = [
   'beginner',
@@ -47,7 +49,12 @@ function PresetCardItem({
   onSelect,
   onToggleExpand,
 }: PresetCardProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = resolveUiLocale(i18n.language);
+  const displayName = getPresetDisplayName(preset.id, preset.name, locale);
+  const localizedCalls = preset.rules_summary.capabilities.supported_calls
+    .map((call) => t(`table.actions.${call}`, { defaultValue: call }))
+    .join(' / ');
   return (
     <article
       className={`mj-preset-card${isSelected ? ' selected' : ''}`}
@@ -61,7 +68,7 @@ function PresetCardItem({
           aria-pressed={isSelected}
           onClick={() => { onSelect(preset.id); }}
         >
-          <strong>{preset.name}</strong>
+          <strong>{displayName}</strong>
           <span className="mj-preset-meta">
             {preset.seat_count === SEAT_COUNT_3 ? t('setup.seatCount3') : t('setup.seatCount4')} ·{' '}
             {t('setup.tilesCount', { count: preset.rules_summary.total_tiles })}
@@ -95,8 +102,7 @@ function PresetCardItem({
               : t('rules.disabled')}
           </li>
           <li>
-            <b>{t('rules.calls')}:</b>{' '}
-            {preset.rules_summary.capabilities.supported_calls.join(' / ')}
+            <b>{t('rules.calls')}:</b> {localizedCalls}
           </li>
         </ul>
       ) : null}
@@ -160,17 +166,21 @@ export function MatchSetupScreen({
   onBack,
   onStart,
 }: MatchSetupScreenProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = resolveUiLocale(i18n.language);
   const needle = searchQuery.trim().toLowerCase();
   const filtered =
     needle.length === 0
       ? presets
-      : presets.filter(
-          (p) =>
+      : presets.filter((p) => {
+          const localized = getPresetDisplayName(p.id, p.name, locale).toLowerCase();
+          return (
+            localized.includes(needle) ||
             p.name.toLowerCase().includes(needle) ||
             p.id.toLowerCase().includes(needle) ||
-            p.family.toLowerCase().includes(needle),
-        );
+            p.family.toLowerCase().includes(needle)
+          );
+        });
 
   const selectedPreset = presets.find((p) => p.id === selectedPresetId) ?? presets[0] ?? null;
   const seatCount = selectedPreset?.seat_count ?? SEAT_COUNT_4;

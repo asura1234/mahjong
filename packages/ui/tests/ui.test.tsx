@@ -355,6 +355,31 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
         <SettlementModal
           projection={{
             ...projection,
+            settlement: {
+              reason: 'TargetWinnersReached',
+              transfers: [
+                {
+                  from: { Seat: 1 },
+                  to: { Seat: 0 },
+                  reason: 'SelfDrawWin',
+                  native: { num: 4, den: 1 },
+                  beans: { num: 400, den: 1 },
+                },
+                {
+                  from: 'DepositPool',
+                  to: { Seat: 0 },
+                  reason: { Violation: 'wrong_pong' },
+                  native: { num: 6, den: 1 },
+                  beans: { num: 600, den: 1 },
+                },
+              ],
+              final_hand_scores: [
+                [0, 12],
+                [1, -4],
+                [2, -4],
+                [3, -4],
+              ],
+            },
             result: {
               final_scores: [
                 [0, 12],
@@ -524,6 +549,55 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
     expect(onResume).toHaveBeenCalledWith('g-done');
     expect(onSelect).toHaveBeenCalledWith({ Chi: [0, 1] });
     setEl.unmount();
+
+    // Cover 3-seat sanma plaque mapping (seat 2 -> pos-left / 团子) and non-supported locale fallback.
+    const sanmaProj = await bridge.loadFixture({ fixture_id: 'multi-ruleset-smoke', preset_id: 'sanma-nuki' });
+    const i18nUnknown = createMahjongI18n('zh-Hans');
+    await i18nUnknown.changeLanguage('fr');
+    const c3 = document.createElement('div');
+    document.body.appendChild(c3);
+    const r3 = createRoot(c3);
+    act(() => {
+      r3.render(
+        <I18nextProvider i18n={i18nUnknown}>
+          <HomeScreen
+            defaultPreset={null}
+            offline={false}
+            onStartMatch={vi.fn()}
+            onOpenReplay={vi.fn()}
+            onOpenSettings={vi.fn()}
+            onOpenRules={vi.fn()}
+          />
+          <TableHud
+            projection={sanmaProj}
+            preset={null}
+            locale="zh-Hans"
+            promptsEnabled={false}
+            godViewOpen={false}
+            offline={false}
+            exchangeSelectedCount={0}
+            toastMessage={null}
+            hasAnimation={false}
+            onCall={vi.fn()}
+            onDraw={vi.fn()}
+            onConfirmExchange={vi.fn()}
+            onChooseMissingSuit={vi.fn()}
+            onUndo={vi.fn()}
+            onToggleGodView={vi.fn()}
+            onOpenTableSettings={vi.fn()}
+            onOpenRules={vi.fn()}
+            onReturnHome={vi.fn()}
+            onSkipAnimation={vi.fn()}
+          />
+        </I18nextProvider>,
+      );
+    });
+    expect(c3.querySelector('[data-testid="plaque-seat-2"]')?.getAttribute('data-seat-pos')).toBe('left');
+    expect(c3.querySelector('[data-seat-pos="top"]')).toBeNull();
+    act(() => {
+      r3.unmount();
+    });
+    c3.remove();
     await bridge.dispose();
   });
 });

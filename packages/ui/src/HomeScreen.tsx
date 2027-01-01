@@ -1,5 +1,8 @@
+import { getPresetDisplayName } from '@mahjong/i18n';
 import type { PresetCatalogEntry } from '@mahjong/ui-contract';
 import { useTranslation } from 'react-i18next';
+
+import { resolveUiLocale } from './seat-labels.js';
 
 export interface HomeScreenProps {
   readonly defaultPreset: PresetCatalogEntry | null;
@@ -18,7 +21,12 @@ export function HomeScreen({
   onOpenSettings,
   onOpenRules,
 }: HomeScreenProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = resolveUiLocale(i18n.language);
+  const presetLabel =
+    defaultPreset !== null
+      ? getPresetDisplayName(defaultPreset.id, defaultPreset.name, locale)
+      : getPresetDisplayName('sichuan-xuezhan', '四川血战到底', locale);
 
   return (
     <main className="mj-home" data-screen="home">
@@ -35,9 +43,7 @@ export function HomeScreen({
           </span>
           <div>
             <div className="mj-player-name">{t('home.playerName')}</div>
-            <div className="mj-player-sub">
-              {defaultPreset !== null ? defaultPreset.name : '四川血战到底'}
-            </div>
+            <div className="mj-player-sub">{presetLabel}</div>
           </div>
         </div>
 
@@ -60,7 +66,7 @@ export function HomeScreen({
           data-testid="home-rules-btn"
           onClick={onOpenRules}
         >
-          {defaultPreset !== null ? defaultPreset.name : t('home.viewRules')} · {t('home.viewRules')}
+          {defaultPreset !== null ? presetLabel : t('home.viewRules')} · {t('home.viewRules')}
         </button>
 
         <button

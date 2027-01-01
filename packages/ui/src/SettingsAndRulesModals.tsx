@@ -1,4 +1,4 @@
-import { LOCALE_DISPLAY_NAMES, SUPPORTED_LOCALES } from '@mahjong/i18n';
+import { getPresetDisplayName, LOCALE_DISPLAY_NAMES, SUPPORTED_LOCALES } from '@mahjong/i18n';
 import type {
   LocaleCode,
   PresetCatalogEntry,
@@ -8,6 +8,7 @@ import type {
 import { useTranslation } from 'react-i18next';
 
 import { DISCARD_OPTIONS } from './constants.js';
+import { resolveUiLocale } from './seat-labels.js';
 
 const FELT_SWATCHES = ['#14634b', '#1b4f5c', '#4a3040', '#2b4734'] as const;
 const BACK_SWATCHES = ['#1d806d', '#245885', '#8c3b32', '#6a5232'] as const;
@@ -105,6 +106,8 @@ export function SettingsModal({ scope, preferences, onUpdate, onClose }: Setting
                   type="button"
                   className={`mj-swatch${preferences.feltColor === color ? ' active' : ''}`}
                   style={{ backgroundColor: color }}
+                  data-testid={`setting-felt-${color.replace('#', '')}`}
+                  data-color={color}
                   aria-label={color}
                   onClick={() => { onUpdate({ feltColor: color }); }}
                 />
@@ -121,6 +124,8 @@ export function SettingsModal({ scope, preferences, onUpdate, onClose }: Setting
                   type="button"
                   className={`mj-swatch${preferences.tileBackColor === color ? ' active' : ''}`}
                   style={{ backgroundColor: color }}
+                  data-testid={`setting-back-${color.replace('#', '')}`}
+                  data-color={color}
                   aria-label={color}
                   onClick={() => { onUpdate({ tileBackColor: color }); }}
                 />
@@ -154,13 +159,16 @@ export interface RulesModalProps {
 }
 
 export function RulesModal({ preset, onClose }: RulesModalProps) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const locale = resolveUiLocale(i18n.language);
+  const presetName =
+    preset !== null ? getPresetDisplayName(preset.id, preset.name, locale) : null;
 
   return (
     <div className="mj-modal-backdrop" role="dialog" aria-modal="true" data-testid="rules-modal">
       <div className="mj-modal-panel">
         <header className="mj-modal-header">
-          <h2>{preset !== null ? `${preset.name} · ${t('rules.title')}` : t('rules.title')}</h2>
+          <h2>{presetName !== null ? `${presetName} · ${t('rules.title')}` : t('rules.title')}</h2>
           <button
             type="button"
             className="mj-glass-btn"

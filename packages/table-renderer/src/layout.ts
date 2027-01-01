@@ -275,9 +275,9 @@ export function computeTableHitLayout(
   }
 
   const drawnTile = findDrawnTarget(handRows);
+  const remLabel = scene.remaining_label ?? '余牌';
   const visibleTexts: string[] = [
-    scene.projection.preset_name,
-    String(scene.projection.seat_view.remaining),
+    `${remLabel} ${String(scene.projection.seat_view.remaining)}`,
   ];
   if (scene.timer_label !== null) {
     visibleTexts.push(scene.timer_label);

@@ -112,6 +112,29 @@ function drawHonorOrBonusFace(ctx: CanvasRenderingContext2D, kind: TileKind): vo
 }
 
 function drawSuitBadge(ctx: CanvasRenderingContext2D, suit: Suit, rank: number, red: boolean): void {
+  ctx.beginPath();
+  if (typeof ctx.roundRect === 'function') {
+    ctx.roundRect(
+      HONOR_ART.badgePillX,
+      HONOR_ART.badgePillY,
+      HONOR_ART.badgePillW,
+      HONOR_ART.badgePillH,
+      HONOR_ART.badgePillR,
+    );
+  } else {
+    ctx.rect(
+      HONOR_ART.badgePillX,
+      HONOR_ART.badgePillY,
+      HONOR_ART.badgePillW,
+      HONOR_ART.badgePillH,
+    );
+  }
+  ctx.fillStyle = 'rgba(255, 251, 238, 0.94)';
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(130, 110, 72, 0.65)';
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
   ctx.textAlign = 'left';
   ctx.textBaseline = 'top';
   ctx.font = '700 13px system-ui, sans-serif';

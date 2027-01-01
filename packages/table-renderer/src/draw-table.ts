@@ -118,25 +118,27 @@ function drawCompass(ctx: CanvasRenderingContext2D, scene: TableRenderScene): vo
   ctx.fillText(scene.timer_label ?? String(scene.projection.seat_view.remaining), cx, cy + COMPASS.valueOffsetY);
   ctx.fillStyle = '#e4cf99';
   ctx.font = '600 13px "PingFang SC", sans-serif';
-  ctx.fillText(`余牌 ${String(scene.projection.seat_view.remaining)}`, cx, cy + COMPASS.remOffsetY);
+  const remLabel = scene.remaining_label ?? '余牌';
+  ctx.fillText(`${remLabel} ${String(scene.projection.seat_view.remaining)}`, cx, cy + COMPASS.remOffsetY);
 
+  const winds = scene.wind_labels ?? WIND_CHARS;
   const offsets: readonly (readonly [number, number])[] = [
     [0, COMPASS.windOffset],
     [COMPASS.windOffset, 0],
     [0, -COMPASS.windOffset],
     [-COMPASS.windOffset, 0],
   ];
-  for (let i = 0; i < COMPASS.seatCount4; i += 1) {
-    if (scene.projection.seat_count === COMPASS.seatCount3 && i === COMPASS.seatAcrossIdx) {
-      continue;
-    }
-    const pos = offsets[i];
+  const isThreeSeat = scene.projection.seat_count === COMPASS.seatCount3;
+  const seatCount = isThreeSeat ? COMPASS.seatCount3 : COMPASS.seatCount4;
+  for (let i = 0; i < seatCount; i += 1) {
+    const posIdx = isThreeSeat && i === COMPASS.seatAcrossIdx ? DISCARD_GRID.seatLeftRel : i;
+    const pos = offsets[posIdx];
     if (pos === undefined) {
       continue;
     }
     ctx.fillStyle = scene.projection.seat_view.turn === i ? '#ffdf80' : '#d8c89c';
     ctx.font = '700 18px "Songti SC", serif';
-    ctx.fillText(WIND_CHARS[i] ?? '', cx + pos[0], cy + pos[1]);
+    ctx.fillText(winds[i] ?? '', cx + pos[0], cy + pos[1]);
   }
 }
 
