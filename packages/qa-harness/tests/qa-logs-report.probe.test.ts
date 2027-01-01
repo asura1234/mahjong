@@ -249,4 +249,59 @@ describe('qa-harness logs, regression, and report behavioral probes', () => {
     expect(html).toContain('screenshots/web-case%231%3Fv');
     expect(html).toContain('logs/run%231.ndjson');
   });
+
+  it('generateReportFromFiles preserves #L line fragments on step log_ref while encoding filename # and ?', () => {
+    const dir = makeTempDir('qa-href-frag-');
+    const shardPath = path.join(dir, 'shard-web.json');
+    const outPath = path.join(dir, 'report.html');
+    const shard: QaShardReport = {
+      run_id: 'r-frag',
+      target: 'web',
+      commit_sha: 'abc123',
+      fixture: 'frag-check',
+      seed: 1,
+      ruleset: 'sichuan-xuezhan',
+      settings: {},
+      log_path: path.join(dir, 'logs', 'run#1.ndjson'),
+      steps: [
+        {
+          step: 'Single line ref',
+          command: './test inspect',
+          expected: 'ok',
+          observed: 'ok',
+          status: 'PASS',
+          log_ref: `${path.join(dir, 'logs', 'shard-01-web.ndjson')}#L4`,
+        },
+        {
+          step: 'Range line ref',
+          command: './test inspect',
+          expected: 'ok',
+          observed: 'ok',
+          status: 'PASS',
+          log_ref: `${path.join(dir, 'logs', 'shard-02-electron.ndjson')}#L1-L4`,
+        },
+        {
+          step: 'Filename hash plus line ref',
+          command: './test inspect',
+          expected: 'ok',
+          observed: 'ok',
+          status: 'PASS',
+          screenshot: path.join(dir, 'screenshots', 'web-case#1?v=2.png'),
+          log_ref: `${path.join(dir, 'logs', 'run#1.ndjson')}#L4`,
+        },
+      ],
+      findings: [],
+    };
+    fs.writeFileSync(shardPath, JSON.stringify(shard), 'utf8');
+
+    generateReportFromFiles([shardPath], outPath);
+    const html = fs.readFileSync(outPath, 'utf8');
+    expect(html).toContain('href="logs/shard-01-web.ndjson#L4"');
+    expect(html).toContain('href="logs/shard-02-electron.ndjson#L1-L4"');
+    expect(html).toContain('href="logs/run%231.ndjson#L4"');
+    expect(html).not.toContain('%23L4');
+    expect(html).not.toContain('%23L1-L4');
+    expect(html).toContain('href="screenshots/web-case%231%3Fv%3D2.png"');
+    expect(html).toContain('href="logs/run%231.ndjson"');
+  });
 });

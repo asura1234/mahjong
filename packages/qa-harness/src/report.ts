@@ -12,17 +12,33 @@ function escapeHtml(text: string): string {
     .replaceAll("'", '&#39;');
 }
 
-function relLink(outDir: string, rawPath: string | undefined): string | null {
+const LINE_FRAGMENT_RE = /(#L\d+(?:-L\d+)?)$/;
+
+function relLink(
+  outDir: string,
+  rawPath: string | undefined,
+  allowLineFragment = false,
+): string | null {
   if (rawPath === undefined || rawPath.length === 0) {
     return null;
   }
-  const resolved = path.resolve(rawPath);
+  let pathPart = rawPath;
+  let fragment = '';
+  if (allowLineFragment) {
+    const match = LINE_FRAGMENT_RE.exec(rawPath);
+    if (match !== null) {
+      fragment = rawPath.slice(match.index);
+      pathPart = rawPath.slice(0, match.index);
+    }
+  }
+  const resolved = path.resolve(pathPart);
   const rel = path.relative(outDir, resolved).split(path.sep).join('/');
   const raw = rel.length > 0 ? rel : path.basename(resolved);
-  return raw
+  const encoded = raw
     .split('/')
     .map((seg) => encodeURIComponent(seg))
     .join('/');
+  return `${encoded}${fragment}`;
 }
 
 const BADGE_CLASSES: Readonly<Record<string, string>> = {
@@ -67,7 +83,7 @@ function renderStepRow(step: ShardStepRecord, outDir: string): string {
   if (trace !== null) {
     links.push(`<a href="${escapeHtml(trace)}">trace</a>`);
   }
-  const logRef = relLink(outDir, step.log_ref);
+  const logRef = relLink(outDir, step.log_ref, true);
   if (logRef !== null) {
     links.push(`<a href="${escapeHtml(logRef)}">logs</a>`);
   }
