@@ -32,8 +32,8 @@ def banner(step):
     print(f"\n==> {step}", flush=True)
 
 
-def run(cmd, **kwargs):
-    return subprocess.run(cmd, cwd=ROOT, check=True, text=True, **kwargs)
+def run(cmd, *, check=True, **kwargs):
+    return subprocess.run(cmd, cwd=ROOT, check=check, text=True, **kwargs)
 
 
 def lint_policy():
@@ -134,25 +134,216 @@ def test_executables(output):
     return sorted(binaries)
 
 
-def inline_test_lines(path):
-    """Match rustfmt's aligned closing brace for test modules and individual helpers."""
-    lines = path.read_text().splitlines()
-    excluded = set()
-    for start, line in enumerate(lines):
-        attr = line.split("//", 1)[0].strip()
-        if start + 1 in excluded or attr not in ("#[cfg(test)]", "#[test]"):
+# Keep literals atomic. Match chars only with a closing quote so lifetimes
+# such as 'static and labels never consume the rest of the item.
+RUST_TOKEN = re.compile(
+    r'(?P<space>\s+)|(?P<comment>//[^\n]*|/\*)'
+    r'|[bc]?r(?P<hashes>\#*)".*?"(?P=hashes)|[bc]?"(?:\\.|[^"\\])*"'
+    r"|b?'(?:\\(?:x[\da-fA-F]{2}|u\{[\da-fA-F_]+\}|.)|[^'\\\n])'"
+    r'|(?:r#)?\w+|::|.', re.DOTALL,
+)
+BLOCK_MARK = re.compile(r'/\*|\*/')
+
+
+def rust_tokens(source):
+    """Return token text, physical line numbers and matched delimiter indices."""
+    tokens, lines, stack, pairs = [], [], [], {}
+    pos, line = 0, 1
+    while pos < len(source):
+        match = RUST_TOKEN.match(source, pos)
+        token = match[0]
+        end = match.end()
+        if token == "/*":
+            depth = 1
+            for mark in BLOCK_MARK.finditer(source, end):
+                depth += 1 if mark[0] == "/*" else -1
+                if not depth:
+                    end = mark.end()
+                    break
+            else:
+                raise ValueError(f"Unclosed block comment on line {line}")
+        if match["comment"]:
+            if source.startswith(("//!", "/*!"), pos):
+                token = "//!"
+            elif re.match(r"///(?!/)|/\*\*(?![*/])", source[pos:pos + 4]):
+                token = "///"
+            else:
+                token = ""
+        if token and not match["space"]:
+            if token in ("(", "[", "{"):
+                stack.append(len(tokens))
+            elif token in (")", "]", "}"):
+                pairs[stack.pop()] = len(tokens)
+            tokens.append(token)
+            lines.append(line)
+        line += source.count("\n", pos, end)
+        pos = end
+    return tokens, lines, pairs
+
+
+def cfg_requires_test(pred):
+    """A conjunction needs one test-only term, a disjunction needs all."""
+    if pred == ["test"]:
+        return True
+    if pred[:2] not in (["all", "("], ["any", "("]):
+        return False
+    args = []
+    start, depth = 2, 0
+    for i in range(start, len(pred)):
+        if depth == 0 and pred[i] in (",", ")"):
+            if i > start:
+                args.append(cfg_requires_test(pred[start:i]))
+            start = i + 1
+        depth += (pred[i] == "(") - (pred[i] == ")")
+    return any(args) if pred[0] == "all" else all(args)
+
+
+def test_attribute(attr):
+    if attr[:2] == ["cfg", "("]:
+        return cfg_requires_test(attr[2:-2] if attr[-2] == "," else attr[2:-1])
+    return "".join(attr) in ("test", "core::prelude::v1::test", "std::prelude::v1::test")
+
+
+def item_end(tokens, pairs, i, limit):
+    """Find the last token without crossing a containing field or variant list."""
+    initialized = False
+    where_clause = False
+    angles = 0
+    while i < limit:
+        token = tokens[i]
+        if token == "where":
+            where_clause = True
+        if token == ";" or (token == "," and not angles and not where_clause):
+            return i
+        if token == "=" and not angles:
+            initialized = True
+        if token == "<" and (not initialized or angles or tokens[i - 1] == "::"):
+            angles += 1
+        if token == ">" and angles:
+            angles -= 1
+        if i in pairs:
+            i = pairs[i]
+            if token == "{" and not initialized and not angles:
+                return i + 1 if tokens[i + 1:i + 2] in ([";"], [","]) else i
+        i += 1
+    return limit - 1
+
+
+def module_directory(path):
+    if path.name in ("lib.rs", "main.rs", "mod.rs") or path.parent.name == "bin":
+        return path.parent
+    return path.with_suffix("")
+
+
+def attributes(tokens, pairs, i, limit):
+    """Read consecutive inner and outer attributes, including Rust doc comments."""
+    first = i
+    inner_test = outer_test = False
+    override = None
+    while i < limit:
+        if tokens[i] in ("///", "//!"):
+            if tokens[i] == "//!":
+                first = i + 1
+            i += 1
             continue
-        indent = line[:len(line) - len(line.lstrip())]
-        for end in range(start + 1, len(lines)):
-            item = lines[end].split("//", 1)[0].rstrip()
-            if not item or not item.startswith(indent) or item[len(indent)].isspace():
-                continue
-            if item.endswith(("}", ";")):
-                excluded.update(range(start + 1, end + 2))
+        inner = tokens[i:i + 3] == ["#", "!", "["]
+        if not inner and tokens[i:i + 2] != ["#", "["]:
+            break
+        bracket = i + 2 if inner else i + 1
+        attr = tokens[bracket + 1:pairs[bracket]]
+        i = pairs[bracket] + 1
+        if inner:
+            inner_test |= test_attribute(attr)
+            first = i
+        elif test_attribute(attr):
+            outer_test = True
+        elif attr[:2] == ["path", "="]:
+            literal = attr[2]
+            override = (literal.split('"', 1)[1].rsplit('"', 1)[0]
+                        if literal.startswith("r") else json.loads(literal))
+    return first, i, inner_test, outer_test, override
+
+
+def scan_rust(path, module_dir):
+    """Collect test-only spans and external module edges, including in inline modules."""
+    source = path.read_text()
+    tokens, lines, pairs = rust_tokens(source)
+    excluded, modules = set(), []
+
+    def visit(start, limit, directory, inherited=False):
+        i = start
+        end = start - 1
+        while i < limit:
+            first, i, inner, outer, override = attributes(tokens, pairs, i, limit)
+            if inner:
+                inherited = True
+                lo = lines[start - 1] if start else 1
+                hi = lines[limit] if limit < len(lines) else source.count("\n") + 1
+                excluded.update(range(lo, hi + 1))
+            if i >= limit:
                 break
-        else:
-            raise ValueError(f"Cannot identify end of test item at {path}:{start + 1}")
-    return excluded
+            if outer and not inherited:
+                end = item_end(tokens, pairs, i, limit)
+                excluded.update(range(lines[first], lines[end] + 1))
+            test_only = inherited or i <= end
+            if tokens[i] == "pub" and i + 1 < limit:
+                i += 1
+                if tokens[i] == "(":
+                    i = pairs[i] + 1
+            if i + 2 < limit and tokens[i] == "mod" and tokens[i + 2] in (";", "{"):
+                name = tokens[i + 1].removeprefix("r#")
+                i += 2
+                base = directory if start else path.parent
+                if tokens[i] == "{":
+                    child = base / override if override else directory / name
+                    visit(i + 1, pairs[i], child, test_only)
+                    i = pairs[i]
+                else:
+                    child = directory / (name + ".rs")
+                    if override:
+                        child = base / override
+                    elif not child.is_file():
+                        child = directory / name / "mod.rs"
+                    child = Path(os.path.normpath(child))
+                    modules.append((child, child.parent if override else directory / name, test_only))
+            elif i in pairs:
+                visit(i + 1, pairs[i], directory, test_only)
+                i = pairs[i]
+            i += 1
+
+    visit(0, len(tokens), module_dir)
+    return excluded, modules
+
+
+def inline_test_lines(path):
+    return scan_rust(path, module_directory(path))[0]
+
+
+def coverage_sources(root, policy):
+    """Apply checkout-relative policy and propagate test scope through mod declarations."""
+    paths = list(production_sources(root))
+    scans = {}
+
+    def discover(path, directory):
+        if path not in scans and path in available:
+            scans[path] = scan_rust(path, directory)
+            for child, child_dir, _ in scans[path][1]:
+                discover(child, child_dir)
+
+    # Start with crate roots so #[path] overrides determine the directory
+    # for child modules. Also cover standalone sources without a known root.
+    available = set(paths)
+    for path in sorted(paths, key=lambda p: p.name not in ("lib.rs", "main.rs")):
+        discover(path, module_directory(path))
+    pending = [child for _, modules in scans.values() for child, _, test in modules if test]
+    while pending:
+        path = pending.pop()
+        if path in scans:
+            _, modules = scans.pop(path)
+            pending.extend(child for child, _, _ in modules)
+    exclude = re.compile(policy["exclude_filename_regex"])
+    return {path: lines for path, (lines, _) in scans.items()
+            if not exclude.search(f"/{path.relative_to(root).as_posix()}")}
 
 
 def line_hits(lcov):
@@ -171,20 +362,21 @@ def totals(covered, count):
     return {"covered": covered, "count": count, "percent": 100 * covered / count if count else 0}
 
 
-def production_summary(root, export, hits, policy):
+def production_summary(root, export, hits, policy, sources=None):
     # LLVM's summary counts overlapping functions separately and includes test code.
     # Use its file list, then recompute unique line totals after removing test items.
-    sources = set(production_sources(root))
+    if sources is None:
+        sources = coverage_sources(root, policy)
     files = {}
     crates = {}
     for entry in export["data"][0]["files"]:
         path = Path(entry["filename"])
-        if path not in sources or re.search(policy["exclude_filename_regex"], path.as_posix()):
+        if path not in sources:
             continue
         if path not in hits or (not hits[path] and entry["summary"]["lines"]["count"]):
             raise ValueError(f"Missing LCOV records for {path}")
         relative = path.relative_to(root)
-        excluded = inline_test_lines(path)
+        excluded = sources[path]
         lines = [hit for line, hit in hits[path].items() if line not in excluded]
         covered = sum(lines)
         files[relative.as_posix()] = totals(covered, len(lines))
@@ -205,6 +397,14 @@ def check_threshold(summary, policy):
         raise ValueError(f"Production Rust line coverage is below the {floor}% floor")
 
 
+def check_batch_results(output):
+    results = re.findall(r"^test (\S+) \.\.\. (.+)$", output, re.MULTILINE)
+    expected = [(name, "ok") for name in TIMED_BATCH_TESTS]
+    if sorted(results) != sorted(expected):
+        raise ValueError(f"Expected each mandatory release test to pass exactly once: "
+                         f"{TIMED_BATCH_TESTS}, got {results}")
+
+
 def coverage():
     policy = coverage_policy()
     profdata, cov = llvm_tools()
@@ -216,9 +416,12 @@ def coverage():
     summary_path = COVERAGE / "summary.json"
     summary_path.unlink(missing_ok=True)
     banner("Watchdog-sensitive parallel batches · release tests without LLVM counters")
-    run(["cargo", "test", "--locked", "--release", "-p", "mahjong-runner", "-p",
-         "mahjong-verify", "--lib", "--test", "dod_1000_games", "--", "--exact",
-         *TIMED_BATCH_TESTS])
+    release = run(["cargo", "test", "--locked", "--release", "-p", "mahjong-runner", "-p",
+                   "mahjong-verify", "--lib", "--test", "dod_1000_games", "--", "--exact",
+                   *TIMED_BATCH_TESTS], stdout=subprocess.PIPE, check=False)
+    print(release.stdout, end="", flush=True)
+    check_batch_results(release.stdout)
+    release.check_returncode()
     banner("Instrumented Rust workspace tests")
     env = dict(os.environ, RUSTFLAGS="-C instrument-coverage", CARGO_PROFILE_TEST_OPT_LEVEL="2",
                CARGO_TARGET_DIR=str(COVERAGE / "target"),
@@ -235,16 +438,16 @@ def coverage():
     banner(f"Merging {len(profiles)} profiles and analyzing {len(binaries)} test executables")
     merged = COVERAGE / "merged.profdata"
     run([profdata, "merge", "-sparse", *profiles, "-o", merged])
+    sources = coverage_sources(ROOT, policy)
     options = [*(f"--object={binary}" for binary in binaries), f"--instr-profile={merged}",
-               "--ignore-filename-regex=" + policy["exclude_filename_regex"],
-               "--sources", *production_sources(ROOT)]
+               "--sources", *sources]
     with (COVERAGE / "llvm-report.txt").open("w") as report:
         run([cov, "report", *options], stdout=report)
     export = run([cov, "export", "--summary-only", *options], stdout=subprocess.PIPE).stdout
     (COVERAGE / "llvm-summary.json").write_text(export)
     lcov = run([cov, "export", "--format=lcov", "--skip-functions", *options],
                stdout=subprocess.PIPE).stdout
-    summary = production_summary(ROOT, json.loads(export), line_hits(lcov), policy)
+    summary = production_summary(ROOT, json.loads(export), line_hits(lcov), policy, sources)
     summary_path.write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     banner("Rust production line coverage")
     print(f"{'Crate':25} {'Covered':>8} {'Lines':>8} {'Coverage':>9}")

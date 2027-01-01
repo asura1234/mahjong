@@ -71,6 +71,14 @@ class CliTests(unittest.TestCase):
                             artifact("verify"), artifact("bench", False), '{"reason":"build-finished"}'])
         self.assertEqual(cli.test_executables(output), ["bots", "verify"])
 
+    def test_release_requires_exactly_one_success_per_name(self):
+        results = [f"test {name} ... ok" for name in cli.TIMED_BATCH_TESTS]
+        for bad in [results[:-1], results + results[:1], results[:2] + results[:1],
+                    [results[0].replace("ok", "FAILED"), *results[1:]],
+                    [results[0].replace("test ", "test other::"), *results[1:]]]:
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, "mandatory release"):
+                cli.check_batch_results("\n".join(bad))
+
 
 class PolicyTests(unittest.TestCase):
     def setUp(self):
@@ -125,6 +133,79 @@ class PolicyTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "below"):
             cli.check_threshold({"total": cli.totals(69999, 100000)}, policy)
 
+    def test_nested_comments_and_literals_do_not_close_an_initializer(self):
+        path = self.source(self.old, r'''#[cfg(test)]
+const FIXTURE: &str = {
+    /* outer /* }; */ } */
+    let _ = ('}', '\'', '\\', '\n', b'\'', b"\"}", c"}");
+    let _ = (br##"}"#}"##, cr#"}"#, r"}");
+    "escaped \" } //"
+}
+;
+fn production<'a>(x: &'a str) -> &'a str { x }
+''')
+        self.assertEqual(cli.inline_test_lines(path), set(range(1, 9)))
+
+    def test_only_attributes_that_require_test_exclude_items(self):
+        path = self.source(self.old, '''#![allow(dead_code)]
+#[cfg(any(test, feature = "x"))]
+fn feature() {}
+#[cfg(not(test))]
+fn regular() {}
+#[cfg_attr(test, allow(dead_code))]
+fn both() {}
+/// A test-only helper
+#[cfg(
+    any(all(unix, test), test,),
+)]
+#[allow(unused)]
+fn helper<'a, T>(_: &'a T)
+where T: Copy,
+{}
+#[std::prelude::v1::test] fn one() {}
+#[core::prelude::v1::test] fn two() {}
+fn after() {}
+''')
+        self.assertEqual(cli.inline_test_lines(path), set(range(8, 18)))
+
+    def test_variants_stop_at_comma_or_enclosing_brace(self):
+        path = self.source(self.old, """enum E {
+    #[cfg(test)]
+    One(Result<u8, u8>),
+    Two,
+    #[cfg(test)]
+    Three
+}
+fn after() {}
+""")
+        self.assertEqual(cli.inline_test_lines(path), {2, 3, 5, 6})
+
+    def test_external_module_tree_with_inline_scope_and_path_override(self):
+        self.source("crates/a/src/lib.rs", "mod outer;\n")
+        self.source("crates/a/src/outer.rs", """mod inner {
+    #[cfg(all(test, unix))]
+    #[path = "fixtures.rs"]
+    pub(crate) mod cases;
+    mod regular;
+}
+""")
+        base = "crates/a/src/outer/inner/"
+        files = [self.source(base + name, body) for name, body in [
+            ("fixtures.rs", "mod support;\nfn fixture() {}"),
+            ("support/mod.rs", "mod more;\nfn support() {}"),
+            ("support/more.rs", "fn more() {}"),
+            ("regular.rs", "fn regular() {}"),
+        ]]
+        hits = {path: {1: path != files[-1]} for path in files}
+        export = {"data": [{"files": [{"filename": str(path)} for path in files]}]}
+        summary = cli.production_summary(self.root, export, hits, cli.coverage_policy())
+        self.assertEqual(summary["total"], cli.totals(0, 1))
+        self.assertEqual(list(summary["files"]), [base + "regular.rs"])
+
+    def test_inner_test_attribute_excludes_its_module(self):
+        path = self.source(self.old, "mod hidden {\n#![cfg(test)]\nfn f() {}\n}\nfn real() {}\n")
+        self.assertEqual(cli.inline_test_lines(path), {1, 2, 3, 4})
+
     def test_no_production_lines_is_an_error(self):
         with self.assertRaisesRegex(ValueError, "no production"):
             cli.production_summary(self.root, {"data": [{"files": []}]}, {}, cli.coverage_policy())
@@ -136,7 +217,9 @@ class PolicyTests(unittest.TestCase):
         with (patch.object(cli, "COVERAGE", self.root),
               patch.object(cli, "llvm_tools", return_value=("profdata", "cov")),
               patch.object(cli, "run") as run):
-            run.side_effect = [None, subprocess.CompletedProcess([], 0, "")]
+            output = "".join(f"test {name} ... ok\n" for name in reversed(cli.TIMED_BATCH_TESTS))
+            run.side_effect = [subprocess.CompletedProcess([], 0, output),
+                               subprocess.CompletedProcess([], 0, "")]
             with self.assertRaisesRegex(ValueError, "no test executables"):
                 cli.coverage()
         self.assertFalse(stale.exists() or merged.exists())
@@ -144,6 +227,7 @@ class PolicyTests(unittest.TestCase):
         release, measured = run.call_args_list
         first, second = release.args[0], measured.args[0]
         self.assertIn("--release", first)
+        self.assertEqual(release.kwargs["stdout"], subprocess.PIPE)
         self.assertIn("--workspace", second)
         self.assertEqual(first[first.index("--exact") + 1:],
                          [second[i + 1] for i, arg in enumerate(second) if arg == "--skip"])
