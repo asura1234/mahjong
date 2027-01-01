@@ -121,7 +121,7 @@ impl WorkerAccum {
         }
     }
 
-    fn record(&mut self, seat_count: SeatCount, summary: GameRunSummary) {
+    fn record(&mut self, summary: GameRunSummary) {
         self.games_completed += 1;
         self.total_decisions += summary.decisions;
         self.tile_conservation_failures += summary.tile_conservation_failures;
@@ -130,18 +130,10 @@ impl WorkerAccum {
             self.first_conservation_failure = summary.first_conservation_failure;
         }
 
-        for seat in seat_count.seats() {
-            if let Some(&wins) = summary.seat_wins.get(seat) {
-                *self.seat_wins.get_mut(seat).unwrap() += wins;
-            }
-            if let Some(&beans) = summary.result.net_beans.get(seat) {
-                let acc = self.seat_net_beans.get_mut(seat).unwrap();
-                *acc += beans;
-            }
-        }
+        self.add_scores(&summary.seat_wins, &summary.result.net_beans);
     }
 
-    fn merge(&mut self, seat_count: SeatCount, other: WorkerAccum) {
+    fn merge(&mut self, other: WorkerAccum) {
         self.games_completed += other.games_completed;
         self.total_decisions += other.total_decisions;
         self.tile_conservation_failures += other.tile_conservation_failures;
@@ -150,13 +142,18 @@ impl WorkerAccum {
             self.first_conservation_failure = other.first_conservation_failure;
         }
 
-        for seat in seat_count.seats() {
-            if let Some(&wins) = other.seat_wins.get(seat) {
-                *self.seat_wins.get_mut(seat).unwrap() += wins;
+        self.add_scores(&other.seat_wins, &other.seat_net_beans);
+    }
+
+    fn add_scores(&mut self, wins: &SeatMap<u64>, beans: &SeatMap<ExactRatio>) {
+        for (seat, total) in self.seat_wins.iter_mut() {
+            if let Some(&count) = wins.get(seat) {
+                *total += count;
             }
-            if let Some(&beans) = other.seat_net_beans.get(seat) {
-                let acc = self.seat_net_beans.get_mut(seat).unwrap();
-                *acc += beans;
+        }
+        for (seat, total) in self.seat_net_beans.iter_mut() {
+            if let Some(&amount) = beans.get(seat) {
+                *total += amount;
             }
         }
     }
@@ -206,14 +203,14 @@ impl WorkerHeartbeat {
 
     #[inline]
     fn beat(&self, origin: Instant, game_idx: usize) {
-        let nanos = origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let nanos = u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.current_game_idx.store(game_idx, Ordering::Relaxed);
         self.last_beat_nanos.store(nanos, Ordering::Relaxed);
     }
 
     #[inline]
     fn idle_duration(&self, origin: Instant) -> Duration {
-        let now_nanos = origin.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+        let now_nanos = u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX);
         let last_nanos = self.last_beat_nanos.load(Ordering::Relaxed);
         Duration::from_nanos(now_nanos.saturating_sub(last_nanos))
     }
@@ -263,9 +260,11 @@ pub fn run_batch_with_limits(
         ruleset,
         config,
         num_games,
-        base_seed,
-        verify_every_step,
-        limits,
+        BatchOptions {
+            base_seed,
+            verify_every_step,
+            limits,
+        },
         BatchMode::Parallel,
         Arc::new(move |r| build_matchup_seats(r, config)),
     )
@@ -283,9 +282,11 @@ pub fn run_batch_sequential(
         ruleset,
         config,
         num_games,
-        base_seed,
-        verify_every_step,
-        RunLimits::default(),
+        BatchOptions {
+            base_seed,
+            verify_every_step,
+            limits: RunLimits::default(),
+        },
         BatchMode::Sequential,
         Arc::new(move |r| build_matchup_seats(r, config)),
     )
@@ -299,17 +300,22 @@ enum BatchMode {
 type SeatFactory =
     Arc<dyn Fn(&ResolvedRuleset) -> (SeatMap<Controller>, SeatMap<SeatBot>) + Send + Sync>;
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone)]
+struct BatchOptions {
+    base_seed: u64,
+    verify_every_step: bool,
+    limits: RunLimits,
+}
+
 fn run_batch_supervised_with_factory(
     ruleset: &ResolvedRuleset,
     config: MatchupConfig,
     num_games: usize,
-    base_seed: u64,
-    verify_every_step: bool,
-    limits: RunLimits,
+    options: BatchOptions,
     mode: BatchMode,
     seat_factory: SeatFactory,
 ) -> Result<BatchStats, RunError> {
+    let limits = &options.limits;
     validate_batch_size(num_games)?;
     let seat_count = ruleset.seat_count();
     let matchup = BatchMatchup::new(config, seat_count);
@@ -350,7 +356,7 @@ fn run_batch_supervised_with_factory(
         spawned_workers += 1;
 
         let worker_ruleset = ruleset.clone();
-        let worker_limits = limits.clone();
+        let worker_options = options.clone();
         let worker_cancel = Arc::clone(&cancel);
         let worker_tx = tx.clone();
         let worker_factory = Arc::clone(&seat_factory);
@@ -372,19 +378,21 @@ fn run_batch_supervised_with_factory(
                         break;
                     }
                     hb.beat(start, game_idx);
-                    let game =
-                        active_game.insert(BatchGame::new(&worker_ruleset, base_seed, game_idx));
+                    let game = active_game.insert(BatchGame::new(
+                        &worker_ruleset,
+                        worker_options.base_seed,
+                        game_idx,
+                    ));
                     let summary = run_single_game(
                         &worker_ruleset,
                         game,
-                        verify_every_step,
+                        &worker_options,
                         &controllers,
                         &bots,
                         &clock,
-                        &worker_limits,
                         |_| hb.beat(start, game_idx),
                     )?;
-                    accum.record(seat_count, summary);
+                    accum.record(summary);
                     active_game = None;
                 }
 
@@ -413,7 +421,8 @@ fn run_batch_supervised_with_factory(
                     },
                     None => err,
                 });
-            let _ = worker_tx.send((worker_idx, result));
+            // A supervisor that has already returned no longer needs the result.
+            let _delivery = worker_tx.send((worker_idx, result));
         });
     }
     drop(tx);
@@ -442,7 +451,7 @@ fn run_batch_supervised_with_factory(
                         if idle > limits.bot_timeout {
                             cancel.store(true, Ordering::Relaxed);
                             let game_idx = hb.current_game_idx.load(Ordering::Relaxed);
-                            let game = BatchGame::new(ruleset, base_seed, game_idx);
+                            let game = BatchGame::new(ruleset, options.base_seed, game_idx);
                             return Err(RunError::BatchWorkerStalled {
                                 preset: preset_id,
                                 matchup: matchup_label,
@@ -463,10 +472,20 @@ fn run_batch_supervised_with_factory(
         }
     }
 
+    let total = merge_worker_results(worker_results, seat_count, preset_id, matchup_label)?;
+    Ok(total.into_stats(matchup, start.elapsed().as_secs_f64()))
+}
+
+fn merge_worker_results(
+    worker_results: Vec<Option<Result<WorkerAccum, RunError>>>,
+    seat_count: SeatCount,
+    preset_id: String,
+    matchup_label: String,
+) -> Result<WorkerAccum, RunError> {
     let mut total = WorkerAccum::new(seat_count);
     for (worker_idx, slot) in worker_results.into_iter().enumerate() {
         match slot {
-            Some(Ok(accum)) => total.merge(seat_count, accum),
+            Some(Ok(accum)) => total.merge(accum),
             Some(Err(err)) => return Err(err),
             None => {
                 return Err(RunError::BatchWorkerPanicked {
@@ -479,7 +498,7 @@ fn run_batch_supervised_with_factory(
         }
     }
 
-    Ok(total.into_stats(matchup, start.elapsed().as_secs_f64()))
+    Ok(total)
 }
 
 fn panic_message(payload: &dyn std::any::Any) -> String {
@@ -505,20 +524,22 @@ impl BatchGame {
             index,
             id: GameId::new(format!("batch-{}-{base_seed}-{index}", ruleset.id.0)),
             seed: ShuffleSeed(base_seed.wrapping_add(index as u64)),
-            dealer: SeatId((index % ruleset.seat_count().as_usize()) as u8),
+            dealer: ruleset
+                .seat_count()
+                .seats()
+                .nth(index % ruleset.seat_count().as_usize())
+                .unwrap_or(SeatId::EAST),
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_single_game<FBeat>(
     ruleset: &ResolvedRuleset,
-    game: &BatchGame,
-    verify_every_step: bool,
+    deal: &BatchGame,
+    options: &BatchOptions,
     controllers: &SeatMap<Controller>,
     bots: &SeatMap<SeatBot>,
     clock: &MonotonicClock,
-    limits: &RunLimits,
     on_decision: FBeat,
 ) -> Result<GameRunSummary, RunError>
 where
@@ -542,12 +563,12 @@ where
     let game_config = GameConfig {
         dealer_streak: 0,
         honba: 0,
-        id: game.id.clone(),
+        id: deal.id.clone(),
         ruleset: ruleset.clone(),
         seats,
         sorting,
-        dealer: game.dealer,
-        seed: game.seed,
+        dealer: deal.dealer,
+        seed: deal.seed,
     };
 
     let (game, _initial_transition) = Game::start(game_config)?;
@@ -555,9 +576,9 @@ where
         game,
         RunMode::Evaluation,
         controllers.clone(),
-        limits.clone(),
+        options.limits.clone(),
     )?;
-    runner.run_bot_game_with_heartbeat(bots, clock, verify_every_step, on_decision)
+    runner.run_bot_game_with_heartbeat(bots, clock, options.verify_every_step, on_decision)
 }
 
 fn build_matchup_seats(
@@ -663,9 +684,11 @@ mod tests {
                 &ruleset,
                 MatchupConfig::FourDrawDiscard,
                 2,
-                100,
-                false,
-                limits.clone(),
+                BatchOptions {
+                    base_seed: 100,
+                    verify_every_step: false,
+                    limits: limits.clone(),
+                },
                 mode,
                 Arc::clone(&factory),
             )
@@ -704,9 +727,11 @@ mod tests {
             &ruleset,
             MatchupConfig::FourDrawDiscard,
             3,
-            777,
-            false,
-            RunLimits::default(),
+            BatchOptions {
+                base_seed: 777,
+                verify_every_step: false,
+                limits: RunLimits::default(),
+            },
             BatchMode::Sequential,
             Arc::new(|r| {
                 let (controllers, mut bots) =
@@ -749,9 +774,11 @@ mod tests {
                 &ruleset,
                 MatchupConfig::FourDrawDiscard,
                 1,
-                777,
-                false,
-                RunLimits::default(),
+                BatchOptions {
+                    base_seed: 777,
+                    verify_every_step: false,
+                    limits: RunLimits::default(),
+                },
                 BatchMode::Sequential,
                 Arc::new(move |_| {
                     if text {

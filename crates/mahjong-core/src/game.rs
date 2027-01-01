@@ -10,7 +10,19 @@ use crate::{
     wall::Wall,
 };
 use mahjong_rules_core::{expand_inventory, validate_wall_geometry, wuhan_neighbor};
-use mahjong_types::*;
+use mahjong_types::{
+    Action, ActionKind, ArrangementMode, BonusConfig, BranchId, ClaimSource, Command,
+    ContinuationMode, Deal, DealOrder, DealSeedRecord, Decision, DecisionKey, DeclarationConfig,
+    DeclarationKind, DeterministicRng, DiceRoll, Discard, Dragon, Draw, DrawCause, EditOrigin,
+    EngineError, Event, EventId, EventKind, ExchangeDirection, FlowerRecord, GameConfig, GameId,
+    GameResult, GameSource, GameStatus, HandId, HandLayout, IndicatorSpec, LayoutEdit, MeldId,
+    MeldKind, NativeAmount, OfferedTile, OpeningFlowerPolicy, OwnFact, Phase, PhysicalTileId,
+    ProjectionScope, PublicFact, Recovery, ResolvedRuleset, RevealedTile, Ruling, SeatCursor,
+    SeatDelta, SeatId, SeatMap, SeatRestrictions, SeatScoringContext, SeatSnapshot, SeatTileId,
+    SeatView, SettlementReason, ShuffleSeed, SortPlan, StartingSeat, TileCounts, TileInventorySpec,
+    TileKind, TileRef, Transition, VisibleDiscard, VisibleEvent, VisibleLayout, VisibleMovement,
+    VisibleSlot,
+};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 pub(crate) type Tile = (PhysicalTileId, TileKind);
@@ -47,6 +59,10 @@ pub(crate) enum Replacement {
 }
 
 #[derive(Clone)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Kong chaining, interruption, obligation expiry and layout editing are independent facts"
+)]
 pub(crate) struct State {
     pub branch: BranchId,
     pub phase: Phase,
@@ -192,6 +208,44 @@ impl Game {
         }
         Ok(())
     }
+    fn deal_hands(
+        c: &GameConfig,
+        wall: &mut Wall,
+        segments: &mut Option<Vec<usize>>,
+    ) -> ResultOf<SeatMap<Vec<Tile>>> {
+        let mut deal_tile = |seat| {
+            if let Some(left) = segments {
+                wall.draw_segment(left, seat, false)
+            } else {
+                wall.draw_head()
+            }
+            .ok_or(EngineError::InvalidConfig)
+        };
+        let n = c.ruleset.seat_count();
+        let mut hands: SeatMap<Vec<Tile>> = n.seats().map(|p| (p, vec![])).collect();
+        let mut remaining = c.ruleset.setup.starting_hand_size;
+        while remaining > 0 {
+            let batch = remaining.min(4);
+            let mut p = c.dealer;
+            for _ in n.seats() {
+                for _ in 0..batch {
+                    hands
+                        .get_mut(p)
+                        .ok_or(EngineError::InvalidConfig)?
+                        .push(deal_tile(p)?);
+                }
+                p = p.next(n);
+            }
+            remaining -= batch;
+        }
+        hands
+            .get_mut(c.dealer)
+            .ok_or(EngineError::InvalidConfig)?
+            .push(deal_tile(c.dealer)?);
+
+        Ok(hands)
+    }
+
     fn deal(
         c: GameConfig,
         mut wall: Wall,
@@ -208,29 +262,8 @@ impl Game {
                     .map(|&n| usize::from(n) * 2)
                     .collect::<Vec<_>>()
             });
-        let mut deal_tile = |seat| {
-            if let Some(left) = &mut segments {
-                wall.draw_segment(left, seat, false)
-            } else {
-                wall.draw_head()
-            }
-            .ok_or(EngineError::InvalidConfig)
-        };
         let n = c.ruleset.seat_count();
-        let mut hands: SeatMap<Vec<Tile>> = n.seats().map(|p| (p, vec![])).collect();
-        let mut remaining = c.ruleset.setup.starting_hand_size;
-        while remaining > 0 {
-            let batch = remaining.min(4);
-            let mut p = c.dealer;
-            for _ in n.seats() {
-                for _ in 0..batch {
-                    hands.get_mut(p).unwrap().push(deal_tile(p)?);
-                }
-                p = p.next(n);
-            }
-            remaining -= batch;
-        }
-        hands.get_mut(c.dealer).unwrap().push(deal_tile(c.dealer)?);
+        let hands = Self::deal_hands(&c, &mut wall, &mut segments)?;
         if c.ruleset.id.as_str() == "hangzhou-flip" {
             let die = post_deal.unwrap_or_else(|| DiceRoll::new(vec![rng.roll_die(6)]));
             initial.dice_rolls.push(die.clone());
@@ -254,20 +287,25 @@ impl Game {
         };
         let seats = n
             .seats()
-            .map(|seat| SeatSnapshot {
-                seat,
-                score: *deal.starting_scores.get(seat).unwrap(),
-                active: true,
-                hand: vec![],
-                drawn: None,
-                layout: HandLayout::default(),
-                layout_revision: 0,
-                melds: vec![],
-                discards: vec![],
-                revealed: vec![],
-                restrictions: SeatRestrictions::default(),
+            .map(|seat| {
+                Ok(SeatSnapshot {
+                    seat,
+                    score: *deal
+                        .starting_scores
+                        .get(seat)
+                        .ok_or(EngineError::InvalidConfig)?,
+                    active: true,
+                    hand: vec![],
+                    drawn: None,
+                    layout: HandLayout::default(),
+                    layout_revision: 0,
+                    melds: vec![],
+                    discards: vec![],
+                    revealed: vec![],
+                    restrictions: SeatRestrictions::default(),
+                })
             })
-            .collect();
+            .collect::<ResultOf<_>>()?;
         let mut g = Self {
             id: c.id,
             rules: c.ruleset,
@@ -393,7 +431,10 @@ impl Game {
                             } if marker.is_flower() || matches!(marker, TileKind::Dragon(_)) => {
                                 Some(fallback)
                             }
-                            _ => regional_successor(marker),
+                            IndicatorSpec::None
+                            | IndicatorSpec::Dora
+                            | IndicatorSpec::WildcardNextRank { .. }
+                            | IndicatorSpec::FixedWildcard(_) => regional_successor(marker),
                         };
                         self.s.wildcards.extend(next);
                     }
@@ -507,10 +548,15 @@ impl Game {
     }
     pub fn view(&self, access: &SeatAccess) -> ResultOf<SeatView> {
         let p = access.verify_session(self.session)?;
-        Ok(self.projection(p, false))
+        self.projection(p, false)
     }
-    fn projection(&self, p: SeatId, frozen: bool) -> SeatView {
-        let mut history = self.history.get(p).unwrap().events.clone();
+    fn projection(&self, p: SeatId, frozen: bool) -> ResultOf<SeatView> {
+        let mut history = self
+            .history
+            .get(p)
+            .ok_or(EngineError::InvalidRecord)?
+            .events
+            .clone();
         let mut seats = &self.s.seats;
         if frozen {
             if let Some((previous, lengths)) = &self.s.window.before_edits {
@@ -526,7 +572,10 @@ impl Game {
             .collect();
         for ev in &history {
             if let VisibleEvent::Arranged(m) = ev {
-                moves.get_mut(m.seat).unwrap().push(*m);
+                moves
+                    .get_mut(m.seat)
+                    .ok_or(EngineError::InvalidRecord)?
+                    .push(*m);
             }
         }
         let mut revealed = SeatMap::new();
@@ -575,7 +624,8 @@ impl Game {
             revealed_opponent_layouts: &revealed,
             opponent_moves: &moves,
         });
-        view.public_indicator_faces = self.s.public_indicators.clone();
+        view.public_indicator_faces
+            .clone_from(&self.s.public_indicators);
         view.public_indicator_faces
             .extend(self.s.wall.revealed_indicators().iter().map(|t| t.1));
         // 宝 belongs to the wall. Add it only to the recipient's projection
@@ -596,7 +646,7 @@ impl Game {
                 });
             }
         }
-        view
+        Ok(view)
     }
     pub fn visible_since(
         &self,
@@ -605,7 +655,11 @@ impl Game {
     ) -> ResultOf<SeatDelta> {
         let seat = access.verify_session(self.session)?;
         view::validate_and_slice_cursor(
-            &self.history.get(seat).unwrap().events,
+            &self
+                .history
+                .get(seat)
+                .ok_or(EngineError::InvalidRecord)?
+                .events,
             ProjectionScope {
                 session_nonce: self.session.nonce(),
                 hand: HAND,
@@ -635,7 +689,7 @@ impl Game {
             offered,
             attempts,
             e.legal.clone(),
-            self.projection(p, true),
+            self.projection(p, true)?,
             self.rules.features(),
             self.seat(p).melds.clone(),
             SeatScoringContext {
@@ -744,7 +798,7 @@ impl Game {
                     Phase::Discard if self.s.expired => return Err(EngineError::DuplicateReply),
                     Phase::Discard => Action::EndTurn,
                     Phase::DiscardClaims | Phase::RobKong | Phase::Setup => Action::Pass,
-                    _ => return Err(EngineError::InvalidArgument),
+                    Phase::Draw | Phase::Settlement => return Err(EngineError::InvalidArgument),
                 };
                 (key, a, true)
             }
@@ -818,7 +872,13 @@ impl Game {
             }
             Action::Kong(k) => self.kong(p, k),
             Action::Win | Action::FlowerWin => self.self_win(p, a == Action::FlowerWin),
-            _ => Err(EngineError::InvalidArgument),
+            Action::Exchange(_)
+            | Action::ChooseMissingSuit(_)
+            | Action::Chi(_)
+            | Action::Pong(_)
+            | Action::WinKongCandidate(_)
+            | Action::OpeningWin
+            | Action::EndTurn => Err(EngineError::InvalidArgument),
         }
     }
 
@@ -828,10 +888,11 @@ impl Game {
         let h = SeatTileId(self.s.next_handle[p.index()]);
         let seat = self.seat_mut(p);
         seat.hand.push((id, h, k));
-        if seat.layout.rows.is_empty() {
-            seat.layout.rows.push(vec![]);
+        if let Some(row) = seat.layout.rows.last_mut() {
+            row.push(h);
+        } else {
+            seat.layout.rows.push(vec![h]);
         }
-        seat.layout.rows.last_mut().unwrap().push(h);
         seat.layout_revision += 1;
         if drawn {
             seat.drawn = Some(h);
@@ -908,7 +969,7 @@ impl Game {
                         LayoutEdit::Move {
                             tile,
                             row: 0,
-                            gap: i as u8,
+                            gap: arrangement::layout_index(i),
                         },
                         EditOrigin::Automatic,
                     )?;
@@ -1118,13 +1179,13 @@ impl Game {
         }
     }
     pub(crate) fn advance_setup(&mut self) -> ResultOf<()> {
-        while self.s.opening != Opening::Done {
+        loop {
             let step = self.s.opening;
             self.s.opening = match step {
                 Opening::Bonus => Opening::Exchange,
                 Opening::Exchange => Opening::Missing,
                 Opening::Missing => Opening::Done,
-                Opening::Done => unreachable!(),
+                Opening::Done => break,
             };
             if match step {
                 Opening::Bonus => self.rules.winning.allow_opening_win && !self.red_opening(),
@@ -1168,8 +1229,11 @@ impl Game {
                     ExchangeDirection::Clockwise => n.as_u8() - 1,
                     ExchangeDirection::Across => n.as_u8() / 2,
                     ExchangeDirection::DiceDetermined => {
-                        1 + (self.s.wall.dice_rolls().first().map_or(0, |r| r.sum())
-                            % u16::from(n.as_u8() - 1)) as u8
+                        1 + u8::try_from(
+                            self.s.wall.dice_rolls().first().map_or(0, |r| r.sum())
+                                % u16::from(n.as_u8() - 1),
+                        )
+                        .map_err(|_overflow| EngineError::InvalidConfig)?
                     }
                 };
                 let mut moved = vec![];
@@ -1181,15 +1245,21 @@ impl Game {
                         .into_iter()
                         .map(|h| self.take(p, h))
                         .collect::<ResultOf<Vec<_>>>()?;
-                    self.history.get_mut(p).unwrap().push(VisibleEvent::Private(
-                        OwnFact::ExchangeSent(tiles.iter().map(|t| t.1).collect()),
-                    ));
+                    self.history
+                        .get_mut(p)
+                        .ok_or(EngineError::InvalidRecord)?
+                        .push(VisibleEvent::Private(OwnFact::ExchangeSent(
+                            tiles.iter().map(|t| t.1).collect(),
+                        )));
                     moved.push((SeatId((p.0 + distance) % n.as_u8()), tiles));
                 }
                 for (p, tiles) in moved {
-                    self.history.get_mut(p).unwrap().push(VisibleEvent::Private(
-                        OwnFact::ExchangeReceived(tiles.iter().map(|t| t.1).collect()),
-                    ));
+                    self.history
+                        .get_mut(p)
+                        .ok_or(EngineError::InvalidRecord)?
+                        .push(VisibleEvent::Private(OwnFact::ExchangeReceived(
+                            tiles.iter().map(|t| t.1).collect(),
+                        )));
                     for tile in tiles {
                         self.add_tile(p, tile, false);
                     }
@@ -1329,11 +1399,13 @@ impl Game {
             let config = self.declaration(d)?;
             self.seat_mut(p).restrictions.declared.push(d);
             if config.exposes_hand {
-                let seat = self.seat_mut(p);
-                seat.revealed.extend(seat.hand.iter().map(|t| RevealedTile {
-                    kind: t.2,
-                    reason: "declared".into(),
-                }));
+                let declarer = self.seat_mut(p);
+                declarer
+                    .revealed
+                    .extend(declarer.hand.iter().map(|t| RevealedTile {
+                        kind: t.2,
+                        reason: "declared".into(),
+                    }));
             }
             for history in self.history.values_mut() {
                 history.push(VisibleEvent::Public(PublicFact::Declared {
@@ -1347,8 +1419,8 @@ impl Game {
             seat: p,
             tile,
             kind,
-            from_row: row as u8,
-            from_slot: slot as u8,
+            from_row: arrangement::layout_index(row),
+            from_slot: arrangement::layout_index(slot),
             is_tsumogiri: drawn == Some(h),
             linked_kong: self.s.linked,
         };
@@ -1421,6 +1493,10 @@ pub(crate) fn regional_successor(k: TileKind) -> Option<TileKind> {
         TileKind::Dragon(Dragon::Red) => Some(TileKind::Dragon(Dragon::Green)),
         TileKind::Dragon(Dragon::Green) => Some(TileKind::Dragon(Dragon::White)),
         TileKind::Dragon(Dragon::White) => Some(TileKind::Dragon(Dragon::Red)),
-        _ => k.next_in_cycle(),
+        TileKind::Suited { .. }
+        | TileKind::Wind(_)
+        | TileKind::Flower(_)
+        | TileKind::Animal(_)
+        | TileKind::Joker(_) => k.next_in_cycle(),
     }
 }

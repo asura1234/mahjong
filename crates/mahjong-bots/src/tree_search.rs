@@ -28,7 +28,7 @@ pub struct TreeSearchConfig {
 impl Default for TreeSearchConfig {
     fn default() -> Self {
         Self {
-            algorithm_version: "tree-search-v1".to_string(),
+            algorithm_version: "tree-search-v1".to_owned(),
             max_depth: 2,
             node_budget: 256,
         }
@@ -52,6 +52,18 @@ pub struct TreeSearchBot {
     config: TreeSearchConfig,
     base_inventory: TileCounts,
     playable_kinds: Vec<TileKind>,
+}
+
+// Synthetic inputs may exceed the widths used for search counts and meld IDs.
+// Preserve the low bits before comparing counts or building a candidate.
+fn hand_count(len: usize) -> u32 {
+    let [a, b, c, d, ..] = len.to_le_bytes();
+    u32::from_le_bytes([a, b, c, d])
+}
+
+fn next_meld_id(melds: &[Meld]) -> MeldId {
+    let [lo, hi, ..] = melds.len().to_le_bytes();
+    MeldId(u16::from_le_bytes([lo, hi]))
 }
 
 impl TreeSearchBot {
@@ -137,16 +149,16 @@ impl TreeSearchBot {
             let mut evals: Vec<SearchEval> = input
                 .legal
                 .iter()
-                .map(|action| {
+                .filter_map(|action| {
                     let Action::ChooseMissingSuit(suit) = *action else {
-                        unreachable!();
+                        return None;
                     };
-                    self.eval_choose_missing_suit(
+                    Some(self.eval_choose_missing_suit(
                         &hand_kinds,
                         &input.melds,
                         suit,
                         &input.scoring_context.wildcards,
-                    )
+                    ))
                 })
                 .collect();
             evals.sort_by(|a, b| compare_evals(a, b, &handle_map));
@@ -157,11 +169,11 @@ impl TreeSearchBot {
             let mut evals: Vec<SearchEval> = input
                 .legal
                 .iter()
-                .map(|action| {
+                .filter_map(|action| {
                     let Action::Exchange(handles) = *action else {
-                        unreachable!();
+                        return None;
                     };
-                    self.eval_exchange(input, handles)
+                    Some(self.eval_exchange(input, handles))
                 })
                 .collect();
             evals.sort_by(|a, b| compare_evals(a, b, &handle_map));
@@ -270,8 +282,9 @@ impl TreeSearchBot {
         wildcards: &[TileKind],
     ) -> SearchEval {
         let s = shanten_with_wildcards(&self.ruleset, hand_kinds, melds, Some(suit), wildcards);
-        let suit_count = hand_kinds.iter().filter(|t| t.suit() == Some(suit)).count() as u32;
-        let retained_non_missing = (hand_kinds.len() as u32).saturating_sub(suit_count);
+        let suit_count = hand_kinds.iter().filter(|t| t.suit() == Some(suit)).count();
+        let retained_non_missing =
+            hand_count(hand_kinds.len()).saturating_sub(hand_count(suit_count));
         SearchEval {
             action: Action::ChooseMissingSuit(suit),
             win_prob: ExactRatio::ZERO,
@@ -304,6 +317,64 @@ impl TreeSearchBot {
             improving_copies: connectivity,
             waits: Vec::new(),
         }
+    }
+
+    fn apply_kong(
+        input: &TreeSearchInput,
+        kong: &Kong,
+        hand: &mut Vec<TileRef>,
+        melds: &mut Vec<Meld>,
+    ) -> Option<()> {
+        match *kong {
+            Kong::Open(tri) => {
+                let offered_kind = input.offered.and_then(|o| o.kind)?;
+                let mut tiles = vec![offered_kind];
+                for h in tri {
+                    tiles.push(remove_handle(hand, h)?);
+                }
+                melds.push(Meld {
+                    id: next_meld_id(melds),
+                    kind: MeldKind::OpenKong,
+                    tiles,
+                    claimed_tile: Some(offered_kind),
+                    from: input.offered.map(|o| o.from),
+                    concealed: false,
+                });
+            }
+            Kong::Concealed(quad) => {
+                let mut tiles = Vec::with_capacity(4);
+                for h in quad {
+                    tiles.push(remove_handle(hand, h)?);
+                }
+                melds.push(Meld {
+                    id: next_meld_id(melds),
+                    kind: MeldKind::ConcealedKong,
+                    tiles,
+                    claimed_tile: None,
+                    from: None,
+                    concealed: true,
+                });
+            }
+            Kong::Added(meld_id, h) => {
+                let k = remove_handle(hand, h)?;
+                let target = melds.iter_mut().find(|m| m.id == meld_id)?;
+                target.kind = MeldKind::AddedKong;
+                target.tiles.push(k);
+            }
+            Kong::SpecialSingle(h) => {
+                let k = remove_handle(hand, h)?;
+                melds.push(Meld {
+                    id: next_meld_id(melds),
+                    kind: MeldKind::SpecialSingleKong,
+                    tiles: vec![k],
+                    claimed_tile: None,
+                    from: None,
+                    concealed: false,
+                });
+            }
+            Kong::Unspecified => return None,
+        }
+        Some(())
     }
 
     fn apply_root_action(
@@ -353,7 +424,7 @@ impl TreeSearchBot {
                         MeldKind::Pong
                     };
                     melds.push(Meld {
-                        id: MeldId(melds.len() as u16),
+                        id: next_meld_id(&melds),
                         kind: meld_kind,
                         tiles,
                         claimed_tile: Some(offered_kind),
@@ -392,7 +463,7 @@ impl TreeSearchBot {
                     MeldKind::Pong
                 };
                 melds.push(Meld {
-                    id: MeldId(melds.len() as u16),
+                    id: next_meld_id(&melds),
                     kind,
                     tiles,
                     claimed_tile: Some(offered_kind),
@@ -425,55 +496,7 @@ impl TreeSearchBot {
             }
             Action::Kong(kong) => {
                 draw_cause = DrawCause::KongReplacement(EventId(0));
-                match *kong {
-                    Kong::Open(tri) => {
-                        let offered_kind = input.offered.and_then(|o| o.kind)?;
-                        let mut tiles = vec![offered_kind];
-                        for h in tri {
-                            tiles.push(remove_handle(&mut hand, h)?);
-                        }
-                        melds.push(Meld {
-                            id: MeldId(melds.len() as u16),
-                            kind: MeldKind::OpenKong,
-                            tiles,
-                            claimed_tile: Some(offered_kind),
-                            from: input.offered.map(|o| o.from),
-                            concealed: false,
-                        });
-                    }
-                    Kong::Concealed(quad) => {
-                        let mut tiles = Vec::with_capacity(4);
-                        for h in quad {
-                            tiles.push(remove_handle(&mut hand, h)?);
-                        }
-                        melds.push(Meld {
-                            id: MeldId(melds.len() as u16),
-                            kind: MeldKind::ConcealedKong,
-                            tiles,
-                            claimed_tile: None,
-                            from: None,
-                            concealed: true,
-                        });
-                    }
-                    Kong::Added(meld_id, h) => {
-                        let k = remove_handle(&mut hand, h)?;
-                        let target = melds.iter_mut().find(|m| m.id == meld_id)?;
-                        target.kind = MeldKind::AddedKong;
-                        target.tiles.push(k);
-                    }
-                    Kong::SpecialSingle(h) => {
-                        let k = remove_handle(&mut hand, h)?;
-                        melds.push(Meld {
-                            id: MeldId(melds.len() as u16),
-                            kind: MeldKind::SpecialSingleKong,
-                            tiles: vec![k],
-                            claimed_tile: None,
-                            from: None,
-                            concealed: false,
-                        });
-                    }
-                    Kong::Unspecified => return None,
-                }
+                Self::apply_kong(input, kong, &mut hand, &mut melds)?;
             }
             Action::Chi(None)
             | Action::Pong(None)
@@ -829,7 +852,7 @@ impl TreeSearchBot {
             }
 
             let expected_shanten_x100 =
-                (weighted_shanten_x100_sum / i128::from(total_remaining)) as i64;
+                i64::try_from(weighted_shanten_x100_sum / i128::from(total_remaining)).ok()?;
             out.insert(
                 key.clone(),
                 SearchEval {
@@ -993,7 +1016,14 @@ fn action_equivalence_key(
                 exposed,
             }
         }
-        other => ActionKey::Other(format!("{other:?}")),
+        other @ (Action::Exchange(_)
+        | Action::ChooseMissingSuit(_)
+        | Action::WinKongCandidate(_)
+        | Action::Win
+        | Action::FlowerWin
+        | Action::OpeningWin
+        | Action::ChooseKongReplacement(_)
+        | Action::Arrange(_)) => ActionKey::Other(format!("{other:?}")),
     }
 }
 

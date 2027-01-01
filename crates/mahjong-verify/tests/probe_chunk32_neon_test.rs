@@ -156,7 +156,7 @@ fn declare_action_removes_discard_and_distinguishes_candidates() {
             ..Default::default()
         },
         scoring_context: base_scoring_context(),
-        rule_features: rule_features.clone(),
+        rule_features,
         phase: Phase::Discard,
         offered: None,
         // Place bad_declare first to expose cache collision and missing discard removal.
@@ -260,7 +260,7 @@ fn post_claim_discard_is_invariant_to_hand_suit_order() {
             ..Default::default()
         },
         scoring_context: base_scoring_context(),
-        rule_features: rule_features.clone(),
+        rule_features,
         phase: Phase::DiscardClaims,
         offered,
         legal: vec![
@@ -364,7 +364,7 @@ fn depth_two_continuation_is_invariant_to_hand_suit_order() {
             ..Default::default()
         },
         scoring_context: base_scoring_context(),
-        rule_features: rule_features.clone(),
+        rule_features,
         phase: Phase::Discard,
         offered: None,
         legal: vec![
@@ -434,7 +434,7 @@ fn illegal_zero_score_completion_is_not_credited_as_improving_or_negative_shante
             ..Default::default()
         },
         scoring_context: base_scoring_context(),
-        rule_features: rule_features.clone(),
+        rule_features,
         phase: Phase::Discard,
         offered: None,
         legal: vec![

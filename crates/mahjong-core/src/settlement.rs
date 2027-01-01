@@ -4,9 +4,23 @@ use crate::{
     game::{Game, ResultOf, Tile},
 };
 use mahjong_rules_core::{horse_hits, quote_with_marker_and_rob, score_win};
-use mahjong_types::*;
+use mahjong_types::{
+    Account, AmountFormula, Animal, CallPayment, ChongGuanBasis, ClaimSource, CompletedHand,
+    ContinuationMode, DazhongJjSpec, DeclarationConfig, DeclarationKind, Dragon, DrawCause,
+    EngineError, EventId, EventKind, ExactRatio, Flower, GameResult, KongPaymentRule, MeldKind,
+    NativeAmount, ObligationId, PatternAward, Payer, PaymentReason, Phase, PhysicalTileId,
+    PostWinFlipRecord, PostWinFlipRule, PostWinFlipSpec, Recipients, RevealedTile, ScoreError,
+    ScoringContext, SeatCount, SeatId, SeatMap, SeatTileId, Settlement, SettlementReason,
+    SettlementRule, TileInventorySpec, TileKind, Transfer, Violation, ViolationPlan, WinInput,
+    WinOrigin, WinScore, WinSource, Wind,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use Account::{DepositPool, Seat};
+
+struct ReadyPolicy {
+    max: bool,
+    exclude_circumstance_bonuses: bool,
+}
 
 #[derive(Clone)]
 pub(crate) struct Ledger {
@@ -57,7 +71,7 @@ impl Game {
                 } else {
                     balance.checked_sub(value)
                 }
-                .map_err(|_| EngineError::InvalidConfig)
+                .map_err(|_arithmetic_error| EngineError::InvalidConfig)
             };
             *points = apply(*points, t.native)?;
             *beans = apply(*beans, t.beans)?;
@@ -82,12 +96,15 @@ impl Game {
                 .ok_or(EngineError::InvalidConfig)?;
             if delta.den() != 1 {
                 let part = ExactRatio::new(delta.num().rem_euclid(delta.den()), delta.den())
-                    .map_err(|_| EngineError::InvalidConfig)?;
+                    .map_err(|_arithmetic_error| EngineError::InvalidConfig)?;
                 fractions.push((std::cmp::Reverse(part), p));
             }
         }
         fractions.sort();
-        for (_, p) in fractions.into_iter().take(left as usize) {
+        for (_, p) in fractions
+            .into_iter()
+            .take(usize::try_from(left).map_err(|_overflow| EngineError::InvalidConfig)?)
+        {
             let points = &mut self.s.seats[p.index()].score.0;
             *points = points.checked_add(1).ok_or(EngineError::InvalidConfig)?;
         }
@@ -119,7 +136,7 @@ impl Game {
             .rules
             .reference_rate
             .checked_mul(ExactRatio::from_int(native.0))
-            .map_err(|_| EngineError::InvalidConfig)?;
+            .map_err(|_arithmetic_error| EngineError::InvalidConfig)?;
         self.post(Transfer {
             kong_event_id: link,
             from,
@@ -144,10 +161,10 @@ impl Game {
         let n = to.len() as i128;
         let share = beans
             .checked_div(ExactRatio::from_int(n))
-            .map_err(|_| EngineError::InvalidConfig)?;
+            .map_err(|_arithmetic_error| EngineError::InvalidConfig)?;
         let points = native
             .checked_div(ExactRatio::from_int(n))
-            .map_err(|_| EngineError::InvalidConfig)?;
+            .map_err(|_arithmetic_error| EngineError::InvalidConfig)?;
         for &recipient in to {
             self.post(Transfer {
                 kong_event_id: link,
@@ -200,13 +217,13 @@ impl Game {
             AmountFormula::EachBeans(b) | AmountFormula::TotalBeans(b) => {
                 let b = if matches!(plan.penalty.amount, AmountFormula::EachBeans(_)) {
                     b.checked_mul(ExactRatio::from_int(count))
-                        .map_err(|_| EngineError::InvalidConfig)?
+                        .map_err(|_arithmetic_error| EngineError::InvalidConfig)?
                 } else {
                     b
                 };
                 let points = b
                     .checked_div(self.rules.reference_rate)
-                    .map_err(|_| EngineError::InvalidConfig)?;
+                    .map_err(|_arithmetic_error| EngineError::InvalidConfig)?;
                 (points, b)
             }
             AmountFormula::EachNative(n) | AmountFormula::TotalNative(n) => {
@@ -250,7 +267,7 @@ impl Game {
         }
     }
     pub(crate) fn pay_animal_pair(&mut self, p: SeatId, k: TileKind) -> ResultOf<()> {
-        use Animal::*;
+        use Animal::{Cat, Centipede, Rat, Rooster};
         let other = match k {
             TileKind::Animal(a) => match a {
                 Cat => Rat,
@@ -258,7 +275,11 @@ impl Game {
                 Rooster => Centipede,
                 Centipede => Rooster,
             },
-            _ => return Ok(()),
+            TileKind::Suited { .. }
+            | TileKind::Wind(_)
+            | TileKind::Dragon(_)
+            | TileKind::Flower(_)
+            | TileKind::Joker(_) => return Ok(()),
         };
         if !self.s.bonuses[p.index()]
             .iter()
@@ -297,7 +318,10 @@ impl Game {
                             .iter()
                             .all(|&v| bonuses.iter().any(|t| t.1 == TileKind::Flower(v)))
                 }),
-            _ => false,
+            TileKind::Suited { .. }
+            | TileKind::Wind(_)
+            | TileKind::Animal(_)
+            | TileKind::Joker(_) => false,
         };
         if complete {
             for q in self.ordered(p) {
@@ -441,22 +465,27 @@ impl Game {
         Ok(())
     }
     fn jj(&self) -> Option<DazhongJjSpec> {
-        self.rules
-            .payments
-            .settlement_rules
-            .iter()
-            .find_map(|r| match r {
-                SettlementRule::DazhongJj(spec) => Some(*spec),
-                _ => None,
-            })
+        self.rules.payments.settlement_rules.iter().find_map(|r| {
+            if let SettlementRule::DazhongJj(spec) = r {
+                Some(*spec)
+            } else {
+                None
+            }
+        })
     }
-    fn jj_credit(&mut self, p: SeatId, fee: CallPayment) {
-        let credits = self.s.ledger.jj_credits.get_mut(p).unwrap();
+    fn jj_credit(&mut self, p: SeatId, fee: CallPayment) -> ResultOf<()> {
+        let credits = self
+            .s
+            .ledger
+            .jj_credits
+            .get_mut(p)
+            .ok_or(EngineError::InvalidRecord)?;
         *credits = credits.saturating_add(fee.flip_credits);
+        Ok(())
     }
     pub(crate) fn jj_declare(&mut self, p: SeatId) -> ResultOf<()> {
         if let Some(spec) = self.jj() {
-            self.jj_credit(p, spec.bao_ting);
+            self.jj_credit(p, spec.bao_ting)?;
             for q in self.ordered(p) {
                 self.pay(
                     Seat(q),
@@ -484,7 +513,7 @@ impl Game {
         } else {
             (spec.pong, "pong")
         };
-        self.jj_credit(p, fee);
+        self.jj_credit(p, fee)?;
         self.pay(
             Seat(from),
             Seat(p),
@@ -495,7 +524,12 @@ impl Game {
     pub(crate) fn reverse_chi(&mut self, p: SeatId, kind: TileKind) -> ResultOf<()> {
         if let Some((caller, from, face, fee)) = self.s.ledger.reversible_chi.take() {
             if caller == p && face.base_kind() == kind.base_kind() {
-                *self.s.ledger.jj_credits.get_mut(p).unwrap() -= fee.flip_credits;
+                *self
+                    .s
+                    .ledger
+                    .jj_credits
+                    .get_mut(p)
+                    .ok_or(EngineError::InvalidRecord)? -= fee.flip_credits;
                 self.pay(
                     Seat(p),
                     Seat(from),
@@ -518,9 +552,12 @@ impl Game {
                 MeldKind::OpenKong => spec.open_kong,
                 MeldKind::AddedKong => spec.added_kong,
                 MeldKind::ConcealedKong => spec.concealed_kong,
-                _ => return Ok(()),
+                MeldKind::Chi
+                | MeldKind::Pong
+                | MeldKind::SpecialSingleKong
+                | MeldKind::BonusExpose => return Ok(()),
             };
-            self.jj_credit(p, fee);
+            self.jj_credit(p, fee)?;
             fee.native
         } else {
             if !self
@@ -536,20 +573,26 @@ impl Game {
                 .payments
                 .settlement_rules
                 .iter()
-                .find_map(|r| match r {
-                    SettlementRule::KongTariffs {
+                .find_map(|r| {
+                    let SettlementRule::KongTariffs {
                         open_supplier,
                         added_each,
                         concealed_each,
-                    } => Some((*open_supplier, *added_each, *concealed_each)),
-                    _ => None,
+                    } = r
+                    else {
+                        return None;
+                    };
+                    Some((*open_supplier, *added_each, *concealed_each))
                 })
                 .unwrap_or((NativeAmount(2), NativeAmount(1), NativeAmount(2)));
             match k {
                 MeldKind::OpenKong => direct,
                 MeldKind::ConcealedKong => concealed,
                 MeldKind::AddedKong => added,
-                _ => return Ok(()),
+                MeldKind::Chi
+                | MeldKind::Pong
+                | MeldKind::SpecialSingleKong
+                | MeldKind::BonusExpose => return Ok(()),
             }
         };
         let begin = self.s.ledger.paid.len();
@@ -624,7 +667,12 @@ impl Game {
             self.s.linked
         };
         let seat = self.seat(p);
-        let EventKind::HandStarted(deal) = &self.events[0].kind else {
+        #[expect(
+            clippy::unreachable,
+            reason = "Game creation and replay validation require HandStarted as the first event"
+        )]
+        let EventKind::HandStarted(deal) = &self.events[0].kind
+        else {
             unreachable!()
         };
         let mut declared = seat.restrictions.declared.clone();
@@ -725,18 +773,44 @@ impl Game {
     pub(crate) fn score(&self, input: &WinInput) -> Result<WinScore, ScoreError> {
         self.quote(input).map(|v| v.0)
     }
+    fn event_index(id: EventId) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "Live event IDs are one-based positions in the in-memory event log"
+        )]
+        let sequence = usize::try_from(id.0).expect("event ID fits a log index");
+        sequence - 1
+    }
+
     fn drew_before(&self, p: SeatId, before: EventId) -> bool {
         // A fork retains sibling events in the log. Follow the parent cursor
         // so a draw on an abandoned continuation cannot affect this hand.
-        let mut end = before.0 as usize - 1;
+        let mut end = Self::event_index(before);
         while end > 0 {
             end -= 1;
             match &self.events[end].kind {
-                EventKind::BranchStarted(parent) => end = parent.sequence.0 as usize,
+                EventKind::BranchStarted(parent) => end = Self::event_index(parent.sequence) + 1,
                 EventKind::Drawn(d) if d.seat == p && d.cause == DrawCause::Ordinary => {
                     return true
                 }
-                _ => (),
+                EventKind::HandStarted(_)
+                | EventKind::Attempted(_)
+                | EventKind::Expired(_)
+                | EventKind::Violation(_)
+                | EventKind::Arranged { .. }
+                | EventKind::KongCompleted(_)
+                | EventKind::KongCandidates { .. }
+                | EventKind::FlowerExposed(_)
+                | EventKind::PostWinFlipped(_)
+                | EventKind::Drawn(_)
+                | EventKind::Discarded(_)
+                | EventKind::ClaimOpened(_)
+                | EventKind::ClaimsResolved(_)
+                | EventKind::Melded(_)
+                | EventKind::Won { .. }
+                | EventKind::Paid(_)
+                | EventKind::HandSettled(_)
+                | EventKind::GameEnded(_) => (),
             }
         }
         false
@@ -755,7 +829,7 @@ impl Game {
             match source {
                 WinSource::SelfDraw { draw, .. } if p == self.dealer => {
                     context.dealer_opening_hand = self.s.last_discard.is_none()
-                        && !matches!(&self.events[draw.0 as usize - 1].kind,
+                        && !matches!(&self.events[Self::event_index(draw)].kind,
                             EventKind::Drawn(d) if d.seat == p && d.cause == DrawCause::Ordinary)
                         && !self.drew_before(p, draw);
                 }
@@ -771,7 +845,7 @@ impl Game {
                     context.first_uninterrupted_draw =
                         p != self.dealer && !self.drew_before(p, discard);
                 }
-                _ => {}
+                WinSource::SelfDraw { .. } | WinSource::RobKong { .. } | WinSource::Other(_) => {}
             }
         }
         if let WinSource::SelfDraw {
@@ -780,7 +854,7 @@ impl Game {
         } = source
         {
             if context.linked_kong_event == Some(id) {
-                if let EventKind::KongCompleted(kong) = &self.events[id.0 as usize - 1].kind {
+                if let EventKind::KongCompleted(kong) = &self.events[Self::event_index(id)].kind {
                     if kong.kind == MeldKind::OpenKong && kong.seat == p {
                         context.direct_kong_supplier = kong.from;
                     }
@@ -818,7 +892,7 @@ impl Game {
                 public = public.saturating_sub(1);
             }
         }
-        context.visible_copies_of_winning_tile = public as u8;
+        context.visible_copies_of_winning_tile = public.to_le_bytes()[0];
         context.nine_gates_true_wait = hand.concealed.len() == 13
             && hand.melds.is_empty()
             && hand
@@ -865,7 +939,8 @@ impl Game {
                 .into_iter()
                 .map(TileKind::base_kind)
                 .collect::<BTreeSet<_>>()
-                .len() as u8;
+                .len()
+                .to_le_bytes()[0];
         }
         WinInput {
             hand,
@@ -933,7 +1008,12 @@ impl Game {
         let mut specs = self.s.wall.procedure().post_win_flips.clone();
         if let Some(spec) = self.jj() {
             if let [input] = inputs.as_slice() {
-                let credits = *self.s.ledger.jj_credits.get(input.context.winner).unwrap();
+                let credits = *self
+                    .s
+                    .ledger
+                    .jj_credits
+                    .get(input.context.winner)
+                    .ok_or(EngineError::InvalidRecord)?;
                 specs.push(PostWinFlipSpec {
                     label: "zhong_pai".into(),
                     count: spec.base_flips.saturating_add(credits).min(spec.max_flips),
@@ -981,24 +1061,21 @@ impl Game {
                 input.context.ura_dora_indicators =
                     self.s.wall.reveal_ura_dora().iter().map(|t| t.1).collect();
             }
-            input.context.post_win_flips = flips.clone();
+            input.context.post_win_flips.clone_from(&flips);
             let (score, transfers) = self
                 .quote(&input)
-                .map_err(|_| EngineError::InvalidArgument)?;
-            if let Some(count) = self
-                .rules
-                .payments
-                .settlement_rules
-                .iter()
-                .find_map(|r| match r {
-                    SettlementRule::MaMultiplier {
-                        multiply_kongs: true,
-                        count,
-                        ..
-                    } => Some(*count),
-                    _ => None,
-                })
-            {
+                .map_err(|_score_error| EngineError::InvalidArgument)?;
+            if let Some(count) = self.rules.payments.settlement_rules.iter().find_map(|r| {
+                let SettlementRule::MaMultiplier {
+                    multiply_kongs: true,
+                    count,
+                    ..
+                } = r
+                else {
+                    return None;
+                };
+                Some(*count)
+            }) {
                 let hits = horse_hits(&input.context, count);
                 if hits > 0 {
                     for mut receipt in std::mem::take(&mut self.s.ledger.receipts)
@@ -1008,7 +1085,7 @@ impl Game {
                         receipt.native = receipt
                             .native
                             .checked_mul(ExactRatio::from_int(hits))
-                            .map_err(|_| EngineError::InvalidConfig)?;
+                            .map_err(|_arithmetic_error| EngineError::InvalidConfig)?;
                         receipt.beans = self.rules.native_to_beans(receipt.native);
                         self.post(receipt)?;
                     }
@@ -1094,10 +1171,10 @@ impl Game {
         }
         self.next_turn(from)
     }
-    fn ready_value(&self, p: SeatId, max: bool, exclude: bool) -> Option<NativeAmount> {
+    fn ready_value(&self, p: SeatId, policy: &ReadyPolicy) -> Option<NativeAmount> {
         let mut c = self.context(p);
         c.active_seats = self.rules.seat_count().seats().collect();
-        if exclude {
+        if policy.exclude_circumstance_bonuses {
             c.is_last_wall_tile = false;
             c.is_last_discard = false;
             c.linked_kong_event = None;
@@ -1130,7 +1207,7 @@ impl Game {
             };
             score_win(&scoring, &input).ok().map(|s| {
                 if kawuxing {
-                    NativeAmount(if max {
+                    NativeAmount(if policy.max {
                         s.native_gain.0 / (c.active_seats.len() as i128 - 1)
                     } else {
                         1
@@ -1140,7 +1217,7 @@ impl Game {
                 }
             })
         });
-        if max {
+        if policy.max {
             scores.max()
         } else {
             scores.next()
@@ -1188,10 +1265,10 @@ impl Game {
             let extra = if j >= threshold {
                 let factor = multiplier
                     .checked_add(ExactRatio::from_int(j - threshold - 1))
-                    .map_err(|_| EngineError::InvalidConfig)?;
+                    .map_err(|_arithmetic_error| EngineError::InvalidConfig)?;
                 let bonus = factor
                     .checked_mul(ExactRatio::from_int(j))
-                    .map_err(|_| EngineError::InvalidConfig)?;
+                    .map_err(|_arithmetic_error| EngineError::InvalidConfig)?;
                 if bonus.den() != 1 {
                     return Err(EngineError::InvalidConfig);
                 }
@@ -1303,10 +1380,14 @@ impl Game {
         });
         if refund || check.is_some() {
             let (max, exclude, retired) = check.unwrap_or((true, true, false));
+            let policy = ReadyPolicy {
+                max,
+                exclude_circumstance_bonuses: exclude,
+            };
             let ready = n
                 .seats()
                 .filter(|p| (!self.s.winners.contains(p) || retired) && !pigs.contains(p))
-                .filter_map(|p| self.ready_value(p, max, exclude).map(|v| (p, v)))
+                .filter_map(|p| self.ready_value(p, &policy).map(|v| (p, v)))
                 .collect::<SeatMap<_>>();
             for p in n.seats() {
                 if self.s.winners.contains(&p) || ready.contains_key(p) {
@@ -1349,7 +1430,7 @@ impl Game {
                 n.seats().partition(|&p| !self.waits(p, None).is_empty());
             if !ready.is_empty() && !unready.is_empty() {
                 let v = NativeAmount(
-                    1000 * (n.as_u8() as i128 - 1) / (ready.len() * unready.len()) as i128,
+                    1000 * (i128::from(n.as_u8()) - 1) / (ready.len() * unready.len()) as i128,
                 );
                 for p in unready {
                     for &q in &ready {
@@ -1409,7 +1490,7 @@ fn tally(ts: &[Transfer]) -> ResultOf<NativeAmount> {
     let sum = ts
         .iter()
         .try_fold(ExactRatio::ZERO, |sum, t| sum.checked_add(t.native))
-        .map_err(|_| EngineError::InvalidRecord)?;
+        .map_err(|_error| EngineError::InvalidRecord)?;
     if sum.den() != 1 {
         return Err(EngineError::InvalidRecord);
     }
@@ -1418,6 +1499,7 @@ fn tally(ts: &[Transfer]) -> ResultOf<NativeAmount> {
 
 #[test]
 fn concealed_only_win_rejects_a_promotion_when_both_kongs_can_be_robbed() {
+    use mahjong_types::{Effect, Fact, HandPattern, MeldId, Predicate, Suit};
     let mut preset = mahjong_rules_presets::preset_by_id("ningbo-three").unwrap();
     for clause in preset.rules.iter_mut().flat_map(|rule| &mut rule.clauses) {
         match &mut clause.effect {

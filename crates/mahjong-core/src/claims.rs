@@ -2,7 +2,13 @@
 //! No score, hand or active-seat change is allowed between replies.
 use crate::game::Replacement;
 use crate::game::{Game, ResultOf, Tile, HAND};
-use mahjong_types::*;
+use mahjong_types::{
+    Action, BlockReason, ClaimSource, DecisionId, DecisionKey, DeclarationKind, DrawCause,
+    EngineError, EventId, EventKind, Kong, KongCandidate, KongRecord, KongReplacementChoice, Meld,
+    MeldId, MeldKind, MultiWinPolicy, ObligationId, PendingOffer, Phase, Recovery, Resolution,
+    SeatId, SeatSnapshot, SeatTileId, SettlementReason, SettlementRule, TileInventorySpec,
+    ViolationPlan, WinInput, WinSource, WindowId,
+};
 
 #[derive(Clone)]
 pub(crate) struct Entry {
@@ -166,9 +172,9 @@ impl Game {
         let mut answers = Vec::new();
         let mut fines = Vec::new();
         for e in &entries {
-            let (a, expired) = e.reply.as_ref().unwrap();
+            let (a, was_expired) = e.reply.as_ref().ok_or(EngineError::InvalidRecord)?;
             self.cause = Some(e.key.clone());
-            self.emit(if *expired {
+            self.emit(if *was_expired {
                 EventKind::Expired(e.obligation)
             } else {
                 EventKind::Attempted(a.clone())
@@ -200,7 +206,83 @@ impl Game {
             MultiWinPolicy::DoubleOnly => 2,
             MultiWinPolicy::MultiRonAllowed => usize::MAX,
         });
-        let mut call = answers.iter().enumerate().find_map(|(i, (_, a))| {
+        let call = Self::priority_call(&answers);
+        self.record_passes(&entries, &answers, o);
+        let resolution = if !wins.is_empty() {
+            Resolution::Wins(wins.clone())
+        } else if let Some((i, m)) = call {
+            Resolution::Meld(answers[i].0, m)
+        } else {
+            Resolution::Unclaimed
+        };
+        self.emit(EventKind::ClaimsResolved(resolution.clone()));
+        self.resolve_discard(o, &resolution, &wins)?;
+        let mut replacement = None;
+        if !wins.is_empty() {
+            let inputs = wins
+                .iter()
+                .map(|p| self.win_input(*p, false).ok_or(EngineError::InvalidRecord))
+                .collect::<ResultOf<_>>()?;
+            self.release_jing(o.from, o.tile);
+            for &winner in &wins {
+                self.acquire_jing(winner, (o.tile, o.kind), Some(o.from));
+            }
+            self.book_wins(inputs)?;
+            self.keep_win_tile(&wins, (o.tile, o.kind));
+        } else if let Some((i, m)) = call {
+            self.cause = Some(entries[i].key.clone());
+            replacement = self.apply_call(o, &answers[i], m)?;
+        } else if self.s.phase == Phase::RobKong {
+            let mut tiles = vec![(o.tile, o.kind)];
+            let m = if let Some(hs) = self.s.window.concealed {
+                for h in hs {
+                    tiles.push(self.take(o.from, h)?);
+                }
+                MeldKind::ConcealedKong
+            } else {
+                MeldKind::AddedKong
+            };
+            replacement = Some((
+                o.from,
+                self.complete_kong(o.from, m, tiles, None, o.original_meld)?,
+            ));
+        }
+        let mut end = false;
+        for (offender_key, ob, v) in fines {
+            let p = offender_key.seat;
+            self.cause = Some(offender_key);
+            end |= v.recovery == Recovery::EndHand;
+            self.violation(p, ob, v, &wins)?;
+        }
+        self.cause = None;
+        self.s.window = Window::default();
+        if end {
+            self.record_winners(&wins);
+            return self.finish(SettlementReason::ViolationEndHand);
+        }
+        if !wins.is_empty() {
+            return self.after_wins(o.from, &wins);
+        }
+        if let Some((p, id)) = replacement {
+            return self.replace_kong(p, id);
+        }
+        if let Some((i, _)) = call {
+            if let Action::Declare(d) = &answers[i].1 {
+                self.cause = Some(entries[i].key.clone());
+                self.s.edited = false;
+                return self.discard(
+                    answers[i].0,
+                    d.discard.ok_or(EngineError::InvalidArgument)?,
+                    Some(d.kind),
+                );
+            }
+            return self.discard_due(answers[i].0);
+        }
+        self.next_turn(o.from)
+    }
+
+    fn priority_call(answers: &[(SeatId, Action)]) -> Option<(usize, MeldKind)> {
+        let declaration = answers.iter().enumerate().find_map(|(i, (_, a))| {
             if let Action::Declare(d) = a {
                 return Some((
                     i,
@@ -213,23 +295,27 @@ impl Game {
             }
             None
         });
-        if call.is_none() {
-            for (i, (_, a)) in answers.iter().enumerate() {
-                match a {
-                    Action::Kong(Kong::Open(_)) => {
-                        call = Some((i, MeldKind::OpenKong));
-                        break;
-                    }
-                    Action::Pong(Some(_)) => {
-                        call = Some((i, MeldKind::Pong));
-                        break;
-                    }
-                    Action::Chi(Some(_)) if call.is_none() => call = Some((i, MeldKind::Chi)),
-                    _ => (),
-                }
+
+        if declaration.is_some() {
+            return declaration;
+        }
+        let mut chi = None;
+        for (i, (_, action)) in answers.iter().enumerate() {
+            if matches!(action, Action::Kong(Kong::Open(_))) {
+                return Some((i, MeldKind::OpenKong));
+            }
+            if matches!(action, Action::Pong(Some(_))) {
+                return Some((i, MeldKind::Pong));
+            }
+            if matches!(action, Action::Chi(Some(_))) && chi.is_none() {
+                chi = Some((i, MeldKind::Chi));
             }
         }
-        for (e, (p, a)) in entries.iter().zip(&answers) {
+        chi
+    }
+
+    fn record_passes(&mut self, entries: &[Entry], answers: &[(SeatId, Action)], o: PendingOffer) {
+        for (e, (p, a)) in entries.iter().zip(answers) {
             let shape_pass = self.rules.actions.priority.furiten_blocks_discard_win
                 && !e.legal.contains(&Action::Win)
                 && self
@@ -271,14 +357,14 @@ impl Game {
                 self.s.passed_pong.insert(*p, passed);
             }
         }
-        let resolution = if !wins.is_empty() {
-            Resolution::Wins(wins.clone())
-        } else if let Some((i, m)) = call {
-            Resolution::Meld(answers[i].0, m)
-        } else {
-            Resolution::Unclaimed
-        };
-        self.emit(EventKind::ClaimsResolved(resolution.clone()));
+    }
+
+    fn resolve_discard(
+        &mut self,
+        o: PendingOffer,
+        resolution: &Resolution,
+        wins: &[SeatId],
+    ) -> ResultOf<()> {
         if let ClaimSource::Declaration(kind) = o.source {
             let d = self.declaration(kind)?;
             if !wins.is_empty() && d.refund_deposit_on_ron {
@@ -304,7 +390,7 @@ impl Game {
             }
         }
         if self.s.phase == Phase::DiscardClaims {
-            if resolution == Resolution::Unclaimed {
+            if *resolution == Resolution::Unclaimed {
                 self.s.river.insert(o.tile);
             } else {
                 self.seat_mut(o.from)
@@ -314,106 +400,78 @@ impl Game {
                     .claimed = true;
             }
         }
-        let mut replacement = None;
-        if !wins.is_empty() {
-            let inputs = wins
-                .iter()
-                .map(|p| self.win_input(*p, false).ok_or(EngineError::InvalidRecord))
-                .collect::<ResultOf<_>>()?;
-            self.release_jing(o.from, o.tile);
-            for &winner in &wins {
-                self.acquire_jing(winner, (o.tile, o.kind), Some(o.from));
-            }
-            self.book_wins(inputs)?;
-            self.keep_win_tile(&wins, (o.tile, o.kind));
-        } else if let Some((i, m)) = call {
-            let (p, a) = &answers[i];
-            self.cause = Some(entries[i].key.clone());
-            self.interrupt(*p);
-            self.clear_passes(*p, false);
-            self.s.linked = None;
-            self.s.last_draw = None;
-            self.s.chained = false;
-            let handles = match a {
-                Action::Kong(Kong::Open(h)) => h.to_vec(),
-                Action::Pong(Some(h)) | Action::Chi(Some(h)) => h.to_vec(),
-                Action::Declare(d) => d.exposed_tiles.clone(),
-                _ => return Err(EngineError::InvalidArgument),
-            };
-            let mut tiles = handles
-                .into_iter()
-                .map(|h| self.take(*p, h))
-                .collect::<ResultOf<Vec<_>>>()?;
-            self.acquire_jing(*p, (o.tile, o.kind), Some(o.from));
-            tiles.push((o.tile, o.kind));
-            if m == MeldKind::OpenKong {
-                replacement = Some((*p, self.complete_kong(*p, m, tiles, Some(o.from), None)?));
-            } else {
-                let id = self.meld_id();
-                let meld = Meld {
-                    id,
-                    kind: m,
-                    tiles: tiles.iter().map(|t| t.1).collect(),
-                    claimed_tile: Some(o.kind),
-                    from: Some(o.from),
-                    concealed: false,
-                };
-                self.s.meld_tiles.insert(id, tiles);
-                self.seat_mut(*p).melds.push(meld.clone());
-                self.emit(EventKind::Melded(meld));
-                self.jj_meld(*p, o.from, m, o.kind)?;
-                self.s.after_call = Some(m);
-                if self.rules.actions.priority.post_chi_same_tile_forbidden {
-                    self.seat_mut(*p).restrictions.post_chi_forbidden = Some(o.kind);
-                }
-            }
-        } else if self.s.phase == Phase::RobKong {
-            let mut tiles = vec![(o.tile, o.kind)];
-            let m = if let Some(hs) = self.s.window.concealed {
-                for h in hs {
-                    tiles.push(self.take(o.from, h)?);
-                }
-                MeldKind::ConcealedKong
-            } else {
-                MeldKind::AddedKong
-            };
-            replacement = Some((
-                o.from,
-                self.complete_kong(o.from, m, tiles, None, o.original_meld)?,
-            ));
+
+        Ok(())
+    }
+
+    fn apply_call(
+        &mut self,
+        o: PendingOffer,
+        (p, a): &(SeatId, Action),
+        m: MeldKind,
+    ) -> ResultOf<Option<(SeatId, EventId)>> {
+        self.interrupt(*p);
+        self.clear_passes(*p, false);
+        self.s.linked = None;
+        self.s.last_draw = None;
+        self.s.chained = false;
+        let handles = match a {
+            Action::Kong(Kong::Open(h)) => h.to_vec(),
+            Action::Pong(Some(h)) | Action::Chi(Some(h)) => h.to_vec(),
+            Action::Declare(d) => d.exposed_tiles.clone(),
+
+            Action::Kong(
+                Kong::Added(..) | Kong::Concealed(_) | Kong::SpecialSingle(_) | Kong::Unspecified,
+            )
+            | Action::Chi(None)
+            | Action::Pong(None)
+            | Action::Exchange(_)
+            | Action::ChooseMissingSuit(_)
+            | Action::Draw
+            | Action::ExposeFlower(_)
+            | Action::ExtractBonus(_)
+            | Action::Discard(_)
+            | Action::ChooseKongReplacement(_)
+            | Action::WinKongCandidate(_)
+            | Action::Win
+            | Action::FlowerWin
+            | Action::OpeningWin
+            | Action::Pass
+            | Action::Riichi(_)
+            | Action::Arrange(_)
+            | Action::EndTurn => return Err(EngineError::InvalidArgument),
+        };
+        let mut tiles = handles
+            .into_iter()
+            .map(|h| self.take(*p, h))
+            .collect::<ResultOf<Vec<_>>>()?;
+        self.acquire_jing(*p, (o.tile, o.kind), Some(o.from));
+        tiles.push((o.tile, o.kind));
+        if m == MeldKind::OpenKong {
+            return Ok(Some((
+                *p,
+                self.complete_kong(*p, m, tiles, Some(o.from), None)?,
+            )));
         }
-        let mut end = false;
-        for (key, ob, v) in fines {
-            let p = key.seat;
-            self.cause = Some(key);
-            end |= v.recovery == Recovery::EndHand;
-            self.violation(p, ob, v, &wins)?;
+        let id = self.meld_id();
+        let meld = Meld {
+            id,
+            kind: m,
+            tiles: tiles.iter().map(|t| t.1).collect(),
+            claimed_tile: Some(o.kind),
+            from: Some(o.from),
+            concealed: false,
+        };
+        self.s.meld_tiles.insert(id, tiles);
+        self.seat_mut(*p).melds.push(meld.clone());
+        self.emit(EventKind::Melded(meld));
+        self.jj_meld(*p, o.from, m, o.kind)?;
+        self.s.after_call = Some(m);
+        if self.rules.actions.priority.post_chi_same_tile_forbidden {
+            self.seat_mut(*p).restrictions.post_chi_forbidden = Some(o.kind);
         }
-        self.cause = None;
-        self.s.window = Window::default();
-        if end {
-            self.record_winners(&wins);
-            return self.finish(SettlementReason::ViolationEndHand);
-        }
-        if !wins.is_empty() {
-            return self.after_wins(o.from, &wins);
-        }
-        if let Some((p, id)) = replacement {
-            return self.replace_kong(p, id);
-        }
-        if let Some((i, _)) = call {
-            if let Action::Declare(d) = &answers[i].1 {
-                self.cause = Some(entries[i].key.clone());
-                self.s.edited = false;
-                return self.discard(
-                    answers[i].0,
-                    d.discard.ok_or(EngineError::InvalidArgument)?,
-                    Some(d.kind),
-                );
-            }
-            return self.discard_due(answers[i].0);
-        }
-        self.next_turn(o.from)
+
+        Ok(None)
     }
     fn meld_id(&mut self) -> MeldId {
         let id = MeldId(self.s.next_meld);
@@ -446,7 +504,7 @@ impl Game {
                 None,
             ),
             Kong::SpecialSingle(h) => (MeldKind::SpecialSingleKong, vec![self.take(p, h)?], None),
-            _ => return Err(EngineError::InvalidArgument),
+            Kong::Unspecified | Kong::Open(_) => return Err(EngineError::InvalidArgument),
         };
         let id = self.complete_kong(p, kind, tiles, None, old)?;
         self.replace_kong(p, id)
@@ -603,8 +661,9 @@ impl Game {
 }
 
 #[cfg(test)]
-pub(crate) fn test_game(preset: Ruleset) -> Game {
+pub(crate) fn test_game(preset: mahjong_types::Ruleset) -> Game {
     use mahjong_rules_core::RulesetExt;
+    use mahjong_types::{GameConfig, NativeScore, ShuffleSeed, SortPlan, StartingSeat};
     let ruleset = preset.resolve(&[]).unwrap();
     let seats = ruleset.seat_count();
     Game::start(GameConfig {

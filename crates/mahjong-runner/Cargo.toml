@@ -19,5 +19,5 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 
-# Inherits workspace lints in follow-up lint cleanup PR.
 [lints]
+workspace = true

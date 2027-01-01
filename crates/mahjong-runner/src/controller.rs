@@ -62,7 +62,7 @@ impl SeatBot {
             (Self::DrawDiscard(bot), Request::DrawDiscard(input)) => bot.choose(input),
             (Self::TreeSearch(bot), Request::TreeSearch(input)) => bot.choose(input),
             _ => Err(BotError::InvalidInput(
-                "mismatched request payload for seat bot".to_string(),
+                "mismatched request payload for seat bot".to_owned(),
             )),
         }
     }

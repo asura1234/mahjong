@@ -32,6 +32,10 @@ impl ScriptedBot {
     }
 
     pub fn remaining(&self) -> usize {
+        #[expect(
+            clippy::expect_used,
+            reason = "remaining returns a count and preserves its tested panic on a poisoned queue"
+        )]
         self.queue
             .lock()
             .expect("scripted bot mutex poisoned")
@@ -44,7 +48,7 @@ impl<Input> Bot<Input> for ScriptedBot {
         let mut guard = self
             .queue
             .lock()
-            .map_err(|_| BotError::Failed("scripted bot mutex poisoned".to_string()))?;
+            .map_err(|_error| BotError::Failed("scripted bot mutex poisoned".to_owned()))?;
         if let Some(action) = guard.pop_front() {
             return Ok(action);
         }
@@ -113,7 +117,13 @@ impl<Input, B: Bot<Input>> Bot<Input> for FaultInjectingBot<B> {
                 std::thread::sleep(*dur);
                 self.inner.choose(input)
             }
-            _ => self.inner.choose(input),
+            FaultMode::WrongPongOnOwnTurn
+            | FaultMode::FalseWin
+            | FaultMode::FalseClaim(_)
+            | FaultMode::MissedDiscardEndTurn
+            | FaultMode::ReturnError(_)
+            | FaultMode::Sleep(_)
+            | FaultMode::InfiniteWrongPong => self.inner.choose(input),
         }
     }
 }

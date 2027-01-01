@@ -6,7 +6,12 @@ use crate::{
     access::SessionBinding,
     game::{Game, ResultOf, Tile, HAND, VERSION},
 };
-use mahjong_types::*;
+use mahjong_types::{
+    BranchId, BranchMeta, Command, Deal, DecisionId, DrawWalkDirection, EditOrigin, EngineError,
+    Event, EventId, EventKind, FullRecord, GameConfig, GameId, GameMeta, GameStatus,
+    PendingWindowSnapshot, RecordView, ReplayPoint, SavedPosition, ShuffleSeed, Snapshot,
+    StackReadOrder, Transition, WallProcedure, HISTORY_FORMAT_VERSION,
+};
 
 fn point(e: &Event) -> ReplayPoint {
     ReplayPoint {
@@ -72,9 +77,17 @@ impl Game {
         }
         events
     }
+    fn checkpoint_point(&self, events: &[Event]) -> ReplayPoint {
+        ReplayPoint {
+            sequence: EventId(events.len() as u64),
+            branch: self.s.branch,
+            hand: HAND,
+        }
+    }
+
     pub fn full_record(&self) -> FullRecord {
         let mut events = self.checkpoint_events();
-        let resume_point = point(events.last().unwrap());
+        let resume_point = self.checkpoint_point(&events);
         // Rewinding changes the active cursor only. Snapshots and saved
         // training positions, in contrast, intentionally omit the future.
         events.extend_from_slice(&self.future);
@@ -99,7 +112,7 @@ impl Game {
     }
     pub fn snapshot(&self) -> Snapshot {
         let events = self.checkpoint_events();
-        let cursor = point(events.last().unwrap());
+        let cursor = self.checkpoint_point(&events);
         let window = &self.s.window;
         let pending_window = self.s.result.is_none().then(|| PendingWindowSnapshot {
             durable_replies: window.durable_replies.len(),
@@ -240,7 +253,7 @@ impl Game {
                 expected: VERSION.into(),
             });
         }
-        Self::rebuild(record, at).map_err(|_| EngineError::InvalidRecord)
+        Self::rebuild(record, at).map_err(|_replay_error| EngineError::InvalidRecord)
     }
     fn rebuild(record: &FullRecord, at: ReplayPoint) -> ResultOf<Self> {
         let meta = &record.meta;
@@ -278,7 +291,7 @@ impl Game {
 
     fn replay_path(record: &FullRecord, at: ReplayPoint, compact: bool) -> ResultOf<Self> {
         let meta = &record.meta;
-        let end = usize::try_from(at.sequence.0).map_err(|_| EngineError::InvalidRecord)?;
+        let end = usize::try_from(at.sequence.0).map_err(|_overflow| EngineError::InvalidRecord)?;
         let events = record.events.get(..end).ok_or(EngineError::InvalidRecord)?;
         if events.last().map(point) != Some(at) {
             return Err(EngineError::InvalidRecord);
@@ -320,34 +333,33 @@ impl Game {
                 .rposition(|e| e.branch == branch && matches!(e.kind, EventKind::BranchStarted(_)))
                 .ok_or(EngineError::InvalidRecord)?;
             let EventKind::BranchStarted(parent) = events[i].kind else {
-                unreachable!()
+                return Err(EngineError::InvalidRecord);
             };
-            if parent.sequence.0 == 0
-                || parent.sequence.0 > i as u64
-                || point(&events[parent.sequence.0 as usize - 1]) != parent
-            {
+            let parent_end = usize::try_from(parent.sequence.0)
+                .map_err(|_overflow| EngineError::InvalidRecord)?;
+            if parent_end == 0 || parent_end > i || point(&events[parent_end - 1]) != parent {
                 return Err(EngineError::InvalidRecord);
             }
             path.push((i, limit, branch, parent));
             branch = parent.branch;
-            limit = parent.sequence.0 as usize;
+            limit = parent_end;
         }
         if events.get(..g.events.len()) != Some(&g.events) || limit < g.events.len() {
             return Err(EngineError::InvalidRecord);
         }
         g.run_segment(&events[..limit], 0)?;
-        for (i, limit, branch, parent) in path.into_iter().rev() {
-            if g.events.len() != parent.sequence.0 as usize && !compact {
+        for (i, segment_end, segment_branch, parent) in path.into_iter().rev() {
+            if g.events.len() as u64 != parent.sequence.0 && !compact {
                 return Err(EngineError::InvalidRecord);
             }
             if compact {
                 g.branch_at(
-                    branch,
+                    segment_branch,
                     point(g.events.last().ok_or(EngineError::InvalidRecord)?),
                 )?;
             } else {
                 g.events.extend_from_slice(&events[g.events.len()..i]);
-                g.branch_at(branch, parent)?;
+                g.branch_at(segment_branch, parent)?;
                 if g.events.last() != Some(&events[i]) {
                     return Err(EngineError::InvalidRecord);
                 }
@@ -355,7 +367,7 @@ impl Game {
             let omitted = (i + 1)
                 .checked_sub(g.events.len())
                 .ok_or(EngineError::InvalidRecord)?;
-            g.run_segment(&events[..limit], omitted)?;
+            g.run_segment(&events[..segment_end], omitted)?;
         }
         if at == meta.resume_point && (meta.active_branch != at.branch || g.status() != meta.status)
         {
@@ -402,7 +414,23 @@ impl Game {
                         edit: *edit,
                     },
                 ),
-                _ => return Err(EngineError::InvalidRecord),
+                EventKind::HandStarted(_)
+                | EventKind::BranchStarted(_)
+                | EventKind::Violation(_)
+                | EventKind::Arranged { .. }
+                | EventKind::KongCompleted(_)
+                | EventKind::KongCandidates { .. }
+                | EventKind::FlowerExposed(_)
+                | EventKind::PostWinFlipped(_)
+                | EventKind::Drawn(_)
+                | EventKind::Discarded(_)
+                | EventKind::ClaimOpened(_)
+                | EventKind::ClaimsResolved(_)
+                | EventKind::Melded(_)
+                | EventKind::Won { .. }
+                | EventKind::Paid(_)
+                | EventKind::HandSettled(_)
+                | EventKind::GameEnded(_) => return Err(EngineError::InvalidRecord),
             };
             let before = self.events.len();
             self.execute(p, cmd)?;
@@ -442,7 +470,7 @@ impl Game {
         let mut child = Self::restore(self.snapshot())?;
         // Branch from the start of the batch. Preserve even a parent's
         // partially collected replies in its own private history.
-        let parent = point(child.events.last().unwrap());
+        let parent = point(child.events.last().ok_or(EngineError::InvalidRecord)?);
         let committed = child.events.len();
         child.events = child.checkpoint_events();
         child.events.extend_from_slice(&self.future);
@@ -457,6 +485,7 @@ impl Game {
 
 #[test]
 fn restored_fork_appends_only_the_private_suffix_of_a_mixed_exchange() {
+    use mahjong_types::SeatId;
     let mut game = crate::claims::test_game(mahjong_rules_presets::sichuan_xuezhan());
     let exchange = |game: &mut Game, seat: SeatId| {
         let entry = &game.s.window.entries[seat.index()];

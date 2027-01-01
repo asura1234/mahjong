@@ -1,5 +1,5 @@
 use mahjong_core::{
-    input::{build_policy_input, check_decision_pooled_ambiguity, check_pooled_ambiguity},
+    input::{build_policy_input, check_decision_pooled_ambiguity},
     Game, SeatAccess,
 };
 use mahjong_rules_core::{expand_inventory, RulesetExt};

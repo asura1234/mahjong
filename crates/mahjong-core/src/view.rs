@@ -5,8 +5,8 @@
 //! private restrictions, and concealed kongs) can never leak into any seat observation.
 
 use mahjong_types::{
-    Action, ArrangementMode, ArrangementView, ClaimSource, EngineError, Event, EventId, EventKind,
-    HandLayout, KongRecord, LayoutEdit, Meld, MeldKind, OfferedTile, OwnFact, Phase,
+    Action, ArrangementMode, ArrangementView, ClaimSource, Deal, EngineError, Event, EventId,
+    EventKind, HandLayout, KongRecord, LayoutEdit, Meld, MeldKind, OfferedTile, OwnFact, Phase,
     PhysicalTileId, ProjectionScope, PublicFact, PublicSeat, ResolvedRuleset, RevealedTile,
     SeatCursor, SeatDelta, SeatId, SeatMap, SeatSnapshot, SeatTileId, SeatView, TileCounts,
     TileKind, TileRef, VisibleEvent, VisibleLayout, VisibleMeld, VisibleMovement, VisibleSlot,
@@ -70,6 +70,32 @@ fn project_visible_kong(
     }
 }
 
+fn project_deal(
+    deal: &Deal,
+    recipient: SeatId,
+    tile_resolver: &mut impl FnMut(SeatId, PhysicalTileId) -> Option<SeatTileId>,
+) -> Vec<VisibleEvent> {
+    let mut out = Vec::with_capacity(deal.hands.len());
+    if let Some(own_tiles) = deal.hands.get(recipient) {
+        let mut refs = Vec::with_capacity(own_tiles.len());
+        for &(phys, kind) in own_tiles {
+            if let Some(handle) = tile_resolver(recipient, phys) {
+                refs.push(TileRef { handle, kind });
+            }
+        }
+        out.push(VisibleEvent::OwnDeal(refs));
+    }
+    for (seat, hand) in deal.hands.iter() {
+        if seat != recipient {
+            out.push(VisibleEvent::PublicDeal {
+                seat,
+                count: hand.len().to_le_bytes()[0],
+            });
+        }
+    }
+    out
+}
+
 /// Project a single authoritative [`Event`] into zero or more [`VisibleEvent`]s for `recipient`,
 /// respecting `arrangement_mode` for opponent `Arranged` events.
 ///
@@ -88,27 +114,7 @@ where
     M: FnMut(SeatId, &LayoutEdit) -> Option<VisibleMovement>,
 {
     match &event.kind {
-        EventKind::HandStarted(deal) => {
-            let mut out = Vec::with_capacity(deal.hands.len());
-            if let Some(own_tiles) = deal.hands.get(recipient) {
-                let mut refs = Vec::with_capacity(own_tiles.len());
-                for &(phys, kind) in own_tiles {
-                    if let Some(handle) = tile_resolver(recipient, phys) {
-                        refs.push(TileRef { handle, kind });
-                    }
-                }
-                out.push(VisibleEvent::OwnDeal(refs));
-            }
-            for (seat, hand) in deal.hands.iter() {
-                if seat != recipient {
-                    out.push(VisibleEvent::PublicDeal {
-                        seat,
-                        count: hand.len() as u8,
-                    });
-                }
-            }
-            out
-        }
+        EventKind::HandStarted(deal) => project_deal(deal, recipient, tile_resolver),
 
         EventKind::BranchStarted(_) | EventKind::GameEnded(_) => Vec::new(),
         EventKind::PostWinFlipped(batch) => {
@@ -307,7 +313,7 @@ impl VisibleHistory {
                 if seat.revealed.iter().any(|t| t.reason == "declared")
                     && !self.events.iter().any(|e| {
                         matches!(e, VisibleEvent::Public(
-                        PublicFact::HandRevealed { seat, .. }) if *seat == d.seat)
+                        PublicFact::HandRevealed { seat: revealed_seat, .. }) if *revealed_seat == d.seat)
                     })
                 {
                     self.push(VisibleEvent::Public(PublicFact::HandRevealed {
@@ -333,7 +339,24 @@ impl VisibleHistory {
                     }));
                 }
             }
-            _ => {}
+            EventKind::HandStarted(_)
+            | EventKind::BranchStarted(_)
+            | EventKind::Attempted(_)
+            | EventKind::Expired(_)
+            | EventKind::Violation(_)
+            | EventKind::Arranged { .. }
+            | EventKind::KongCompleted(_)
+            | EventKind::KongCandidates { .. }
+            | EventKind::FlowerExposed(_)
+            | EventKind::PostWinFlipped(_)
+            | EventKind::Drawn(_)
+            | EventKind::ClaimOpened(_)
+            | EventKind::ClaimsResolved(_)
+            | EventKind::Melded(_)
+            | EventKind::Won { .. }
+            | EventKind::Paid(_)
+            | EventKind::HandSettled(_)
+            | EventKind::GameEnded(_) => {}
         }
     }
 
@@ -514,7 +537,7 @@ pub(crate) fn project_seat_view(ctx: SeatViewContext<'_>) -> SeatView {
             seat: seat_snap.seat,
             active: seat_snap.active,
             score: seat_snap.score,
-            concealed_count: seat_snap.hand.len() as u8,
+            concealed_count: seat_snap.hand.len().to_le_bytes()[0],
             melds: visible_melds,
             discards: seat_snap.discards.clone(),
             revealed: public_reveals(&seat_snap.revealed),
@@ -599,12 +622,12 @@ pub(crate) fn validate_and_slice_cursor(
 mod tests {
     use super::*;
     use mahjong_types::{
-        ActionRules, BranchId, ClaimPriorityConfig, ClaimTimingConfig, ContinuationMode, Deal,
-        Discard, Draw, DrawCause, EditOrigin, EndRules, EventId, ExactRatio, HandId, MeldId,
-        MovementKind, NativeAmount, NativeScore, PaymentRules, ReferenceWinSpec, Rule, RuleId,
-        RulesetId, RulesetVersion, ScoringRules, SeatCount, SeatRestrictions, SelfDrawPaymentRule,
-        SetupRules, Suit, TileInventorySpec, TileKind, VisibleDiscard, WallCursor, WallProcedure,
-        WallStateSnapshot, WinRules, WinScore,
+        ActionRules, BranchId, ClaimPriorityConfig, ClaimTimingConfig, ContinuationMode, Discard,
+        Draw, DrawCause, EditOrigin, EndRules, ExactRatio, HandId, MeldId, MovementKind,
+        NativeAmount, NativeScore, PaymentRules, ReferenceWinSpec, Rule, RuleId, RulesetId,
+        RulesetVersion, ScoringRules, SeatCount, SeatRestrictions, SelfDrawPaymentRule, SetupRules,
+        Suit, TileInventorySpec, VisibleDiscard, WallCursor, WallProcedure, WallStateSnapshot,
+        WinRules, WinScore,
     };
 
     fn dummy_ruleset() -> ResolvedRuleset {

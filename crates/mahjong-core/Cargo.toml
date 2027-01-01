@@ -15,5 +15,5 @@ thiserror.workspace = true
 [dev-dependencies]
 mahjong-rules-presets.workspace = true
 
-# Inherits workspace lints in follow-up lint cleanup PR.
 [lints]
+workspace = true
