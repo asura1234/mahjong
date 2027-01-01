@@ -80,6 +80,10 @@ pub struct ActionRules {
 
 /// Part 3 of a resolved ruleset: 牌型与胡牌条件.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent serializable rule flags must retain their public JSON fields."
+)]
 pub struct WinRules {
     pub accepted_shapes: Vec<HandPattern>,
     pub min_score_points: i128,
@@ -435,6 +439,10 @@ impl ResolvedRuleset {
 ///
 /// Independent of display name, ruleset ID, and the order of independent clauses.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent serializable rule flags must retain their public JSON fields."
+)]
 pub struct RuleFeatures {
     pub schema_version: u32,
     pub seat_count: SeatCount,
@@ -532,7 +540,14 @@ fn normalize_shape(shape: &mut HandPattern) {
             normalize_set(items);
         }
         HandPattern::Not(inner) => normalize_shape(inner),
-        _ => {}
+        HandPattern::SetsAndPair {
+            pair_ranks: None, ..
+        }
+        | HandPattern::SevenPairs { .. }
+        | HandPattern::ThirteenOrphans
+        | HandPattern::AllHonors
+        | HandPattern::FlowerHand { .. }
+        | HandPattern::Custom(_) => {}
     }
 }
 
@@ -544,10 +559,14 @@ fn normalize_guard(predicate: &mut Predicate) {
             normalize_set(items);
         }
         Predicate::Not(inner) => normalize_guard(inner),
-        _ => {}
+        Predicate::Always | Predicate::Otherwise | Predicate::Fact(_) => {}
     }
 }
 
+#[expect(
+    clippy::expect_used,
+    reason = "Canonical rule values use JSON-compatible fields and serialization must succeed for a deterministic digest."
+)]
 fn canonical_bytes(value: &impl Serialize) -> Vec<u8> {
     serde_json::to_vec(value).expect("public rule data must serialize to JSON")
 }
@@ -599,7 +618,30 @@ impl RuleFeatures {
                 Effect::Impossible(BlockReason::RestrictedBy(rule)) => *rule = RuleId::default(),
                 Effect::Award(pattern) => normalize_set(&mut pattern.excludes),
                 Effect::AcceptShape(shape) => normalize_shape(shape),
-                _ => {}
+                Effect::Legal
+                | Effect::Impossible(BlockReason::UnsupportedAction | BlockReason::WrongPhase)
+                | Effect::AdjustKong(_)
+                | Effect::SetSeatCount(_)
+                | Effect::SetStartingHandSize(_)
+                | Effect::SetTileInventory(_)
+                | Effect::SetWallProcedure(_)
+                | Effect::RequireExchange { .. }
+                | Effect::RequireMissingSuit
+                | Effect::DenyWin(_)
+                | Effect::RetireWinners
+                | Effect::KeepWinnersActive
+                | Effect::EndHand
+                | Effect::SetMinScore { .. }
+                | Effect::SetCap { .. }
+                | Effect::ConfigureBonus(_)
+                | Effect::ConfigureWildcard(_)
+                | Effect::ConfigureDeclaration(_)
+                | Effect::ConfigureSettlement(_)
+                | Effect::ConfigureClaimTiming(_)
+                | Effect::ConfigurePriority(_)
+                | Effect::ConfigureSelfDrawPayment(_)
+                | Effect::ConfigureReferenceWin(_)
+                | Effect::ConfigureContinuation(_) => {}
             }
         }
         data.clauses.sort_by_cached_key(canonical_bytes);
@@ -729,7 +771,7 @@ mod tests {
                 flower_fallback: None,
             }),
             constraint: WildcardConstraint::HonorOnly,
-            ..dragon.clone()
+            ..dragon
         };
         assert_ne!(
             canonical(vec![indicator.clone(), dragon.clone()]),

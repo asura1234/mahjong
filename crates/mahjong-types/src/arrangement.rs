@@ -66,7 +66,8 @@ impl HandLayout {
                     row_count
                 };
 
-                for dst_row_idx in 0..max_dst_row {
+                for row in (0_u8..2).take(max_dst_row) {
+                    let dst_row_idx = usize::from(row);
                     let dst_len_after_removal = if dst_row_idx == src_row_idx {
                         src_row.len() - 1
                     } else {
@@ -76,16 +77,13 @@ impl HandLayout {
                     // If moving the sole tile of a row into another existing row, that's valid unless
                     // it leaves the layout identical (e.g., merging a 1-tile row 1 to the end of row 0
                     // is already represented by Move; keep it as a valid Move, only skip exact no-ops).
-                    for gap in 0..=dst_len_after_removal {
-                        if dst_row_idx == src_row_idx && gap == src_slot_idx {
+                    // Preserve the u8 gap numbering even on oversized, deserialized rows.
+                    for (slot, gap) in (0..=dst_len_after_removal).zip((0..=u8::MAX).cycle()) {
+                        if dst_row_idx == src_row_idx && slot == src_slot_idx {
                             // No-op: tile returns to its exact original slot.
                             continue;
                         }
-                        out.push(LayoutEdit::Move {
-                            tile,
-                            row: dst_row_idx as u8,
-                            gap: gap as u8,
-                        });
+                        out.push(LayoutEdit::Move { tile, row, gap });
                     }
                 }
             }
@@ -115,8 +113,8 @@ impl HandLayout {
         let mut next = self.rows.clone();
         match edit {
             LayoutEdit::Move { tile, row, gap } => {
-                let dst_row = row as usize;
-                let dst_gap = gap as usize;
+                let dst_row = usize::from(row);
+                let dst_gap = usize::from(gap);
                 if dst_row >= 2 {
                     return None;
                 }
