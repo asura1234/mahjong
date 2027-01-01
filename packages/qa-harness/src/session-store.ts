@@ -67,18 +67,22 @@ export function readGitCommitSha(repoRoot: string): string {
   }
 }
 
-export function sessionsRootDir(repoRoot: string): string {
+function isValidSessionId(sessionId: string): boolean {
+  return sessionId !== '.' && sessionId !== '..' && /^[A-Za-z0-9._-]+$/.test(sessionId);
+}
+
+function sessionsRootDir(repoRoot: string): string {
   return path.join(repoRoot, 'temp', 'sessions');
 }
 
 export function sessionDirPath(repoRoot: string, sessionId: string): string {
-  if (!/^[A-Za-z0-9._-]+$/.test(sessionId)) {
+  if (!isValidSessionId(sessionId)) {
     throw new Error(`Invalid session id "${sessionId}"`);
   }
   return path.join(sessionsRootDir(repoRoot), sessionId);
 }
 
-export function sessionMetaPath(repoRoot: string, sessionId: string): string {
+function sessionMetaPath(repoRoot: string, sessionId: string): string {
   return path.join(sessionDirPath(repoRoot, sessionId), 'session.json');
 }
 
@@ -123,7 +127,7 @@ export function listSessions(repoRoot: string, onlyLive = true): SessionRecord[]
   const entries = fs.readdirSync(root, { withFileTypes: true });
   const records: SessionRecord[] = [];
   for (const entry of entries) {
-    if (!entry.isDirectory()) {
+    if (!entry.isDirectory() || !isValidSessionId(entry.name)) {
       continue;
     }
     const rec = readSessionRecord(repoRoot, entry.name);

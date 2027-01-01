@@ -1,4 +1,6 @@
+import fs from 'node:fs';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import {
   httpJsonRequest,
@@ -14,6 +16,7 @@ import {
   parseViewport,
   readSessionRecord,
   resolveActiveSession,
+  sessionDirPath,
 } from './session-store.js';
 import type { LogFilterOptions, LogLevel, LogSource } from './types.js';
 
@@ -70,7 +73,7 @@ export function parseCliArgv(argv: readonly string[]): ParsedCliArgs {
       const { vals, nextIndex } = readInputList(argv, i);
       flags[key] = vals;
       i = nextIndex;
-    } else if (next !== undefined && !next.startsWith('--')) {
+    } else if (next !== undefined) {
       flags[key] = next;
       i += 1;
     } else {
@@ -174,7 +177,9 @@ const PAYLOAD_BUILDERS: Readonly<Record<string, PayloadBuilder>> = {
 };
 
 export function buildRpcPayload(parsed: ParsedCliArgs): Record<string, unknown> {
-  const builder = PAYLOAD_BUILDERS[parsed.command];
+  const builder = Object.hasOwn(PAYLOAD_BUILDERS, parsed.command)
+    ? PAYLOAD_BUILDERS[parsed.command]
+    : undefined;
   return builder !== undefined ? builder(parsed.positionals, parsed.flags) : {};
 }
 
@@ -184,7 +189,7 @@ function resolveLogFilePath(repoRoot: string, explicitId: string | undefined): s
     if (rec !== null) {
       return rec.log_path;
     }
-    return path.join(repoRoot, 'temp', 'sessions', explicitId, 'logs', 'events.ndjson');
+    return path.join(sessionDirPath(repoRoot, explicitId), 'logs', 'events.ndjson');
   }
   return resolveActiveSession(repoRoot).log_path;
 }
@@ -275,7 +280,9 @@ async function handleLifecycleCommands(
   parsed: ParsedCliArgs,
   write: (s: string) => void,
 ): Promise<boolean> {
-  const handler = LIFECYCLE_HANDLERS[parsed.command];
+  const handler = Object.hasOwn(LIFECYCLE_HANDLERS, parsed.command)
+    ? LIFECYCLE_HANDLERS[parsed.command]
+    : undefined;
   if (handler === undefined) {
     return false;
   }
@@ -303,7 +310,20 @@ export async function runQaCli(
 }
 
 /* v8 ignore start -- CLI entrypoint bootstrap */
-if (import.meta.url === `file://${process.argv[1] ?? ''}`) {
+function isDirectCliEntrypoint(): boolean {
+  const entry = process.argv[1];
+  if (entry === undefined || entry.length === 0) {
+    return false;
+  }
+  const resolved = path.resolve(entry);
+  try {
+    return import.meta.url === pathToFileURL(fs.realpathSync(resolved)).href;
+  } catch {
+    return import.meta.url === pathToFileURL(resolved).href;
+  }
+}
+
+if (isDirectCliEntrypoint()) {
   const repoRoot = process.env['MAHJONG_REPO_ROOT'] ?? process.cwd();
   void runQaCli(process.argv.slice(2), repoRoot).catch((error: unknown) => {
     const msg = error instanceof Error ? error.message : String(error);

@@ -1,4 +1,8 @@
 export const HTTP_ERROR_STATUS = 400;
+export const HTTP_BAD_REQUEST_STATUS = 400;
+export const HTTP_NOT_FOUND_STATUS = 404;
+export const CONTROL_PROBE_TIMEOUT_MS = 1500;
+export const APP_PID_STOP_GRACE_MS = 1000;
 export const DAEMON_READY_TIMEOUT_MS = 25_000;
 export const DAEMON_POLL_INTERVAL_MS = 120;
 export const DAEMON_STDERR_TAIL_CHARS = -800;

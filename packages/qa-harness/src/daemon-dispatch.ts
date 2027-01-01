@@ -147,7 +147,9 @@ export async function dispatchDaemonCommand(
   command: string,
   args: Readonly<Record<string, unknown>>,
 ): Promise<unknown> {
-  const handler = DAEMON_COMMAND_HANDLERS[command];
+  const handler = Object.hasOwn(DAEMON_COMMAND_HANDLERS, command)
+    ? DAEMON_COMMAND_HANDLERS[command]
+    : undefined;
   if (handler === undefined) {
     throw new Error(`Unknown command: ${command}`);
   }

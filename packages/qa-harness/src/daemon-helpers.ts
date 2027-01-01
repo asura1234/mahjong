@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import type http from 'node:http';
 import path from 'node:path';
 
 import type { Page } from 'playwright';
@@ -44,7 +45,12 @@ export async function startWebServerWithProfilePort(
   const appPort = await allocateFreePort();
   const server = await startStaticWebServer(webDist, appPort);
   if (persistPort) {
-    writePersistedWebPort(profileDir, server.port);
+    try {
+      writePersistedWebPort(profileDir, server.port);
+    } catch (error: unknown) {
+      await server.close().catch(() => undefined);
+      throw error;
+    }
   }
   return server;
 }
@@ -65,34 +71,87 @@ export function getActiveCdpDeviceMetrics(page: Page): ActiveDeviceMetrics | und
   return pageActiveMetrics.get(page);
 }
 
+async function sendCdpMetrics(
+  cdp: CdpSessionLike,
+  viewport: ViewportSize,
+  dpr: number,
+  forceRefresh: boolean,
+): Promise<void> {
+  if (forceRefresh) {
+    await cdp.send('Emulation.clearDeviceMetricsOverride');
+  }
+  await cdp.send('Emulation.setDeviceMetricsOverride', {
+    width: viewport.width,
+    height: viewport.height,
+    deviceScaleFactor: dpr,
+    mobile: false,
+  });
+}
+
 export async function applyCdpDeviceMetrics(
   page: Page,
   viewport: ViewportSize,
   dpr: number,
   forceRefresh = false,
 ): Promise<void> {
-  pageActiveMetrics.set(page, { viewport, dpr });
   const ctx = page.context() as { newCDPSession?: (p: Page) => Promise<CdpSessionLike> };
   if (typeof ctx.newCDPSession !== 'function') {
     return;
   }
+  const existing = pageCdpSessions.get(page);
   try {
-    let cdp = pageCdpSessions.get(page);
-    if (cdp === undefined) {
-      cdp = await ctx.newCDPSession(page);
-      pageCdpSessions.set(page, cdp);
-    }
-    if (forceRefresh) {
-      await cdp.send('Emulation.clearDeviceMetricsOverride');
-    }
-    await cdp.send('Emulation.setDeviceMetricsOverride', {
-      width: viewport.width,
-      height: viewport.height,
-      deviceScaleFactor: dpr,
-      mobile: false,
-    });
+    const cdp = existing ?? (await ctx.newCDPSession(page));
+    pageCdpSessions.set(page, cdp);
+    await sendCdpMetrics(cdp, viewport, dpr, forceRefresh);
+    pageActiveMetrics.set(page, { viewport, dpr });
   } catch {
-    // Best-effort DPR override for environments supporting CDP emulation.
+    pageCdpSessions.delete(page);
+    if (existing !== undefined) {
+      try {
+        const fresh = await ctx.newCDPSession(page);
+        pageCdpSessions.set(page, fresh);
+        await sendCdpMetrics(fresh, viewport, dpr, forceRefresh);
+        pageActiveMetrics.set(page, { viewport, dpr });
+      } catch {
+        pageCdpSessions.delete(page);
+      }
+    }
+  }
+}
+
+export interface ParsedCommandBody {
+  readonly command: string;
+  readonly args: Readonly<Record<string, unknown>>;
+}
+
+function readHttpBody(req: http.IncomingMessage): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => { resolve(Buffer.concat(chunks).toString('utf8')); });
+    req.on('error', reject);
+  });
+}
+
+export async function parseDaemonCommandBody(
+  req: http.IncomingMessage,
+): Promise<ParsedCommandBody | null> {
+  try {
+    const raw: unknown = JSON.parse(await readHttpBody(req));
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      return null;
+    }
+    const rec = raw as { readonly command?: unknown; readonly args?: unknown };
+    if (typeof rec.command !== 'string') {
+      return null;
+    }
+    const args =
+      rec.args !== null && typeof rec.args === 'object' && !Array.isArray(rec.args)
+        ? (rec.args as Readonly<Record<string, unknown>>)
+        : {};
+    return { command: rec.command, args };
+  } catch {
+    return null;
   }
 }
 

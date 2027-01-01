@@ -13,7 +13,11 @@ import {
 
 import { STOP_EXIT_DELAY_MS } from './constants.js';
 import { DAEMON_COMMAND_HANDLERS, dispatchDaemonCommand } from './daemon-dispatch.js';
-import { applyCdpDeviceMetrics, startWebServerWithProfilePort } from './daemon-helpers.js';
+import {
+  applyCdpDeviceMetrics,
+  parseDaemonCommandBody,
+  startWebServerWithProfilePort,
+} from './daemon-helpers.js';
 import {
   createNdjsonFileAdapter,
   createSessionLogWriter,
@@ -50,11 +54,6 @@ export function resolveElectronExecutable(repoRoot: string): string | undefined 
     return rootElectronBin;
   }
   return undefined;
-}
-
-export interface CommandRpcRequest {
-  readonly command: string;
-  readonly args: Readonly<Record<string, unknown>>;
 }
 
 export function mapConsoleLevel(type: string): LogLevel {
@@ -144,13 +143,46 @@ export function buildElectronLaunchOptions(
   };
 }
 
-function readBody(req: http.IncomingMessage): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    req.on('data', (chunk: Buffer) => chunks.push(chunk));
-    req.on('end', () => { resolve(Buffer.concat(chunks).toString('utf8')); });
-    req.on('error', reject);
-  });
+async function closeQuietly(closeFn: () => Promise<unknown>): Promise<void> {
+  try {
+    await closeFn();
+  } catch {
+    // Best-effort cleanup during startup rollback or shutdown.
+  }
+}
+
+async function closeHttpServer(server: http.Server): Promise<void> {
+  server.closeAllConnections();
+  await new Promise<void>((res) => server.close(() => { res(); }));
+}
+
+async function handleCmdRequest(
+  req: http.IncomingMessage,
+  res: http.ServerResponse,
+  page: Page,
+  record: SessionRecord,
+  logWriter: SessionLogWriter,
+): Promise<void> {
+  const body = await parseDaemonCommandBody(req);
+  if (body === null) {
+    res.statusCode = 400;
+    res.end(JSON.stringify({ ok: false, error: 'Invalid JSON command payload' }));
+    return;
+  }
+  if (!Object.hasOwn(DAEMON_COMMAND_HANDLERS, body.command)) {
+    res.statusCode = 400;
+    res.end(JSON.stringify({ ok: false, error: `Unknown command: ${body.command}` }));
+    return;
+  }
+  try {
+    const result = await dispatchDaemonCommand(page, record, body.command, body.args);
+    res.end(JSON.stringify({ ok: true, result }));
+  } catch (error: unknown) {
+    const msg = error instanceof Error ? error.message : String(error);
+    logWriter.write('cli', 'error', 'command', `${body.command} failed: ${msg}`);
+    res.statusCode = 500;
+    res.end(JSON.stringify({ ok: false, error: msg }));
+  }
 }
 
 async function launchTargetPage(
@@ -168,42 +200,61 @@ async function launchTargetPage(
     const webDist = path.join(config.repoRoot, 'apps', 'web', 'dist');
     const persistPort = config.keepProfile || config.profileDir !== undefined;
     const server = await startWebServerWithProfilePort(webDist, profileDir, persistPort);
-    const context: BrowserContext = await chromium.launchPersistentContext(profileDir, {
-      headless: config.headless,
-      viewport: config.viewport,
-      deviceScaleFactor: config.dpr,
-    });
-    const page = context.pages()[0] ?? (await context.newPage());
-    wirePageLogging(page, 'web', logWriter);
-    await page.goto(`${server.url}/?sessionId=${encodeURIComponent(config.sessionId)}`);
-    await waitForQaBridge(page);
-    return {
-      page,
-      appPort: server.port,
-      appPid: null,
-      close: async () => {
-        await context.close();
-        await server.close();
-      },
-    };
+    let context: BrowserContext | null = null;
+    try {
+      context = await chromium.launchPersistentContext(profileDir, {
+        headless: config.headless,
+        viewport: config.viewport,
+        deviceScaleFactor: config.dpr,
+      });
+      const page = context.pages()[0] ?? (await context.newPage());
+      wirePageLogging(page, 'web', logWriter);
+      await page.goto(`${server.url}/?sessionId=${encodeURIComponent(config.sessionId)}`);
+      await waitForQaBridge(page);
+      const activeContext = context;
+      return {
+        page,
+        appPort: server.port,
+        appPid: null,
+        close: async () => {
+          try {
+            await activeContext.close();
+          } finally {
+            await server.close();
+          }
+        },
+      };
+    } catch (error: unknown) {
+      if (context !== null) {
+        const ctxToClose = context;
+        await closeQuietly(() => ctxToClose.close());
+      }
+      await closeQuietly(() => server.close());
+      throw error;
+    }
   }
 
   const electronApp: ElectronApplication = await electronLauncher.launch(
     buildElectronLaunchOptions(config, profileDir, logPath),
   );
-  const page = await electronApp.firstWindow();
-  await page.setViewportSize(config.viewport);
-  await applyCdpDeviceMetrics(page, config.viewport, config.dpr);
-  wirePageLogging(page, 'electron', logWriter);
-  await waitForQaBridge(page);
-  return {
-    page,
-    appPort: null,
-    appPid: electronApp.process().pid ?? null,
-    close: async () => {
-      await electronApp.close();
-    },
-  };
+  try {
+    const page = await electronApp.firstWindow();
+    await page.setViewportSize(config.viewport);
+    await applyCdpDeviceMetrics(page, config.viewport, config.dpr);
+    wirePageLogging(page, 'electron', logWriter);
+    await waitForQaBridge(page);
+    return {
+      page,
+      appPort: null,
+      appPid: electronApp.process().pid ?? null,
+      close: async () => {
+        await electronApp.close();
+      },
+    };
+  } catch (error: unknown) {
+    await closeQuietly(() => electronApp.close());
+    throw error;
+  }
 }
 
 export async function startSessionDaemon(config: DaemonLaunchConfig): Promise<{
@@ -244,7 +295,24 @@ export async function startSessionDaemon(config: DaemonLaunchConfig): Promise<{
     started_at: new Date().toISOString(),
   };
 
-  let stopping = false;
+  let stopPromise: Promise<void> | null = null;
+  let exitScheduled = false;
+
+  const scheduleStopExit = (): void => {
+    if (exitScheduled) {
+      return;
+    }
+    exitScheduled = true;
+    setTimeout(() => {
+      void closeQuietly(() => stop()).finally(() => {
+        if (config.onExit !== undefined) {
+          config.onExit();
+        } else {
+          process.exit(0);
+        }
+      });
+    }, STOP_EXIT_DELAY_MS);
+  };
 
   const server = http.createServer((req, res) => {
     void (async () => {
@@ -255,60 +323,47 @@ export async function startSessionDaemon(config: DaemonLaunchConfig): Promise<{
       }
       if (req.method === 'POST' && req.url === '/stop') {
         res.end(JSON.stringify({ ok: true, stopped: record.session_id }));
-        setTimeout(() => {
-          void stop().finally(() => {
-            if (config.onExit !== undefined) {
-              config.onExit();
-            } else {
-              process.exit(0);
-            }
-          });
-        }, STOP_EXIT_DELAY_MS);
+        scheduleStopExit();
         return;
       }
       if (req.method === 'POST' && req.url === '/cmd') {
-        const body = JSON.parse(await readBody(req)) as CommandRpcRequest;
-        if (DAEMON_COMMAND_HANDLERS[body.command] === undefined) {
-          res.statusCode = 400;
-          res.end(JSON.stringify({ ok: false, error: `Unknown command: ${body.command}` }));
-          return;
-        }
-        try {
-          const result = await dispatchDaemonCommand(targetHandle.page, record, body.command, body.args);
-          res.end(JSON.stringify({ ok: true, result }));
-        } catch (error: unknown) {
-          const msg = error instanceof Error ? error.message : String(error);
-          logWriter.write('cli', 'error', 'command', `${body.command} failed: ${msg}`);
-          res.statusCode = 500;
-          res.end(JSON.stringify({ ok: false, error: msg }));
-        }
+        await handleCmdRequest(req, res, targetHandle.page, record, logWriter);
         return;
       }
       res.statusCode = 404;
       res.end(JSON.stringify({ ok: false, error: 'Not found' }));
-    })();
+    })().catch(() => {
+      if (!res.writableEnded) {
+        res.statusCode = 500;
+        res.end(JSON.stringify({ ok: false, error: 'Internal daemon error' }));
+      }
+    });
   });
 
-  const stop = async (): Promise<void> => {
-    if (stopping) {
-      return;
+  const stop = (): Promise<void> => {
+    if (stopPromise !== null) {
+      return stopPromise;
     }
-    stopping = true;
-    logWriter.write('cli', 'info', 'session', 'Stopping session');
-    await new Promise<void>((res) => server.close(() => { res(); }));
-    try {
-      await targetHandle.close();
-    } catch {
-      // Target window already closed.
-    }
-    cleanupSessionMetadata(config.repoRoot, record);
+    stopPromise = (async () => {
+      logWriter.write('cli', 'info', 'session', 'Stopping session');
+      await closeHttpServer(server);
+      await closeQuietly(() => targetHandle.close());
+      cleanupSessionMetadata(config.repoRoot, record);
+    })();
+    return stopPromise;
   };
 
-  await new Promise<void>((resolve, reject) => {
-    server.on('error', reject);
-    server.listen(controlPort, '127.0.0.1', () => { resolve(); });
-  });
-  writeSessionRecord(config.repoRoot, record);
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.on('error', reject);
+      server.listen(controlPort, '127.0.0.1', () => { resolve(); });
+    });
+    writeSessionRecord(config.repoRoot, record);
+  } catch (error: unknown) {
+    await closeHttpServer(server);
+    await closeQuietly(() => targetHandle.close());
+    throw error;
+  }
   logWriter.write('cli', 'info', 'session', 'Session ready', {
     control_port: controlPort,
     app_port: targetHandle.appPort,

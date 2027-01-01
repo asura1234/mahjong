@@ -2,6 +2,8 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 
+import { HTTP_BAD_REQUEST_STATUS, HTTP_NOT_FOUND_STATUS } from './constants.js';
+
 const MIME_TYPES: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'application/javascript; charset=utf-8',
@@ -20,19 +22,30 @@ export interface StaticWebServer {
   close(): Promise<void>;
 }
 
-function resolveFilePath(rootDir: string, urlPath: string): string | null {
+interface ResolvedStaticTarget {
+  readonly filePath: string | null;
+  readonly badRequest?: boolean;
+}
+
+function resolveFilePath(rootDir: string, urlPath: string): ResolvedStaticTarget {
   const qIdx = urlPath.indexOf('?');
-  const cleanPath = decodeURIComponent(qIdx === -1 ? urlPath : urlPath.slice(0, qIdx));
+  let cleanPath: string;
+  try {
+    cleanPath = decodeURIComponent(qIdx === -1 ? urlPath : urlPath.slice(0, qIdx));
+  } catch {
+    return { filePath: null, badRequest: true };
+  }
   const rel = cleanPath === '/' ? 'index.html' : cleanPath.replace(/^\/+/, '');
   const candidate = path.resolve(rootDir, rel);
   const resolvedRoot = path.resolve(rootDir);
   if (candidate !== resolvedRoot && !candidate.startsWith(`${resolvedRoot}${path.sep}`)) {
-    return null;
+    return { filePath: null };
   }
   if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
-    return candidate;
+    return { filePath: candidate };
   }
-  return path.join(resolvedRoot, 'index.html');
+  const fallback = path.join(resolvedRoot, 'index.html');
+  return { filePath: fs.existsSync(fallback) ? fallback : null };
 }
 
 export function startStaticWebServer(distDir: string, port: number): Promise<StaticWebServer> {
@@ -44,17 +57,26 @@ export function startStaticWebServer(distDir: string, port: number): Promise<Sta
 
   return new Promise((resolve, reject) => {
     const server = http.createServer((req, res) => {
-      const target = resolveFilePath(distDir, req.url ?? '/');
-      if (target === null) {
-        res.statusCode = 404;
-        res.end('Not Found');
+      const resolved = resolveFilePath(distDir, req.url ?? '/');
+      if (resolved.filePath === null) {
+        res.statusCode =
+          resolved.badRequest === true ? HTTP_BAD_REQUEST_STATUS : HTTP_NOT_FOUND_STATUS;
+        res.end(resolved.badRequest === true ? 'Bad Request' : 'Not Found');
         return;
       }
+      const target = resolved.filePath;
       const ext = path.extname(target).toLowerCase();
-      res.statusCode = 200;
-      res.setHeader('Content-Type', MIME_TYPES[ext] ?? 'application/octet-stream');
-      res.setHeader('Cache-Control', 'no-store');
-      fs.createReadStream(target).pipe(res);
+      const stream = fs.createReadStream(target);
+      stream.on('open', () => {
+        res.statusCode = 200;
+        res.setHeader('Content-Type', MIME_TYPES[ext] ?? 'application/octet-stream');
+        res.setHeader('Cache-Control', 'no-store');
+        stream.pipe(res);
+      });
+      stream.on('error', () => {
+        res.statusCode = 404;
+        res.end('Not Found');
+      });
     });
 
     server.on('error', reject);

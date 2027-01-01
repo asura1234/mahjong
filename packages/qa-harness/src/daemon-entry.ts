@@ -21,8 +21,15 @@ export async function runDaemonEntry(
   try {
     const config = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')) as DaemonLaunchConfig;
     const { stop } = await deps.startDaemon(config);
+    let shuttingDown = false;
     const handleSignal = (): void => {
-      void stop().finally(() => { deps.exit(0); });
+      if (shuttingDown) {
+        return;
+      }
+      shuttingDown = true;
+      void stop()
+        .catch(() => undefined)
+        .finally(() => { deps.exit(0); });
     };
     deps.onSignal('SIGTERM', handleSignal);
     deps.onSignal('SIGINT', handleSignal);

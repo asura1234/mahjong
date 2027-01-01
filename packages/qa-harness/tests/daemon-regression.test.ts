@@ -142,8 +142,19 @@ describe('qa-harness live daemon, CLI lifecycle, and regression runner', () => {
       const customProf = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-prof-'));
       tempDirs.push(customProf);
       await runQaCli(['start', '--profile', customProf, '--dpr', 'bad', '--json'], repoRoot, (s) => autoOut.push(s));
-      const autoRec = JSON.parse(autoOut.join('')) as { readonly session_id: string };
-      await runQaCli(['stop', autoRec.session_id, '--json'], repoRoot, () => undefined);
+      const autoRec = JSON.parse(autoOut.join('')) as {
+        readonly session_id: string;
+        readonly target: string;
+        readonly profile_dir: string;
+        readonly dpr: number;
+      };
+      expect(autoRec.target).toBe('web');
+      expect(autoRec.session_id.startsWith('web-')).toBe(true);
+      expect(autoRec.profile_dir).toBe(path.resolve(customProf));
+      expect(autoRec.dpr).toBe(2);
+      const autoStopOut: string[] = [];
+      await runQaCli(['stop', autoRec.session_id, '--json'], repoRoot, (s) => autoStopOut.push(s));
+      expect(autoStopOut.join('')).toContain(`"stopped": "${autoRec.session_id}"`);
 
       // Exercise default regression (no --case / no --out-dir) and clean up its temp/qa/reg-* folder.
       const defRegOut: string[] = [];

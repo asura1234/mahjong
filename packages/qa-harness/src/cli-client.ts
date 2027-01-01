@@ -17,6 +17,8 @@ import {
   sessionDirPath,
 } from './session-store.js';
 import {
+  APP_PID_STOP_GRACE_MS,
+  CONTROL_PROBE_TIMEOUT_MS,
   DAEMON_POLL_INTERVAL_MS,
   DAEMON_READY_TIMEOUT_MS,
   DAEMON_STDERR_TAIL_CHARS,
@@ -33,6 +35,7 @@ export function httpJsonRequest<T>(
   method: 'GET' | 'POST',
   urlPath: string,
   payload?: unknown,
+  timeoutMs?: number,
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const body = payload !== undefined ? JSON.stringify(payload) : undefined;
@@ -72,6 +75,11 @@ export function httpJsonRequest<T>(
         });
       },
     );
+    if (timeoutMs !== undefined && timeoutMs > 0) {
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`HTTP request timed out after ${String(timeoutMs)}ms`));
+      });
+    }
     req.on('error', reject);
     if (body !== undefined) {
       req.write(body);
@@ -90,7 +98,7 @@ async function waitForDaemonReady(
     const rec = readSessionRecord(config.repoRoot, config.sessionId);
     if (rec !== null && rec.pid === childPid) {
       try {
-        await httpJsonRequest(rec.control_port, 'GET', '/health');
+        await httpJsonRequest(rec.control_port, 'GET', '/health', undefined, CONTROL_PROBE_TIMEOUT_MS);
         return rec;
       } catch {
         // Wait for control HTTP server to finish listening.
@@ -136,6 +144,27 @@ export async function spawnDetachedSession(config: DaemonLaunchConfig): Promise<
   return waitForDaemonReady(config, child.pid, stderrLog);
 }
 
+async function terminateProcessByPid(pid: number, deadline: number): Promise<void> {
+  if (!isProcessAlive(pid)) {
+    return;
+  }
+  try {
+    process.kill(pid, 'SIGTERM');
+  } catch {
+    return;
+  }
+  while (Date.now() < deadline && isProcessAlive(pid)) {
+    await new Promise((r) => setTimeout(r, STOP_POLL_INTERVAL_MS));
+  }
+  if (isProcessAlive(pid)) {
+    try {
+      process.kill(pid, 'SIGKILL');
+    } catch {
+      // Already gone.
+    }
+  }
+}
+
 export async function stopSessionById(
   repoRoot: string,
   sessionId: string,
@@ -144,27 +173,26 @@ export async function stopSessionById(
   if (rec === null) {
     throw new Error(`Unknown session "${sessionId}"`);
   }
+  const deadline = Date.now() + STOP_TIMEOUT_MS;
   if (isProcessAlive(rec.pid)) {
+    let gracefulRequested = false;
     try {
-      await httpJsonRequest(rec.control_port, 'POST', '/stop');
+      await httpJsonRequest(rec.control_port, 'POST', '/stop', undefined, CONTROL_PROBE_TIMEOUT_MS);
+      gracefulRequested = true;
     } catch {
-      try {
-        process.kill(rec.pid, 'SIGTERM');
-      } catch {
-        // Process already exited.
+      await terminateProcessByPid(rec.pid, deadline);
+    }
+    if (gracefulRequested) {
+      while (Date.now() < deadline && isProcessAlive(rec.pid)) {
+        await new Promise((r) => setTimeout(r, STOP_POLL_INTERVAL_MS));
+      }
+      if (isProcessAlive(rec.pid)) {
+        await terminateProcessByPid(rec.pid, Date.now() + STOP_POLL_INTERVAL_MS);
       }
     }
-    const deadline = Date.now() + STOP_TIMEOUT_MS;
-    while (Date.now() < deadline && isProcessAlive(rec.pid)) {
-      await new Promise((r) => setTimeout(r, STOP_POLL_INTERVAL_MS));
-    }
-    if (isProcessAlive(rec.pid)) {
-      try {
-        process.kill(rec.pid, 'SIGKILL');
-      } catch {
-        // Already gone.
-      }
-    }
+  }
+  if (rec.app_pid !== null && isProcessAlive(rec.app_pid)) {
+    await terminateProcessByPid(rec.app_pid, Math.max(deadline, Date.now() + APP_PID_STOP_GRACE_MS));
   }
   cleanupSessionMetadata(repoRoot, rec);
   return { stopped: rec.session_id, pid: rec.pid };
@@ -180,12 +208,12 @@ export async function streamOrPrintLogs(
       options.write(options.json ? formatNdjsonRecord(r) : `${formatConciseLogLine(r)}\n`);
     }
   };
-  const initial = filterLogRecords(readLogRecords(logPath), filter);
-  emit(initial);
+  const initialAll = readLogRecords(logPath);
+  emit(filterLogRecords(initialAll, filter));
   if (!options.follow) {
     return;
   }
-  let seenCount = readLogRecords(logPath).length;
+  let seenCount = initialAll.length;
   const { tail: _tail, limit: _limit, ...followFilter } = filter;
   await new Promise<void>((resolve) => {
     const timer = setInterval(() => {
@@ -198,6 +226,8 @@ export async function streamOrPrintLogs(
     }, LOG_FOLLOW_POLL_MS);
     const finish = (): void => {
       clearInterval(timer);
+      process.off('SIGINT', finish);
+      process.off('SIGTERM', finish);
       resolve();
     };
     process.once('SIGINT', finish);
