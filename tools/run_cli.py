@@ -72,7 +72,9 @@ def _cmd_setup(args: argparse.Namespace) -> int:
             if res.returncode != 0:
                 return res.returncode
 
-    electron_bin = ROOT / "node_modules" / ".bin" / "electron"
+    electron_bin = ROOT / "apps" / "electron" / "node_modules" / ".bin" / "electron"
+    if not electron_bin.exists():
+        electron_bin = ROOT / "node_modules" / ".bin" / "electron"
     checks["electron_binary"] = {"ok": electron_bin.exists(), "detail": str(electron_bin)}
     checks["qa_harness_bundle"] = {"ok": QA_CLI_BUNDLE.is_file(), "detail": str(QA_CLI_BUNDLE)}
     pw_ok, pw_detail = _probe_version(
@@ -136,7 +138,10 @@ def _cmd_electron(args: argparse.Namespace) -> int:
     rc = _ensure_target_built("electron")
     if rc:
         return rc
-    electron_bin = shutil.which("electron") or str(ROOT / "node_modules" / ".bin" / "electron")
+    electron_bin = (
+        shutil.which("electron")
+        or str(ROOT / "apps" / "electron" / "node_modules" / ".bin" / "electron")
+    )
     cmd = [electron_bin, str(ROOT / "apps" / "electron" / "dist" / "main.mjs")]
     if args.viewport:
         cmd.extend(["--viewport", args.viewport])

@@ -2,6 +2,7 @@
 
 import argparse
 from fnmatch import fnmatch
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -952,13 +953,23 @@ def add_domain_flags(subparser):
     )
 
 
+def _load_qa_cli():
+    qa_path = Path(__file__).resolve().parent / "qa_cli.py"
+    spec = importlib.util.spec_from_file_location("mahjong_qa_cli", qa_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Unable to load QA CLI module at {qa_path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def build_parser():
     parser = argparse.ArgumentParser(
         prog="./test",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            "Run the repository's change-aware lint, unit test, and coverage gates.\n\n"
-            "Change-aware default mode:\n"
+            "Run the repository's change-aware lint, unit test, coverage gates, and black-box QA commands.\n\n"
+            "Change-aware default mode (lint, unit, coverage):\n"
             "  Inspects committed changes since merge-base(<base>, HEAD) plus staged,\n"
             "  unstaged, and untracked non-ignored files, running only the affected\n"
             "  domains (Rust, TypeScript, Python) and printing why untouched domains\n"
@@ -968,7 +979,12 @@ def build_parser():
             "  --rust-only    Run only Rust checks\n"
             "  --ts-only      Run only TypeScript checks\n"
             "  --python-only  Run only Python checks\n"
-            "  --base <ref>   Override the base git ref (default: origin/main)"
+            "  --base <ref>   Override the base git ref (default: origin/main)\n\n"
+            "Black-box QA / gesture / log / report commands (target sessions started via ./run start):\n"
+            "  load, inspect, audit-text, swap, move, split, merge, discard,\n"
+            "  drag-cancel, drag-interrupt, press-over-overlay, draw-gesture,\n"
+            "  skip-animation, action, navigate, setup, undo, setting, locale,\n"
+            "  viewport, view-mode, clock, network, screenshot, logs, report, regression"
         ),
         epilog=(
             "Examples:\n"
@@ -977,6 +993,10 @@ def build_parser():
             "  ./test lint --ts-only\n"
             "  ./test unit --rust-only --release\n"
             "  ./test coverage --base origin/main\n"
+            "  ./test load manual-sorting --session qa-web --json\n"
+            "  ./test inspect --include-text --session qa-web --json\n"
+            "  ./test logs qa-web --min-level warn --tail 50 --json\n"
+            "  ./test regression --target web --json\n"
             "  ./test lint --help"
         ),
     )
@@ -1060,6 +1080,8 @@ def build_parser():
     )
     add_domain_flags(coverage_parser)
 
+    _load_qa_cli().register_qa_subcommands(commands)
+
     return parser
 
 
@@ -1070,8 +1092,12 @@ def main():
         lint(args)
     elif args.command == "unit":
         unit(args)
-    else:
+    elif args.command == "coverage":
         coverage(args)
+    else:
+        rc = _load_qa_cli().dispatch_qa_args(args)
+        if rc:
+            sys.exit(rc)
 
 
 if __name__ == "__main__":

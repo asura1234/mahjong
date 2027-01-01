@@ -122,6 +122,25 @@ class RunAndQaCliTests(unittest.TestCase):
             ["regression", "--target", "electron", "--case", "two-row-hand"],
         )
 
+    def test_root_test_entrypoint_exposes_all_qa_subcommands_offline(self):
+        done = subprocess.run(
+            [str(ROOT / "test"), "--help"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for cmd in ("lint", "unit", "coverage", "load", "inspect", "swap", "discard", "logs", "report", "regression"):
+            self.assertIn(cmd, done.stdout)
+        for sub in ("load", "inspect", "logs", "report", "regression"):
+            sub_done = subprocess.run(
+                [str(ROOT / "test"), sub, "--help"],
+                cwd=ROOT,
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(sub_done.returncode, 0, sub_done.stderr)
+
     def test_gesture_and_session_forwarding(self):
         parser = qa_cli.build_parser()
         args = parser.parse_args(["drag-interrupt", "1", "--by", "settings", "--session", "s1", "--json"])
