@@ -1,7 +1,17 @@
 //! Score each legal interpretation independently. A quote is built from its
 //! actual payer amounts, so the ledger and displayed total use the same rounding.
-use crate::solver::*;
-use mahjong_types::*;
+use crate::solver::{
+    count_roots, full, hand_has_missing_suit, has_yaojiu, is_closed_hand, is_flush_clean,
+    is_flush_mixed, ordinary, roles, solve, treasure_draw, winning_tiles_with_wildcards,
+    Decomposition, SetGroup, WaitRole,
+};
+use mahjong_types::{
+    Account, ActionKind, AwardValue, BonusRole, Clause, DeclarationKind, DirectKongLiability,
+    Dragon, DrawCause, Effect, ExactRatio, Fact, Flower, HandPattern, Hook, MeldKind, NativeAmount,
+    PatternAward, PatternAwardSpec, PaymentReason, Predicate, ResolvedRuleset, RobbedKongPayment,
+    ScoreError, ScoringContext, SeatId, SelfDrawPaymentRule, SettlementRule, Suit, TileCounts,
+    TileInventorySpec, TileKind, Transfer, WinInput, WinOrigin, WinScore, WinSource, Wind,
+};
 use std::collections::{BTreeSet, HashSet};
 mod patterns;
 mod payments;
@@ -33,7 +43,7 @@ pub fn compute_win_transfers(
 fn supplier(input: &WinInput) -> Option<SeatId> {
     match input.source {
         WinSource::Discard { from, .. } | WinSource::RobKong { from, .. } => Some(from),
-        _ => None,
+        WinSource::SelfDraw { .. } | WinSource::Other(_) => None,
     }
 }
 struct Interpretation<'a> {
@@ -177,11 +187,34 @@ impl Interpretation<'_> {
                     && h.flowers.len() == 7
             }
             Fact::Custom { name, .. } => self.count(name).unwrap_or(0) > 0,
-            _ => false,
+            Fact::OwnDrawTurn
+            | Fact::OwnDiscardTurn
+            | Fact::DiscardResponse
+            | Fact::AfterClaim
+            | Fact::TileIsMissingSuit
+            | Fact::CanSelfDrawWin
+            | Fact::IsReady
+            | Fact::InFuriten
+            | Fact::InMissedWinPass
+            | Fact::PostChiSameTile
+            | Fact::HasPairForOffered
+            | Fact::HasTripletForOffered
+            | Fact::HasSequenceForOffered
+            | Fact::MayClaim
+            | Fact::CanWinOnOffered
+            | Fact::SeatHasMissingSuit
+            | Fact::SeatIsReady
+            | Fact::SeatIsWinner
+            | Fact::ThirdWinnerTriggered
+            | Fact::WallExhausted
+            | Fact::HiddenWallTileMatches(_) => false,
         }
     }
     fn shape(&self, p: &HandPattern) -> bool {
-        use HandPattern::*;
+        use HandPattern::{
+            AllHonors, AllOf, AnyOf, Custom, FlowerHand, Not, SetsAndPair, SevenPairs,
+            ThirteenOrphans,
+        };
         match p {
             SetsAndPair {
                 sets,
@@ -215,16 +248,82 @@ impl Interpretation<'_> {
     fn guard(&self, p: &Predicate) -> bool {
         crate::eval_predicate_with_patterns(p, &|f| self.fact(f), &|h| self.shape(h))
     }
-    fn awards(&self, shape: &HandPattern) -> Option<Vec<PatternAward>> {
-        let clauses: Vec<_> = self.r.rules.iter().flat_map(|rule| &rule.clauses).collect();
+
+    fn guards_pass(&self, clauses: &[&Clause], applies: impl Fn(&Effect) -> bool) -> bool {
         let mut guards = clauses
             .iter()
             .filter_map(|c| match &c.effect {
-                Effect::AcceptShape(p) if p == shape => Some(&c.when),
-                _ => None,
+                Effect::Award(_) | Effect::AcceptShape(_) => applies(&c.effect).then_some(&c.when),
+                Effect::Legal
+                | Effect::Impossible(_)
+                | Effect::Punish(_)
+                | Effect::AdjustKong(_)
+                | Effect::SetSeatCount(_)
+                | Effect::SetStartingHandSize(_)
+                | Effect::SetTileInventory(_)
+                | Effect::SetWallProcedure(_)
+                | Effect::RequireExchange { .. }
+                | Effect::RequireMissingSuit
+                | Effect::DenyWin(_)
+                | Effect::RetireWinners
+                | Effect::KeepWinnersActive
+                | Effect::EndHand
+                | Effect::SetMinScore { .. }
+                | Effect::SetCap { .. }
+                | Effect::ConfigureBonus(_)
+                | Effect::ConfigureWildcard(_)
+                | Effect::ConfigureDeclaration(_)
+                | Effect::ConfigureSettlement(_)
+                | Effect::ConfigureClaimTiming(_)
+                | Effect::ConfigurePriority(_)
+                | Effect::ConfigureSelfDrawPayment(_)
+                | Effect::ConfigureReferenceWin(_)
+                | Effect::ConfigureContinuation(_) => None,
             })
             .peekable();
-        if guards.peek().is_some() && !guards.any(|p| self.guard(p)) {
+        guards.peek().is_none() || guards.any(|p| self.guard(p))
+    }
+    fn award_value(&self, spec: &PatternAwardSpec, repeat: u32) -> Option<PatternAward> {
+        let name = spec.pattern.as_str();
+        let (fan, points) = match spec.value {
+            AwardValue::Fan(n) => {
+                let reduction = u32::from(
+                    !self.closed
+                        && matches!(
+                            name,
+                            "sanshoku_doujun"
+                                | "ittsu"
+                                | "chanta"
+                                | "honitsu"
+                                | "junchan"
+                                | "chinitsu"
+                        ),
+                );
+                (n.saturating_sub(reduction).checked_mul(repeat)?, 0)
+            }
+            AwardValue::Points(n) => (0, n.checked_mul(repeat.into())?),
+            AwardValue::FixedBeans(beans) => {
+                let native = beans.checked_div(self.r.reference_rate).ok()?;
+                if native.den() != 1 {
+                    return None;
+                }
+                (0, native.num().checked_mul(repeat.into())?)
+            }
+            AwardValue::Multiplier(_) => (0, 0),
+        };
+        Some(PatternAward {
+            pattern: spec.pattern.clone(),
+            fan,
+            points,
+            qualifying: spec.qualifying,
+        })
+    }
+    fn awards(&self, shape: &HandPattern) -> Option<Vec<PatternAward>> {
+        let clauses: Vec<_> = self.r.rules.iter().flat_map(|rule| &rule.clauses).collect();
+        if !self.guards_pass(
+            &clauses,
+            |effect| matches!(effect, Effect::AcceptShape(p) if p == shape),
+        ) {
             return None;
         }
         if clauses
@@ -240,14 +339,10 @@ impl Interpretation<'_> {
             if !seen.insert(spec) {
                 continue;
             }
-            let mut guards = clauses
-                .iter()
-                .filter_map(|c| match &c.effect {
-                    Effect::Award(a) if a == spec => Some(&c.when),
-                    _ => None,
-                })
-                .peekable();
-            if guards.peek().is_some() && !guards.any(|p| self.guard(p)) {
+            if !self.guards_pass(
+                &clauses,
+                |effect| matches!(effect, Effect::Award(a) if a == spec),
+            ) {
                 continue;
             }
             let name = spec.pattern.as_str();
@@ -255,41 +350,7 @@ impl Interpretation<'_> {
             if repeat == 0 {
                 continue;
             }
-            let (fan, points) = match spec.value {
-                AwardValue::Fan(n) => {
-                    let reduction = u32::from(
-                        !self.closed
-                            && matches!(
-                                name,
-                                "sanshoku_doujun"
-                                    | "ittsu"
-                                    | "chanta"
-                                    | "honitsu"
-                                    | "junchan"
-                                    | "chinitsu"
-                            ),
-                    );
-                    (n.saturating_sub(reduction).checked_mul(repeat)?, 0)
-                }
-                AwardValue::Points(n) => (0, n.checked_mul(repeat.into())?),
-                AwardValue::FixedBeans(beans) => {
-                    let native = beans.checked_div(self.r.reference_rate).ok()?;
-                    if native.den() != 1 {
-                        return None;
-                    }
-                    (0, native.num().checked_mul(repeat.into())?)
-                }
-                AwardValue::Multiplier(_) => (0, 0),
-            };
-            candidates.push((
-                spec,
-                PatternAward {
-                    pattern: spec.pattern.clone(),
-                    fan,
-                    points,
-                    qualifying: spec.qualifying,
-                },
-            ));
+            candidates.push((spec, self.award_value(spec, repeat)?));
         }
         // Traverse through excluded intermediate patterns even if their own
         // predicate was false. Keep the result independent of clause ordering.
@@ -366,13 +427,17 @@ impl Interpretation<'_> {
                 }
             }
         }
+        self.qualifies(&result).then_some(result)
+    }
+
+    fn qualifies(&self, result: &[PatternAward]) -> bool {
         let bonus = self.bonus();
         let min = self.r.winning.min_score_points;
         let mut qualifying = 0;
         let mut qualified = false;
-        for a in &result {
+        for a in result {
             if a.qualifying || !self.r.winning.min_score_excludes_bonus {
-                qualifying += a.fan as i128 + a.points;
+                qualifying += i128::from(a.fan) + a.points;
             }
             qualified |= a.qualifying;
         }
@@ -382,11 +447,9 @@ impl Interpretation<'_> {
             qualifying += bonus.1;
             qualified |= bonus.1 > 0
         }
-        if qualifying < min || self.r.winning.require_qualifying_pattern && !qualified {
-            return None;
-        }
-        Some(result)
+        qualifying >= min && (!self.r.winning.require_qualifying_pattern || qualified)
     }
+
     fn bonus(&self) -> (i128, i128) {
         let mut total = 0;
         let mut eligible = 0;
@@ -419,16 +482,19 @@ pub fn quote_with_marker(
     quote_with_marker_and_rob(r, input, marker, None)
 }
 
-/// Quote with the engine's table marker and the kind of kong being robbed.
-/// Without an offer kind, score each enabled kong kind separately and
-/// return the best eligible quote. Awards from different offers never stack.
-pub fn quote_with_marker_and_rob(
+struct ValidatedHand {
+    tiles: Vec<TileKind>,
+    all: Vec<TileKind>,
+    closed: bool,
+    rob_modes: &'static [(bool, bool)],
+}
+
+fn validate_hand(
     r: &ResolvedRuleset,
     input: &WinInput,
-    marker: Option<TileKind>,
     robbed_kong: Option<MeldKind>,
-) -> Result<(WinScore, Vec<Transfer>), ScoreError> {
-    use ScoreError::*;
+) -> Result<ValidatedHand, ScoreError> {
+    use ScoreError::{IneligibleWin, InvalidContext, InvalidHand};
     let h = &input.hand;
     let c = &input.context;
     let active = &c.active_seats;
@@ -479,7 +545,10 @@ pub fn quote_with_marker_and_rob(
         WinSource::Other(WinOrigin::FlowerWin) if !r.winning.allow_flower_win => {
             return Err(IneligibleWin)
         }
-        _ => {}
+        WinSource::SelfDraw { .. }
+        | WinSource::Discard { .. }
+        | WinSource::RobKong { .. }
+        | WinSource::Other(_) => {}
     }
     let closed = is_closed_hand(&h.melds);
     for &k in &c.declared {
@@ -515,15 +584,46 @@ pub fn quote_with_marker_and_rob(
     {
         return Err(InvalidHand);
     }
-    let locked = h.melds.iter().filter(|m| ordinary(m)).count();
-    let flower_ron = matches!(input.source, WinSource::Discard { .. })
+    Ok(ValidatedHand {
+        tiles,
+        all,
+        closed,
+        rob_modes,
+    })
+}
+
+fn wins_on_discarded_flower(r: &ResolvedRuleset, input: &WinInput) -> bool {
+    let h = &input.hand;
+    matches!(input.source, WinSource::Discard { .. })
         && h.winning_tile.is_flower()
         && h.flowers.len() == 7
         && !h.flowers.contains(&h.winning_tile)
         && r.scoring
             .patterns
             .iter()
-            .any(|s| s.pattern.as_str() == "qi_qiang_yi");
+            .any(|s| s.pattern.as_str() == "qi_qiang_yi")
+}
+
+/// Quote with the engine's table marker and the kind of kong being robbed.
+/// Without an offer kind, score each enabled kong kind separately and
+/// return the best eligible quote. Awards from different offers never stack.
+pub fn quote_with_marker_and_rob(
+    r: &ResolvedRuleset,
+    input: &WinInput,
+    marker: Option<TileKind>,
+    robbed_kong: Option<MeldKind>,
+) -> Result<(WinScore, Vec<Transfer>), ScoreError> {
+    use ScoreError::{IneligibleWin, InvalidContext, InvalidHand};
+    let h = &input.hand;
+    let c = &input.context;
+    let ValidatedHand {
+        tiles,
+        all,
+        closed,
+        rob_modes,
+    } = validate_hand(r, input, robbed_kong)?;
+    let locked = h.melds.iter().filter(|m| ordinary(m)).count();
+    let flower_ron = wins_on_discarded_flower(r, input);
     let mut exposed = h.flowers.clone();
     if flower_ron {
         exposed.push(h.winning_tile)
@@ -545,7 +645,7 @@ pub fn quote_with_marker_and_rob(
             .filter(|t| {
                 r.setup.wildcards.iter().any(|w| w.wildcards.contains(t)) || c.wildcards.contains(t)
             })
-            .count() as u8;
+            .fold(0u8, |n, _| n.wrapping_add(1));
         ds.push((
             Decomposition {
                 pattern: HandPattern::Custom("opening".into()),
@@ -637,7 +737,7 @@ pub fn quote_with_marker_and_rob(
             let gain = transfers
                 .iter()
                 .try_fold(ExactRatio::ZERO, |sum, t| sum.checked_add(t.native))
-                .map_err(|_| InvalidContext)?;
+                .map_err(|_overflow| InvalidContext)?;
             // A win quote is integral even when later side payments split a receipt.
             if gain.den() != 1 {
                 return Err(InvalidContext);
@@ -687,7 +787,12 @@ pub fn wuhan_neighbor(k: TileKind, forward: bool) -> Option<TileKind> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::solver::standard;
     use crate::RulesetExt;
+    use mahjong_types::{
+        ChangePolicy, ClaimPriorityConfig, CompletedHand, EditionStatus, EventId, Rule, Ruleset,
+        SeatCount,
+    };
 
     fn robbery_rules(guard: Fact, allow_rob_added_kong: bool) -> Ruleset {
         Ruleset {
