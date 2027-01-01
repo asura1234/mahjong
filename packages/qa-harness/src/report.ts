@@ -18,8 +18,19 @@ function relLink(outDir: string, rawPath: string | undefined): string | null {
   }
   const resolved = path.resolve(rawPath);
   const rel = path.relative(outDir, resolved).split(path.sep).join('/');
-  return rel.length > 0 ? rel : path.basename(resolved);
+  const raw = rel.length > 0 ? rel : path.basename(resolved);
+  return raw
+    .split('/')
+    .map((seg) => encodeURIComponent(seg))
+    .join('/');
 }
+
+const BADGE_CLASSES: Readonly<Record<string, string>> = {
+  PASS: 'pass',
+  FAIL: 'fail',
+  BLOCKED: 'blocked',
+  'NOT TESTED': 'not-tested',
+};
 
 export interface TargetCounts {
   PASS: number;
@@ -28,7 +39,7 @@ export interface TargetCounts {
   'NOT TESTED': number;
 }
 
-export function summarizeCountsByTarget(
+function summarizeCountsByTarget(
   shards: readonly QaShardReport[],
 ): Record<QaTarget, TargetCounts> {
   const summary: Record<QaTarget, TargetCounts> = {
@@ -38,7 +49,9 @@ export function summarizeCountsByTarget(
   for (const shard of shards) {
     const bucket = summary[shard.target];
     for (const step of shard.steps) {
-      bucket[step.status] += 1;
+      if (Object.hasOwn(bucket, step.status)) {
+        bucket[step.status] += 1;
+      }
     }
   }
   return summary;
@@ -58,7 +71,9 @@ function renderStepRow(step: ShardStepRecord, outDir: string): string {
   if (logRef !== null) {
     links.push(`<a href="${escapeHtml(logRef)}">logs</a>`);
   }
-  const badgeClass = step.status.toLowerCase().replaceAll(' ', '-');
+  const badgeClass = Object.hasOwn(BADGE_CLASSES, step.status)
+    ? (BADGE_CLASSES[step.status] ?? 'not-tested')
+    : 'not-tested';
   return [
     '<tr>',
     `<td><span class="badge ${badgeClass}">${escapeHtml(step.status)}</span></td>`,
@@ -86,7 +101,7 @@ function renderShardSection(shard: QaShardReport, outDir: string): string {
   return [
     `<section class="shard">`,
     `<h2>Target: ${escapeHtml(shard.target)} · Fixture: ${escapeHtml(shard.fixture)}</h2>`,
-    `<p class="meta">run_id=<code>${escapeHtml(shard.run_id)}</code> · commit=<code>${escapeHtml(shard.commit_sha)}</code> · ruleset=<code>${escapeHtml(shard.ruleset)}</code> · seed=<code>${String(shard.seed ?? 'default')}</code> · settings=<code>${escapeHtml(JSON.stringify(shard.settings))}</code>${logHref !== null ? ` · <a href="${escapeHtml(logHref)}">events.ndjson</a>` : ''}</p>`,
+    `<p class="meta">run_id=<code>${escapeHtml(shard.run_id)}</code> · commit=<code>${escapeHtml(shard.commit_sha)}</code> · ruleset=<code>${escapeHtml(shard.ruleset)}</code> · seed=<code>${escapeHtml(String(shard.seed ?? 'default'))}</code> · settings=<code>${escapeHtml(JSON.stringify(shard.settings))}</code>${logHref !== null ? ` · <a href="${escapeHtml(logHref)}">events.ndjson</a>` : ''}</p>`,
     `<table><thead><tr><th>Status</th><th>Step</th><th>Command</th><th>Expected</th><th>Observed</th><th>Media</th></tr></thead><tbody>`,
     shard.steps.map((s) => renderStepRow(s, outDir)).join('\n'),
     `</tbody></table>`,
@@ -96,7 +111,7 @@ function renderShardSection(shard: QaShardReport, outDir: string): string {
   ].join('\n');
 }
 
-export function renderMergedHtmlReport(
+function renderMergedHtmlReport(
   shards: readonly QaShardReport[],
   outPath: string,
 ): string {

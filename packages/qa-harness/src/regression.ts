@@ -37,6 +37,14 @@ export function appendLogHealthCheck(
   const records = readLogRecords(logPath);
   const leaks = detectLogLeaks(records);
   const pageErrors = records.filter((r) => r.source === 'pageerror');
+  const emptyLog = records.length === 0;
+  if (emptyLog) {
+    findings.push({
+      severity: 'error',
+      title: 'Missing or empty session log',
+      detail: `No valid NDJSON log records found at ${logPath}`,
+    });
+  }
   if (leaks.length > 0) {
     findings.push({ severity: 'error', title: 'Log privacy leak', detail: leaks.join('; ') });
   }
@@ -50,9 +58,9 @@ export function appendLogHealthCheck(
   steps.push({
     step: 'Log privacy & pageerror check',
     command: `./test logs ${sessionId} --json`,
-    expected: 'Zero concealed-tile/wall/seed leaks and zero pageerror events',
+    expected: 'Non-empty session log with zero concealed-tile/wall/seed leaks and zero pageerror events',
     observed: `records=${String(records.length)} leaks=${String(leaks.length)} pageerrors=${String(pageErrors.length)}`,
-    status: leaks.length === 0 && pageErrors.length === 0 ? 'PASS' : 'FAIL',
+    status: !emptyLog && leaks.length === 0 && pageErrors.length === 0 ? 'PASS' : 'FAIL',
     log_ref: logPath,
   });
 }

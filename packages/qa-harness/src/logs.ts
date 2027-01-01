@@ -19,19 +19,38 @@ const LEVEL_RANK: Readonly<Record<LogLevel, number>> = {
 };
 
 const REDACTED_KEYS = new Set([
-  'concealed_tiles',
-  'concealed_hand',
-  'wall_remaining',
   'wall_order',
+  'wall_remaining',
   'wall_tiles',
+  'wall',
+  'deal_seed',
   'shuffle_seed',
   'rng_seed',
+  'seed',
+  'concealed_hands',
+  'concealed_hand',
+  'concealed_tiles',
   'opponent_hands',
   'private_hand',
+  'god_seats',
+  'physical_tile_id',
+  'physical_id',
+  'seat_states',
+  'rng',
 ]);
 
+const REDACTED_SENTINELS = new Set(['[redacted]', '[REDACTED]', '[truncated]']);
+
+const MSG_LEAK_RE = new RegExp(
+  `"(${[...REDACTED_KEYS].join('|')})"\\s*:\\s*(?!null\\b|"?\\[(?:redacted|REDACTED|truncated)\\]"?)(?:\\[|\\{|"|-?\\d|true|false)`,
+  'gi',
+);
+
 function sanitizeValue(value: unknown, depth: number): unknown {
-  if (depth > MAX_LOG_SANITIZE_DEPTH || value === null || value === undefined) {
+  if (depth > MAX_LOG_SANITIZE_DEPTH) {
+    return '[truncated]';
+  }
+  if (value === null || value === undefined) {
     return value;
   }
   if (Array.isArray(value)) {
@@ -41,7 +60,7 @@ function sanitizeValue(value: unknown, depth: number): unknown {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       if (REDACTED_KEYS.has(k.toLowerCase())) {
-        out[k] = '[REDACTED]';
+        out[k] = '[redacted]';
       } else {
         out[k] = sanitizeValue(v, depth + 1);
       }
@@ -60,7 +79,7 @@ export function sanitizeLogData(
   return sanitizeValue(data, 0) as Readonly<Record<string, unknown>>;
 }
 
-export function sanitizeLogRecord(record: NdjsonLogRecord): NdjsonLogRecord {
+function sanitizeLogRecord(record: NdjsonLogRecord): NdjsonLogRecord {
   const sanitized = sanitizeLogData(record.data);
   if (sanitized === undefined) {
     return {
@@ -143,10 +162,10 @@ export function createSessionLogWriter(
       return clean;
     },
     appendRaw: (record) => {
-      seq = Math.max(seq + 1, record.seq);
+      seq = Number.isFinite(record.seq) ? Math.max(seq + 1, record.seq) : seq + 1;
       lines += 1;
       const sid = record.sessionId.length > 0 ? record.sessionId : sessionId;
-      adapter.emit(sanitizeLogRecord({ ...record, sessionId: sid }));
+      adapter.emit(sanitizeLogRecord({ ...record, seq, sessionId: sid }));
     },
     getLineCount: () => lines,
   };
@@ -253,7 +272,7 @@ export function filterLogRecords(
   });
 
   if (options.tail !== undefined && options.tail >= 0) {
-    filtered = filtered.slice(-options.tail);
+    filtered = options.tail === 0 ? [] : filtered.slice(-options.tail);
   }
   if (options.limit !== undefined && options.limit >= 0) {
     filtered = filtered.slice(0, options.limit);
@@ -269,20 +288,47 @@ export function formatConciseLogLine(record: NdjsonLogRecord): string {
   return `[${record.ts}] #${String(record.seq)} ${record.level.toUpperCase()} ${record.platform}/${record.source} ${record.category}: ${record.msg}${dataStr}`;
 }
 
+function collectDataLeaks(
+  value: unknown,
+  seq: number,
+  leaks: string[],
+  depth = 0,
+): void {
+  if (depth > MAX_LOG_SANITIZE_DEPTH || value === null || value === undefined || typeof value !== 'object') {
+    return;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value) {
+      collectDataLeaks(item, seq, leaks, depth + 1);
+    }
+    return;
+  }
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    const lowered = key.toLowerCase();
+    if (REDACTED_KEYS.has(lowered)) {
+      const safe =
+        entry === null || (typeof entry === 'string' && REDACTED_SENTINELS.has(entry));
+      if (!safe) {
+        leaks.push(`seq=${String(seq)} leaked ${lowered}`);
+      }
+    } else {
+      collectDataLeaks(entry, seq, leaks, depth + 1);
+    }
+  }
+}
+
 export function detectLogLeaks(records: readonly NdjsonLogRecord[]): string[] {
   const leaks: string[] = [];
-  const leakPatterns: readonly (readonly [string, RegExp])[] = [
-    ['wall_remaining', /"wall_remaining"\s*:\s*\[/],
-    ['wall_order', /"wall_order"\s*:\s*\[/],
-    ['shuffle_seed', /"shuffle_seed"\s*:\s*\d+/],
-    ['concealed_tiles', /"concealed_tiles"\s*:\s*\[/],
-  ];
   for (const rec of records) {
-    const serialized = JSON.stringify(rec);
-    for (const [label, rx] of leakPatterns) {
-      if (rx.test(serialized)) {
-        leaks.push(`seq=${String(rec.seq)} leaked ${label}`);
-      }
+    if (rec.data !== undefined) {
+      collectDataLeaks(rec.data, rec.seq, leaks, 0);
+    }
+    MSG_LEAK_RE.lastIndex = 0;
+    let match = MSG_LEAK_RE.exec(rec.msg);
+    while (match !== null) {
+      const key = (match[1] ?? '').toLowerCase();
+      leaks.push(`seq=${String(rec.seq)} leaked ${key} in msg`);
+      match = MSG_LEAK_RE.exec(rec.msg);
     }
   }
   return leaks;

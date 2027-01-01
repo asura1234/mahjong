@@ -65,9 +65,9 @@ describe('qa-harness universal NDJSON logs, session store, static server, and HT
       safe: [1, { nested_ok: true }],
     });
     expect(mem).toHaveLength(1);
-    expect(mem[0]?.data?.['concealed_tiles']).toBe('[REDACTED]');
-    expect(mem[0]?.data?.['wall_order']).toBe('[REDACTED]');
-    expect(mem[0]?.data?.['shuffle_seed']).toBe('[REDACTED]');
+    expect(mem[0]?.data?.['concealed_tiles']).toBe('[redacted]');
+    expect(mem[0]?.data?.['wall_order']).toBe('[redacted]');
+    expect(mem[0]?.data?.['shuffle_seed']).toBe('[redacted]');
     expect(sanitizeLogData(undefined)).toBeUndefined();
 
     const fileAdapter = createNdjsonFileAdapter(logPath);
