@@ -29,12 +29,21 @@
  *   - app-renderer      -> mahjong-app, ui-contract ONLY
  *   - app-host-electron -> ui-contract, engine-bridge, engine-bridge-host, game-storage,
  *                          game-storage-host, qa-harness (+ electron, node:*)
- *   - app-host-web      -> ui-contract, engine-bridge, engine-bridge-host, game-storage,
- *                          game-storage-host, qa-harness (no electron, no node:*)
+ *   - app-host-web      -> ui-contract, engine-bridge, game-storage, qa-harness
+ *                          (platform-neutral browser/Web-Worker host; no host subpaths, no electron, no node:*)
  */
 
 import boundaries from "eslint-plugin-boundaries";
 import { createTypeScriptImportResolver } from "eslint-import-resolver-typescript";
+
+export const WORKSPACE_CODE_EXTS = "{ts,tsx,mts,cts,js,mjs,cjs}";
+
+export const TEST_AND_FIXTURE_IGNORES = [
+  `**/*.test.${WORKSPACE_CODE_EXTS}`,
+  `**/*.spec.${WORKSPACE_CODE_EXTS}`,
+  "**/__tests__/**",
+  "**/fixtures/**",
+];
 
 const WORKSPACE_PACKAGES = [
   "ui-contract",
@@ -86,9 +95,7 @@ const LAYER_ALLOWED_DEPS = {
   "app-host-web": [
     "ui-contract",
     "engine-bridge",
-    "engine-bridge-host",
     "game-storage",
-    "game-storage-host",
     "qa-harness",
   ],
 };
@@ -184,7 +191,7 @@ const HOST_SUBPATH_PATTERNS = [
   {
     group: ["@mahjong/*/host", "@mahjong/*/host/**"],
     message:
-      "Host subpaths (@mahjong/*/host) may only be imported from app host wiring layers.",
+      "Host subpaths (@mahjong/*/host) may only be imported from Node-capable desktop host wiring layers.",
   },
 ];
 
@@ -239,10 +246,66 @@ function composeRestrictedImports(...patternGroups) {
 }
 
 /**
+ * Expand layer root directories into code globs and co-located test/fixture globs
+ * so production blocks enforce NODE_PATTERNS while co-located Vitest tests/fixtures
+ * can import `node:*` without weakening cross-layer, deep-import, or Electron bans.
+ */
+function buildLayerRestrictionBlocks({
+  name,
+  roots,
+  ignores = [],
+  basePatterns,
+  forbidNodeInProd = true,
+}) {
+  const prodFiles = roots.map((root) => `${root}/**/*.${WORKSPACE_CODE_EXTS}`);
+  if (!forbidNodeInProd) {
+    return [
+      {
+        name,
+        files: prodFiles,
+        ...(ignores.length > 0 ? { ignores } : {}),
+        rules: {
+          "no-restricted-imports": composeRestrictedImports(...basePatterns),
+        },
+      },
+    ];
+  }
+
+  const testFiles = roots.flatMap((root) => [
+    `${root}/**/*.test.${WORKSPACE_CODE_EXTS}`,
+    `${root}/**/*.spec.${WORKSPACE_CODE_EXTS}`,
+    `${root}/**/__tests__/**/*.${WORKSPACE_CODE_EXTS}`,
+    `${root}/**/fixtures/**/*.${WORKSPACE_CODE_EXTS}`,
+  ]);
+
+  return [
+    {
+      name,
+      files: prodFiles,
+      ignores: [...ignores, ...TEST_AND_FIXTURE_IGNORES],
+      rules: {
+        "no-restricted-imports": composeRestrictedImports(
+          ...basePatterns,
+          NODE_PATTERNS,
+        ),
+      },
+    },
+    {
+      name: `${name}-tests`,
+      files: testFiles,
+      ...(ignores.length > 0 ? { ignores } : {}),
+      rules: {
+        "no-restricted-imports": composeRestrictedImports(...basePatterns),
+      },
+    },
+  ];
+}
+
+/**
  * Ordered `boundaries/elements` descriptors (folder mode, the v7 default).
  * More specific paths (host subpaths, app-renderer, app-host-*) MUST precede
- * broader patterns so `boundaries/elements-single-type` / single-match selects
- * the most specific layer first.
+ * broader patterns so `boundaries/elements-single-match` selects the most specific
+ * layer first.
  */
 const BOUNDARY_ELEMENTS = [
   {
@@ -346,7 +409,7 @@ const ENTRY_POINT_RULES = ENTRY_POINT_TARGETS.map((target) => ({
 
 /**
  * Shared ESLint resolver configuration for both `eslint-plugin-boundaries` (`import/resolver`)
- * and `eslint-plugin-import-x` (`import-x/resolver`).
+ * and `eslint-plugin-import-x` (`import-x/resolver-next`).
  */
 export function buildResolverSettings() {
   const tsProject = [
@@ -396,227 +459,191 @@ export function buildResolverSettings() {
  */
 export function createBoundaryConfigs() {
   const workspaceSourceGlobs = [
-    "packages/*/src/**/*.{ts,tsx,mts,cts,js,mjs}",
-    "apps/*/src/**/*.{ts,tsx,mts,cts,js,mjs}",
+    `packages/*/src/**/*.${WORKSPACE_CODE_EXTS}`,
+    `apps/*/src/**/*.${WORKSPACE_CODE_EXTS}`,
   ];
 
   const layerRestrictionBlocks = [
-    {
+    ...buildLayerRestrictionBlocks({
       name: "mahjong/boundaries/restrict-ui-contract",
-      files: ["packages/ui-contract/src/**/*.{ts,tsx,mts,cts}"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          HOST_SUBPATH_PATTERNS,
-          APP_SPECIFIER_PATTERNS,
-          ELECTRON_PATTERNS,
-          NODE_PATTERNS,
-          REACT_PATTERNS,
-          disallowedWorkspacePackagePatterns("ui-contract", "ui-contract"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-i18n",
-      files: ["packages/i18n/src/**/*.{ts,tsx,mts,cts}"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          HOST_SUBPATH_PATTERNS,
-          APP_SPECIFIER_PATTERNS,
-          ELECTRON_PATTERNS,
-          NODE_PATTERNS,
-          REACT_PATTERNS,
-          disallowedWorkspacePackagePatterns("i18n", "i18n"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-engine-bridge-core",
-      files: ["packages/engine-bridge/src/**/*.{ts,tsx,mts,cts}"],
-      ignores: ["packages/engine-bridge/src/host/**"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          HOST_SUBPATH_PATTERNS,
-          APP_SPECIFIER_PATTERNS,
-          ELECTRON_PATTERNS,
-          NODE_PATTERNS,
-          REACT_PATTERNS,
-          disallowedWorkspacePackagePatterns("engine-bridge", "engine-bridge"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-engine-bridge-host",
-      files: ["packages/engine-bridge/src/host/**/*.{ts,tsx,mts,cts}"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          APP_SPECIFIER_PATTERNS,
-          ELECTRON_PATTERNS,
-          REACT_PATTERNS,
-          disallowedWorkspacePackagePatterns("engine-bridge-host", "engine-bridge"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-game-storage-core",
-      files: ["packages/game-storage/src/**/*.{ts,tsx,mts,cts}"],
-      ignores: ["packages/game-storage/src/host/**"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          HOST_SUBPATH_PATTERNS,
-          APP_SPECIFIER_PATTERNS,
-          ELECTRON_PATTERNS,
-          NODE_PATTERNS,
-          REACT_PATTERNS,
-          disallowedWorkspacePackagePatterns("game-storage", "game-storage"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-game-storage-host",
-      files: ["packages/game-storage/src/host/**/*.{ts,tsx,mts,cts}"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          APP_SPECIFIER_PATTERNS,
-          ELECTRON_PATTERNS,
-          REACT_PATTERNS,
-          disallowedWorkspacePackagePatterns("game-storage-host", "game-storage"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-game-store",
-      files: ["packages/game-store/src/**/*.{ts,tsx,mts,cts}"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          HOST_SUBPATH_PATTERNS,
-          APP_SPECIFIER_PATTERNS,
-          ELECTRON_PATTERNS,
-          NODE_PATTERNS,
-          REACT_PATTERNS,
-          disallowedWorkspacePackagePatterns("game-store", "game-store"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-table-renderer",
-      files: ["packages/table-renderer/src/**/*.{ts,tsx,mts,cts}"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          HOST_SUBPATH_PATTERNS,
-          APP_SPECIFIER_PATTERNS,
-          ELECTRON_PATTERNS,
-          NODE_PATTERNS,
-          REACT_PATTERNS,
-          disallowedWorkspacePackagePatterns("table-renderer", "table-renderer"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-table-gestures",
-      files: ["packages/table-gestures/src/**/*.{ts,tsx,mts,cts}"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          HOST_SUBPATH_PATTERNS,
-          APP_SPECIFIER_PATTERNS,
-          ELECTRON_PATTERNS,
-          NODE_PATTERNS,
-          REACT_PATTERNS,
-          disallowedWorkspacePackagePatterns("table-gestures", "table-gestures"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-ui",
-      files: ["packages/ui/src/**/*.{ts,tsx,mts,cts}"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          HOST_SUBPATH_PATTERNS,
-          APP_SPECIFIER_PATTERNS,
-          ELECTRON_PATTERNS,
-          NODE_PATTERNS,
-          disallowedWorkspacePackagePatterns("ui", "ui"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-mahjong-app",
-      files: ["packages/mahjong-app/src/**/*.{ts,tsx,mts,cts}"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          HOST_SUBPATH_PATTERNS,
-          APP_SPECIFIER_PATTERNS,
-          ELECTRON_PATTERNS,
-          NODE_PATTERNS,
-          disallowedWorkspacePackagePatterns("mahjong-app", "mahjong-app"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-qa-harness",
-      files: ["packages/qa-harness/src/**/*.{ts,tsx,mts,cts}"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          HOST_SUBPATH_PATTERNS,
-          APP_SPECIFIER_PATTERNS,
-          ELECTRON_PATTERNS,
-          REACT_PATTERNS,
-          disallowedWorkspacePackagePatterns("qa-harness", "qa-harness"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-app-renderer",
-      files: ["apps/*/src/renderer/**/*.{ts,tsx,mts,cts}"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          HOST_SUBPATH_PATTERNS,
-          ELECTRON_PATTERNS,
-          NODE_PATTERNS,
-          disallowedWorkspacePackagePatterns("app-renderer"),
-        ),
-      },
-    },
-    {
-      name: "mahjong/boundaries/restrict-app-host-electron",
-      files: [
-        "apps/electron/src/main/**/*.{ts,tsx,mts,cts}",
-        "apps/electron/src/preload/**/*.{ts,tsx,mts,cts}",
-        "apps/electron/src/utility/**/*.{ts,tsx,mts,cts}",
+      roots: ["packages/ui-contract/src"],
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        HOST_SUBPATH_PATTERNS,
+        APP_SPECIFIER_PATTERNS,
+        ELECTRON_PATTERNS,
+        REACT_PATTERNS,
+        disallowedWorkspacePackagePatterns("ui-contract", "ui-contract"),
       ],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          REACT_PATTERNS,
-          disallowedWorkspacePackagePatterns("app-host-electron"),
-        ),
-      },
-    },
-    {
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-i18n",
+      roots: ["packages/i18n/src"],
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        HOST_SUBPATH_PATTERNS,
+        APP_SPECIFIER_PATTERNS,
+        ELECTRON_PATTERNS,
+        REACT_PATTERNS,
+        disallowedWorkspacePackagePatterns("i18n", "i18n"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-engine-bridge-core",
+      roots: ["packages/engine-bridge/src"],
+      ignores: ["packages/engine-bridge/src/host/**"],
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        HOST_SUBPATH_PATTERNS,
+        APP_SPECIFIER_PATTERNS,
+        ELECTRON_PATTERNS,
+        REACT_PATTERNS,
+        disallowedWorkspacePackagePatterns("engine-bridge", "engine-bridge"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-engine-bridge-host",
+      roots: ["packages/engine-bridge/src/host"],
+      forbidNodeInProd: false,
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        APP_SPECIFIER_PATTERNS,
+        ELECTRON_PATTERNS,
+        REACT_PATTERNS,
+        disallowedWorkspacePackagePatterns("engine-bridge-host", "engine-bridge"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-game-storage-core",
+      roots: ["packages/game-storage/src"],
+      ignores: ["packages/game-storage/src/host/**"],
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        HOST_SUBPATH_PATTERNS,
+        APP_SPECIFIER_PATTERNS,
+        ELECTRON_PATTERNS,
+        REACT_PATTERNS,
+        disallowedWorkspacePackagePatterns("game-storage", "game-storage"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-game-storage-host",
+      roots: ["packages/game-storage/src/host"],
+      forbidNodeInProd: false,
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        APP_SPECIFIER_PATTERNS,
+        ELECTRON_PATTERNS,
+        REACT_PATTERNS,
+        disallowedWorkspacePackagePatterns("game-storage-host", "game-storage"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-game-store",
+      roots: ["packages/game-store/src"],
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        HOST_SUBPATH_PATTERNS,
+        APP_SPECIFIER_PATTERNS,
+        ELECTRON_PATTERNS,
+        REACT_PATTERNS,
+        disallowedWorkspacePackagePatterns("game-store", "game-store"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-table-renderer",
+      roots: ["packages/table-renderer/src"],
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        HOST_SUBPATH_PATTERNS,
+        APP_SPECIFIER_PATTERNS,
+        ELECTRON_PATTERNS,
+        REACT_PATTERNS,
+        disallowedWorkspacePackagePatterns("table-renderer", "table-renderer"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-table-gestures",
+      roots: ["packages/table-gestures/src"],
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        HOST_SUBPATH_PATTERNS,
+        APP_SPECIFIER_PATTERNS,
+        ELECTRON_PATTERNS,
+        REACT_PATTERNS,
+        disallowedWorkspacePackagePatterns("table-gestures", "table-gestures"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-ui",
+      roots: ["packages/ui/src"],
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        HOST_SUBPATH_PATTERNS,
+        APP_SPECIFIER_PATTERNS,
+        ELECTRON_PATTERNS,
+        disallowedWorkspacePackagePatterns("ui", "ui"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-mahjong-app",
+      roots: ["packages/mahjong-app/src"],
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        HOST_SUBPATH_PATTERNS,
+        APP_SPECIFIER_PATTERNS,
+        ELECTRON_PATTERNS,
+        disallowedWorkspacePackagePatterns("mahjong-app", "mahjong-app"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-qa-harness",
+      roots: ["packages/qa-harness/src"],
+      forbidNodeInProd: false,
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        HOST_SUBPATH_PATTERNS,
+        APP_SPECIFIER_PATTERNS,
+        ELECTRON_PATTERNS,
+        REACT_PATTERNS,
+        disallowedWorkspacePackagePatterns("qa-harness", "qa-harness"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-app-renderer",
+      roots: ["apps/*/src/renderer"],
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        HOST_SUBPATH_PATTERNS,
+        ELECTRON_PATTERNS,
+        disallowedWorkspacePackagePatterns("app-renderer"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
+      name: "mahjong/boundaries/restrict-app-host-electron",
+      roots: [
+        "apps/electron/src/main",
+        "apps/electron/src/preload",
+        "apps/electron/src/utility",
+      ],
+      forbidNodeInProd: false,
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        REACT_PATTERNS,
+        disallowedWorkspacePackagePatterns("app-host-electron"),
+      ],
+    }),
+    ...buildLayerRestrictionBlocks({
       name: "mahjong/boundaries/restrict-app-host-web",
-      files: ["apps/web/src/host/**/*.{ts,tsx,mts,cts}"],
-      rules: {
-        "no-restricted-imports": composeRestrictedImports(
-          DEEP_AND_RELATIVE_PATTERNS,
-          ELECTRON_PATTERNS,
-          NODE_PATTERNS,
-          REACT_PATTERNS,
-          disallowedWorkspacePackagePatterns("app-host-web"),
-        ),
-      },
-    },
+      roots: ["apps/web/src/host"],
+      basePatterns: [
+        DEEP_AND_RELATIVE_PATTERNS,
+        HOST_SUBPATH_PATTERNS,
+        ELECTRON_PATTERNS,
+        REACT_PATTERNS,
+        disallowedWorkspacePackagePatterns("app-host-web"),
+      ],
+    }),
   ];
 
   return [
@@ -634,12 +661,7 @@ export function createBoundaryConfigs() {
           "packages/*/src/**/*",
           "apps/*/src/**/*",
         ],
-        "boundaries/ignore": [
-          "**/*.test.{ts,tsx,mts,cts,js,mjs}",
-          "**/*.spec.{ts,tsx,mts,cts,js,mjs}",
-          "**/__tests__/**/*",
-          "**/fixtures/**/*",
-        ],
+        "boundaries/ignore": TEST_AND_FIXTURE_IGNORES,
         "boundaries/elements": BOUNDARY_ELEMENTS,
       },
       rules: {

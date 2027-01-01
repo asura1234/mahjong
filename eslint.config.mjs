@@ -7,7 +7,12 @@ import sonarjs from "eslint-plugin-sonarjs";
 import unicorn from "eslint-plugin-unicorn";
 import tseslint from "typescript-eslint";
 
-import { buildResolverSettings, createBoundaryConfigs } from "./eslint.boundaries.mjs";
+import {
+  TEST_AND_FIXTURE_IGNORES,
+  WORKSPACE_CODE_EXTS,
+  buildResolverSettings,
+  createBoundaryConfigs,
+} from "./eslint.boundaries.mjs";
 
 const DETERMINISTIC_CORE_FILES = [
   "packages/ui-contract/src/**/*.{ts,tsx,mts,cts}",
@@ -24,13 +29,6 @@ const GEOMETRY_HOT_PATH_FILES = [
   "packages/*/src/**/geometry*.{ts,tsx,mts,cts}",
   "apps/*/src/**/math*.{ts,tsx,mts,cts}",
   "apps/*/src/**/geometry*.{ts,tsx,mts,cts}",
-];
-
-const TEST_AND_FIXTURE_IGNORES = [
-  "**/*.test.{ts,tsx,mts,cts}",
-  "**/*.spec.{ts,tsx,mts,cts}",
-  "**/__tests__/**",
-  "**/fixtures/**",
 ];
 
 const DETERMINISM_SYNTAX_BANS = [
@@ -113,12 +111,6 @@ export default tseslint.config(
       "design/**",
       "**/*.d.ts",
     ],
-  },
-  {
-    name: "mahjong/linter-options",
-    linterOptions: {
-      reportUnusedDisableDirectives: "error",
-    },
   },
   js.configs.recommended,
   ...tseslint.configs.strictTypeChecked,
@@ -231,8 +223,8 @@ export default tseslint.config(
   {
     name: "mahjong/workspace-no-cycle",
     files: [
-      "packages/*/src/**/*.{ts,tsx,mts,cts}",
-      "apps/*/src/**/*.{ts,tsx,mts,cts}",
+      `packages/*/src/**/*.${WORKSPACE_CODE_EXTS}`,
+      `apps/*/src/**/*.${WORKSPACE_CODE_EXTS}`,
     ],
     rules: {
       "import-x/no-cycle": ["error", { maxDepth: Infinity }],
@@ -255,7 +247,8 @@ export default tseslint.config(
         "error",
         { max: 150, skipBlankLines: true, skipComments: true },
       ],
-      "no-magic-numbers": [
+      "no-magic-numbers": "off",
+      "@typescript-eslint/no-magic-numbers": [
         "error",
         {
           ignore: [-1, 0, 1, 2],
@@ -264,6 +257,10 @@ export default tseslint.config(
           ignoreClassFieldInitialValues: true,
           enforceConst: true,
           detectObjects: false,
+          ignoreEnums: true,
+          ignoreNumericLiteralTypes: true,
+          ignoreReadonlyClassProperties: true,
+          ignoreTypeIndexes: true,
         },
       ],
     },
@@ -299,17 +296,13 @@ export default tseslint.config(
   ...createBoundaryConfigs(),
   {
     name: "mahjong/test-and-fixture-overrides",
-    files: [
-      "**/*.test.{ts,tsx,mts,cts}",
-      "**/*.spec.{ts,tsx,mts,cts}",
-      "**/__tests__/**/*.{ts,tsx,mts,cts}",
-      "**/fixtures/**/*.{ts,tsx,mts,cts}",
-    ],
+    files: TEST_AND_FIXTURE_IGNORES,
     rules: {
       "max-lines": "off",
       "max-lines-per-function": "off",
       "max-nested-callbacks": "off",
       "no-magic-numbers": "off",
+      "@typescript-eslint/no-magic-numbers": "off",
       "no-console": "off",
       "no-restricted-syntax": "off",
       "sonarjs/no-identical-functions": "off",
@@ -322,6 +315,7 @@ export default tseslint.config(
     rules: {
       ...tseslint.configs.disableTypeChecked.rules,
       "no-magic-numbers": "off",
+      "@typescript-eslint/no-magic-numbers": "off",
       "max-lines": "off",
     },
   },

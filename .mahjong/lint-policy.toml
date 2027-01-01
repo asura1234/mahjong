@@ -15,7 +15,7 @@ ts_max_file_lines = 800
 #   qa-harness         -> none (zero-dependency black-box harness)
 #   app-renderer       -> mahjong-app, ui-contract ONLY
 #   app-host-electron  -> ui-contract, engine-bridge (+host), game-storage (+host), qa-harness (+electron/node:*)
-#   app-host-web       -> ui-contract, engine-bridge (+host), game-storage (+host), qa-harness (no electron/node:*)
+#   app-host-web       -> ui-contract, engine-bridge, game-storage, qa-harness (no host subpaths, no electron/node:*)
 
 # Only after the strict library and binary pass.
 all_targets_test_allow = [
