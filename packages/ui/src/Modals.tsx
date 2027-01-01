@@ -194,7 +194,7 @@ export function SettlementModal({
           {canUndo === true && onUndo !== undefined ? (
             <button
               type="button"
-              className="mj-secondary-btn"
+              className="mj-glass-btn"
               data-testid="settlement-undo-btn"
               onClick={onUndo}
             >

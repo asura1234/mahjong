@@ -1,3 +1,7 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import { createMahjongI18n } from '@mahjong/i18n';
 import type { SeatProjectionResponse } from '@mahjong/ui-contract';
 import { act } from 'react';
@@ -261,5 +265,39 @@ describe('SettlementModal transfer breakdown probes', () => {
     );
     expect(withoutUndo.container.querySelector('[data-testid="settlement-undo-btn"]')).toBeNull();
     withoutUndo.unmount();
+  });
+
+  it('applies package stylesheet button styling to the SettlementModal undo button', () => {
+    const stylesCssPath = resolve(dirname(fileURLToPath(import.meta.url)), '../src/styles.css');
+    const styleEl = document.createElement('style');
+    styleEl.textContent = readFileSync(stylesCssPath, 'utf8');
+    document.head.appendChild(styleEl);
+
+    const view = renderWithLocale(
+      <SettlementModal
+        projection={makeSettledProjection([])}
+        canUndo={true}
+        onUndo={vi.fn()}
+        onPlayAgain={vi.fn()}
+        onReturnHome={vi.fn()}
+      />,
+      'en',
+    );
+    try {
+      const undoBtn = view.container.querySelector<HTMLButtonElement>('[data-testid="settlement-undo-btn"]');
+      const homeBtn = view.container.querySelector<HTMLButtonElement>('[data-testid="settlement-home-btn"]');
+      if (undoBtn === null || homeBtn === null) {
+        throw new Error('Expected settlement-undo-btn and settlement-home-btn to be rendered');
+      }
+      const homeStyle = window.getComputedStyle(homeBtn);
+      const undoStyle = window.getComputedStyle(undoBtn);
+      expect(homeStyle.cursor).toBe('pointer');
+      expect(homeStyle.borderRadius).toBe('14px');
+      expect(undoStyle.cursor).toBe('pointer');
+      expect(undoStyle.borderRadius).toBe('14px');
+    } finally {
+      view.unmount();
+      styleEl.remove();
+    }
   });
 });
