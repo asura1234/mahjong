@@ -8,7 +8,6 @@ import { describe, expect, it } from 'vitest';
 
 import {
   createTableGestureController,
-  visualRowToEngineRow,
   type GestureCommand,
 } from '../src/index.js';
 
@@ -60,7 +59,8 @@ function makeTwoRowLayout(): HitLayoutSnapshot {
     drawn_tile: null,
     gap_targets: [
       { row: 0, gap: 0, kind: 'merge', bbox: { x: 520, y: 748, width: 400, height: 18 }, viewport_bbox: { x: 520, y: 748, width: 400, height: 18 } },
-      { row: 1, gap: 1, kind: 'insert', bbox: { x: 520, y: 648, width: 20, height: 110 }, viewport_bbox: { x: 520, y: 648, width: 20, height: 110 } },
+      { row: 1, gap: 1, kind: 'insert', bbox: { x: 520, y: 648, width: 20, height: 94 }, viewport_bbox: { x: 520, y: 648, width: 20, height: 94 } },
+      { row: 0, gap: 1, kind: 'insert', bbox: { x: 520, y: 766, width: 20, height: 94 }, viewport_bbox: { x: 520, y: 766, width: 20, height: 94 } },
     ],
     meld_targets: [],
     visible_texts: [],
@@ -68,12 +68,6 @@ function makeTwoRowLayout(): HitLayoutSnapshot {
 }
 
 describe('table-gestures state machine, preview, and cancellation', () => {
-  it('maps visual row indices to engine HandLayout row indices', () => {
-    expect(visualRowToEngineRow(0, 1)).toBe(0);
-    expect(visualRowToEngineRow(1, 2)).toBe(0);
-    expect(visualRowToEngineRow(0, 2)).toBe(1);
-  });
-
   it('supports tap-raise, tap-discard, swipe-up discard, reorder, promote upper, split, merge, and clean cancel', () => {
     const commits: GestureCommand[] = [];
     const previews: GesturePreviewState[] = [];
@@ -151,13 +145,31 @@ describe('table-gestures state machine, preview, and cancellation', () => {
     ctrl.pointerDown({ pointerId: 10, clientX: 480, clientY: 800, buttons: 1, timeMs: 720 });
     expect(ctrl.getDiagnostics().active_pointer_owners).toEqual([]);
 
-    // 8. Two-row merge and cross-row move + exchange mode toggle.
+    // 8. Two-row merge, cross-row moves (lower->upper engine row 0, upper->lower engine row 1), and exchange mode toggle.
     ctrl.setLayout(makeTwoRowLayout());
     ctrl.pointerDown({ pointerId: 11, clientX: 600, clientY: 755, buttons: 1, timeMs: 800 });
     ctrl.pointerUp({ pointerId: 11, clientX: 600, clientY: 755, buttons: 0, timeMs: 820 });
     expect(commits.at(-1)).toEqual({
       kind: 'rearrange',
       operation: { kind: 'edit', edit: 'Merge' },
+    });
+
+    // Lower tile (handle 2, visual row 0) -> upper insert gap (visual row 1 => engine row 0).
+    ctrl.pointerDown({ pointerId: 13, clientX: 480, clientY: 800, buttons: 1, timeMs: 840 });
+    ctrl.pointerMove({ pointerId: 13, clientX: 530, clientY: 690, buttons: 1, timeMs: 850 });
+    ctrl.pointerUp({ pointerId: 13, clientX: 530, clientY: 690, buttons: 0, timeMs: 860 });
+    expect(commits.at(-1)).toEqual({
+      kind: 'rearrange',
+      operation: { kind: 'edit', edit: { Move: { tile: 2, row: 0, gap: 1 } } },
+    });
+
+    // Upper tile (handle 1, visual row 1) -> lower insert gap (visual row 0 => engine row 1).
+    ctrl.pointerDown({ pointerId: 14, clientX: 480, clientY: 690, buttons: 1, timeMs: 870 });
+    ctrl.pointerMove({ pointerId: 14, clientX: 530, clientY: 800, buttons: 1, timeMs: 880 });
+    ctrl.pointerUp({ pointerId: 14, clientX: 530, clientY: 800, buttons: 0, timeMs: 890 });
+    expect(commits.at(-1)).toEqual({
+      kind: 'rearrange',
+      operation: { kind: 'edit', edit: { Move: { tile: 1, row: 1, gap: 1 } } },
     });
 
     ctrl.setMode('exchange');

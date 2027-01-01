@@ -50,7 +50,7 @@ const IDLE_PREVIEW: GesturePreviewState = {
  * When 1 row: engine row 0 is visual row 0.
  * When 2 rows: engine row 0 is upper (visual 1), engine row 1 is lower (visual 0).
  */
-export function visualRowToEngineRow(visualRow: 0 | 1, rowCount: number): number {
+function visualRowToEngineRow(visualRow: 0 | 1, rowCount: number): number {
   if (rowCount <= 1) {
     return 0;
   }
@@ -124,10 +124,11 @@ function resolveTileRelease(
   layout: HitLayoutSnapshot,
   tablePoint: Point,
 ): ResolveUpOutcome {
-  if (mode === 'exchange') {
-    return { clearSelection: false, command: { kind: 'exchange_toggle', handle: tile.handle } };
-  }
-  if (!session.dragging) {
+  const isDragging = session.dragging || distance(session.startTable, tablePoint) >= DRAG_THRESHOLD_PX;
+  if (!isDragging) {
+    if (mode === 'exchange') {
+      return { clearSelection: false, command: { kind: 'exchange_toggle', handle: tile.handle } };
+    }
     if (selectedHandle === tile.handle) {
       return { clearSelection: true, command: { kind: 'discard', handle: tile.handle } };
     }
@@ -209,6 +210,20 @@ function buildDragPreview(
   };
 }
 
+function shouldIgnoreMove(
+  sample: PointerSample,
+  cancelledPointerIds: ReadonlySet<number>,
+  activeSession: ActiveDragSession | null,
+  layout: HitLayoutSnapshot | null,
+): boolean {
+  return (
+    cancelledPointerIds.has(sample.pointerId) ||
+    activeSession?.pointerId !== sample.pointerId ||
+    activeSession.tile === null ||
+    layout === null
+  );
+}
+
 export function createTableGestureController(
   callbacks: GestureCallbacks,
 ): TableGestureController {
@@ -227,12 +242,10 @@ export function createTableGestureController(
     cancelled_gestures_count: cancelledCount,
     active_pointer_owners: activeSession !== null ? [activeSession.pointerId] : [],
   });
-
   const setPreview = (next: GesturePreviewState): void => {
     preview = next;
     callbacks.onPreviewChange(next);
   };
-
   const resetActive = (clearSelection: boolean): void => {
     activeSession = null;
     if (clearSelection) {
@@ -241,7 +254,6 @@ export function createTableGestureController(
     setPreview({ ...IDLE_PREVIEW, selected_handle: selectedHandle });
     callbacks.onDiagnosticsChange?.(getDiagnostics());
   };
-
   const cancelActive = (clearSelection: boolean): void => {
     if (activeSession !== null) {
       cancelledPointerIds.add(activeSession.pointerId);
@@ -249,7 +261,6 @@ export function createTableGestureController(
     }
     resetActive(clearSelection);
   };
-
   const commit = (command: GestureCommand): void => {
     committedCount += 1;
     callbacks.onCommit(command);
@@ -259,6 +270,9 @@ export function createTableGestureController(
   return {
     setLayout: (nextLayout) => {
       layout = nextLayout;
+      if (nextLayout === null && activeSession !== null) {
+        cancelActive(false);
+      }
     },
     setMode: (nextMode) => {
       if (mode !== nextMode) {
@@ -273,13 +287,20 @@ export function createTableGestureController(
       }
     },
     pointerDown: (sample) => {
+      if ((sample.buttons & 1) === 0) {
+        return;
+      }
       cancelledPointerIds.delete(sample.pointerId);
       if (overlayBlocked || layout === null) {
         return;
       }
-      if (activeSession !== null && activeSession.pointerId !== sample.pointerId) {
+      if (activeSession !== null) {
+        const differentPointer = activeSession.pointerId !== sample.pointerId;
         cancelActive(false);
-        return;
+        if (differentPointer) {
+          return;
+        }
+        cancelledPointerIds.delete(sample.pointerId);
       }
       const started = startSessionAtPoint(sample, layout);
       if (started === null) {
@@ -292,12 +313,11 @@ export function createTableGestureController(
       callbacks.onDiagnosticsChange?.(getDiagnostics());
     },
     pointerMove: (sample) => {
-      if (
-        cancelledPointerIds.has(sample.pointerId) ||
-        activeSession?.pointerId !== sample.pointerId ||
-        activeSession.tile === null ||
-        layout === null
-      ) {
+      if (shouldIgnoreMove(sample, cancelledPointerIds, activeSession, layout) || activeSession?.tile === null || activeSession === null || layout === null) {
+        return;
+      }
+      if ((sample.buttons & 1) === 0) {
+        cancelActive(false);
         return;
       }
       const tablePoint = screenToTablePoint({ x: sample.clientX, y: sample.clientY }, layout.canvas_bounds);
@@ -307,22 +327,10 @@ export function createTableGestureController(
       if (!activeSession.dragging) {
         return;
       }
-      setPreview(
-        buildDragPreview(
-          mode,
-          activeSession,
-          activeSession.tile.handle,
-          selectedHandle,
-          layout,
-          tablePoint,
-        ),
-      );
+      setPreview(buildDragPreview(mode, activeSession, activeSession.tile.handle, selectedHandle, layout, tablePoint));
     },
     pointerUp: (sample) => {
-      if (cancelledPointerIds.delete(sample.pointerId)) {
-        return;
-      }
-      if (activeSession?.pointerId !== sample.pointerId || layout === null) {
+      if (cancelledPointerIds.delete(sample.pointerId) || activeSession?.pointerId !== sample.pointerId || layout === null) {
         return;
       }
       const session = activeSession;

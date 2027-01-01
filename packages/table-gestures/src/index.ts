@@ -1,4 +1,4 @@
-export { createTableGestureController, visualRowToEngineRow } from './controller.js';
+export { createTableGestureController } from './controller.js';
 export type {
   GestureCallbacks,
   GestureCommand,
