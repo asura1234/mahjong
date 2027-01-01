@@ -16,17 +16,24 @@ import test_cli as cli
 
 class CliTests(unittest.TestCase):
     def test_help_from_another_directory(self):
-        for command in [(), ("lint",), ("unit",), ("coverage",)]:
+        expected_tokens = {
+            (): ("usage: ./test", "Example", "--all", "--rust-only", "--ts-only", "--python-only", "--base", "Change-aware"),
+            ("lint",): ("usage: ./test lint", "Example", "--all", "--rust-only", "--ts-only", "--python-only", "--base", "knip", "eslint", "boundaries", "800"),
+            ("unit",): ("usage: ./test unit", "Example", "--all", "--rust-only", "--ts-only", "--python-only", "--base", "--release", "vitest"),
+            ("coverage",): ("usage: ./test coverage", "Example", "--all", "--rust-only", "--ts-only", "--python-only", "--base", "70%", "90%", "vitest.coverage.config.ts"),
+        }
+        for command, tokens in expected_tokens.items():
             with self.subTest(command=command):
                 result = subprocess.run([ROOT / "test", *command, "--help"], cwd=ROOT.parent,
                                         text=True, capture_output=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("usage: ./test", result.stdout)
-                self.assertIn("Example", result.stdout)
+                for token in tokens:
+                    self.assertIn(token, result.stdout)
 
     def test_policy_and_clippy(self):
         policy = cli.lint_policy()
         self.assertEqual(policy["max_file_lines"], 800)
+        self.assertEqual(policy["ts_max_file_lines"], 800)
         self.assertEqual(len(policy["grandfathered_file_lines"]), 16)
         cmd = cli.build_clippy_all_targets_cmd(policy)
         self.assertIn("--all-targets", cmd)
@@ -37,6 +44,7 @@ class CliTests(unittest.TestCase):
         self.assertNotIn("clippy::disallowed_types", cmd)
         coverage = cli.coverage_policy()
         self.assertEqual(coverage["rust_line_percent"], 70)
+        self.assertEqual(coverage["ts_per_file_percent"], 90)
         for name in ("/tests/a.rs", "/crates/mahjong-verify/src/lib.rs", "/build.rs",
                      "/.cargo/registry/crate/src/lib.rs", "/rustc/foo.rs"):
             self.assertRegex(name, coverage["exclude_filename_regex"])
@@ -488,3 +496,196 @@ path = "src/driver.rs"
         self.assertEqual(first[first.index("--exact") + 1:],
                          [second[i + 1] for i, arg in enumerate(second) if arg == "--skip"])
         self.assertEqual(measured.kwargs["env"]["RUSTFLAGS"], "-C instrument-coverage")
+
+
+class ChangeAwareAndTsPolicyTests(unittest.TestCase):
+    def _init_git_repo(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        repo = Path(tmp.name)
+        env = {
+            **cli.os.environ,
+            "GIT_AUTHOR_NAME": "Test",
+            "GIT_AUTHOR_EMAIL": "test@example.com",
+            "GIT_COMMITTER_NAME": "Test",
+            "GIT_COMMITTER_EMAIL": "test@example.com",
+        }
+
+        def git(*args):
+            return subprocess.run(
+                ["git", *args],
+                cwd=repo,
+                env=env,
+                check=True,
+                text=True,
+                capture_output=True,
+            )
+
+        git("init", "-b", "main")
+        (repo / "README.md").write_text("base\n")
+        (repo / "crates/a/src").mkdir(parents=True)
+        (repo / "crates/a/src/lib.rs").write_text("pub fn a() {}\n")
+        (repo / "packages/ui/src").mkdir(parents=True)
+        (repo / "packages/ui/src/index.ts").write_text("export const x = 1;\n")
+        git("add", ".")
+        git("commit", "-m", "chore: init")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        git("checkout", "-b", "feature")
+        return repo, git
+
+    def test_classify_changes_domains(self):
+        cases = [
+            ("rust_only_rs", ["crates/mahjong-core/src/lib.rs"], {"rust": True, "ts": False, "python": False}),
+            ("rust_only_cargo", ["Cargo.toml", "Cargo.lock", "clippy.toml"], {"rust": True, "ts": False, "python": False}),
+            (
+                "ts_only_sources_and_configs",
+                [
+                    "packages/ui/src/view.tsx",
+                    "apps/web/src/renderer/main.ts",
+                    "eslint.config.mjs",
+                    "eslint.boundaries.mjs",
+                    "knip.json",
+                    "tsconfig.base.json",
+                    "vitest.coverage.config.ts",
+                    "package.json",
+                    "pnpm-workspace.yaml",
+                    "pnpm-lock.yaml",
+                    "styles/table.css",
+                    "index.html",
+                ],
+                {"rust": False, "ts": True, "python": False},
+            ),
+            (
+                "python_only",
+                ["tools/test_cli.py", "skills/pr/scripts/pr_host.py", "test", "run", ".mahjong/repo.toml"],
+                {"rust": False, "ts": False, "python": True},
+            ),
+            (
+                "shared_policy_triggers_all",
+                [".mahjong/lint-policy.toml"],
+                {"rust": True, "ts": True, "python": True},
+            ),
+            (
+                "coverage_policy_triggers_all",
+                [".mahjong/coverage-policy.json"],
+                {"rust": True, "ts": True, "python": True},
+            ),
+            (
+                "mixed_rust_and_ts",
+                ["crates/a/src/lib.rs", "packages/ui-contract/src/index.ts"],
+                {"rust": True, "ts": True, "python": False},
+            ),
+            (
+                "docs_only_skips_all",
+                ["docs/engineering/infra.md"],
+                {"rust": False, "ts": False, "python": False},
+            ),
+        ]
+        for label, files, expected in cases:
+            with self.subTest(label=label):
+                classified = cli.classify_changes(files)
+                self.assertEqual({k: bool(v) for k, v in classified.items()}, expected)
+
+    def test_detect_changed_files_handles_committed_staged_unstaged_untracked_and_deleted(self):
+        repo, git = self._init_git_repo()
+        # Committed TS change
+        (repo / "packages/ui/src/view.ts").write_text("export const v = 2;\n")
+        git("add", "packages/ui/src/view.ts")
+        git("commit", "-m", "feat: add view")
+        # Staged Python change
+        (repo / "tools").mkdir(exist_ok=True)
+        (repo / "tools/helper.py").write_text("X = 1\n")
+        git("add", "tools/helper.py")
+        # Unstaged deletion of Rust file
+        (repo / "crates/a/src/lib.rs").unlink()
+        # Untracked TS file
+        (repo / "packages/ui/src/extra.tsx").write_text("export const e = 3;\n")
+        # Ignored file should NOT appear
+        (repo / ".gitignore").write_text("ignored.rs\n")
+        (repo / "ignored.rs").write_text("fn ignored() {}\n")
+
+        files, _note = cli.detect_changed_files(root=repo, base_ref="origin/main")
+        self.assertIsNotNone(files)
+        self.assertIn("packages/ui/src/view.ts", files)
+        self.assertIn("tools/helper.py", files)
+        self.assertIn("crates/a/src/lib.rs", files)
+        self.assertIn("packages/ui/src/extra.tsx", files)
+        self.assertNotIn("ignored.rs", files)
+
+    def test_select_domains_skips_rust_on_ts_and_python_only_changes(self):
+        repo, git = self._init_git_repo()
+        (repo / "packages/ui/src/index.ts").write_text("export const x = 2;\n")
+        (repo / "tools").mkdir(exist_ok=True)
+        (repo / "tools/check.py").write_text("X = 1\n")
+        git("add", "packages/ui/src/index.ts", "tools/check.py")
+        git("commit", "-m", "infra: update ts and python")
+
+        args = argparse.Namespace(all=False, rust_only=False, ts_only=False, python_only=False, base="origin/main")
+        selected, reasons, _note = cli.select_domains(args, root=repo)
+        self.assertEqual(selected, {"rust": False, "ts": True, "python": True})
+        self.assertIn("no Rust inputs changed", reasons["rust"])
+
+    def test_select_domains_falls_back_to_all_when_base_missing(self):
+        repo, _git = self._init_git_repo()
+        args = argparse.Namespace(all=False, rust_only=False, ts_only=False, python_only=False, base="origin/does-not-exist")
+        selected, reasons, note = cli.select_domains(args, root=repo)
+        self.assertEqual(selected, {"rust": True, "ts": True, "python": True})
+        self.assertIn("unavailable", note)
+        self.assertIn("falling back", reasons["rust"])
+
+    def test_select_domains_cli_overrides_across_all_subcommands(self):
+        parser = cli.build_parser()
+        for subcommand in ("lint", "unit", "coverage"):
+            for flag, expected in (
+                ("--all", {"rust": True, "ts": True, "python": True}),
+                ("--rust-only", {"rust": True, "ts": False, "python": False}),
+                ("--ts-only", {"rust": False, "ts": True, "python": False}),
+                ("--python-only", {"rust": False, "ts": False, "python": True}),
+            ):
+                with self.subTest(subcommand=subcommand, flag=flag):
+                    parsed = parser.parse_args([subcommand, flag])
+                    selected, _reasons, _note = cli.select_domains(parsed)
+                    self.assertEqual(selected, expected)
+            with self.subTest(subcommand=subcommand, flag="--base"):
+                parsed = parser.parse_args([subcommand, "--base", "HEAD~2"])
+                self.assertEqual(parsed.base, "HEAD~2")
+
+    def test_ts_file_length_limit_and_test_exemptions(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+
+        def write(rel, lines):
+            path = root / rel
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("export const x = 1;\n" * lines)
+
+        write("packages/ui/src/ok.ts", 800)
+        write("packages/ui/src/ok.test.ts", 900)
+        write("packages/ui/src/ok.spec.tsx", 900)
+        write("packages/ui/src/__tests__/helper.ts", 900)
+        write("packages/ui/src/fixtures/data.ts", 900)
+        write("apps/web/src/types.d.ts", 900)
+        cli.check_ts_file_lengths(root, {"ts_max_file_lines": 800})
+
+        write("apps/web/src/renderer/huge.tsx", 801)
+        with self.assertRaisesRegex(ValueError, "apps/web/src/renderer/huge.tsx: 801 lines exceeds limit of 800"):
+            cli.check_ts_file_lengths(root, {"ts_max_file_lines": 800})
+
+    @patch("test_cli.lint_python")
+    @patch("test_cli.lint_ts")
+    @patch("test_cli.lint_rust")
+    def test_lint_dispatch_skips_rust_when_ts_only(self, lint_rust, lint_ts, lint_python):
+        args = argparse.Namespace(all=False, rust_only=False, ts_only=True, python_only=False, base="origin/main")
+        cli.lint(args)
+        lint_rust.assert_not_called()
+        lint_ts.assert_called_once()
+        lint_python.assert_not_called()
+
+    @patch("test_cli.coverage_ts")
+    @patch("test_cli.coverage_rust")
+    def test_coverage_dispatch_skips_rust_when_ts_only(self, coverage_rust, coverage_ts):
+        args = argparse.Namespace(all=False, rust_only=False, ts_only=True, python_only=False, base="origin/main")
+        cli.coverage(args)
+        coverage_rust.assert_not_called()
+        coverage_ts.assert_called_once()
