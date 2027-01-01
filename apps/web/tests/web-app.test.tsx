@@ -142,13 +142,16 @@ describe('apps/web host bindings, boot hook, AppRoot, and mountWebApp', () => {
         }
       },
     };
+    const getDirectory = vi.fn(() => Promise.resolve(fakeDir));
     Object.defineProperty(navigator, 'storage', {
       configurable: true,
-      value: { getDirectory: vi.fn(() => Promise.resolve(fakeDir)) },
+      value: { getDirectory },
     });
     window.history.replaceState({}, '', '/');
     const bundle2 = createWebHostBindings();
     expect(await bundle2.host.storage.listGames()).toEqual([]);
+    expect(getDirectory).toHaveBeenCalledTimes(1);
+    expect(fakeDir.getDirectoryHandle).toHaveBeenCalledWith('mahjong-games', { create: true });
 
     Object.defineProperty(navigator, 'storage', {
       configurable: true,
@@ -226,8 +229,37 @@ describe('apps/web host bindings, boot hook, AppRoot, and mountWebApp', () => {
     // Send a live message after attach (loadFixture triggers logger.info -> __mahjong_log__).
     scope.emit({ id: 2, method: 'loadFixture', payload: { fixture_id: 'manual-sorting' } });
     await new Promise((r) => setTimeout(r, 20));
-    expect(scope.posted.some((m) => m !== null && typeof m === 'object' && 'id' in m && m.id === 1)).toBe(true);
+    expect(
+      scope.posted.some(
+        (m) => m !== null && typeof m === 'object' && 'id' in m && m.id === 1 && 'ok' in m && m.ok === true,
+      ),
+    ).toBe(true);
+    expect(
+      scope.posted.some(
+        (m) => m !== null && typeof m === 'object' && 'id' in m && m.id === 2 && 'ok' in m && m.ok === true,
+      ),
+    ).toBe(true);
     expect(scope.posted.some((m) => m !== null && typeof m === 'object' && '__mahjong_log__' in m)).toBe(true);
     detach();
+    expect(scope.listeners.size).toBe(0);
+    const postedBefore = scope.posted.length;
+    scope.emit({ id: 3, method: 'engineVersion', payload: undefined });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(scope.posted.length).toBe(postedBefore);
+
+    // Non-Error rejection and non-RPC queued payloads are handled cleanly during boot failure.
+    const failingScope = new FakeWorker();
+    let rejectNonError: ((reason: unknown) => void) | null = null;
+    const failBoot = bootEngineWorker(
+      failingScope,
+      () =>
+        new Promise((_, reject) => {
+          rejectNonError = reject;
+        }),
+    );
+    failingScope.emit('non-rpc-backlog');
+    (rejectNonError as ((reason: unknown) => void) | null)?.('raw boot failure');
+    await expect(failBoot).rejects.toBe('raw boot failure');
+    expect(failingScope.listeners.size).toBe(0);
   });
 });

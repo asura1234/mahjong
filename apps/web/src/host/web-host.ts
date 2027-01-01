@@ -50,9 +50,10 @@ export function createWebHostBindings(): WebHostBundle {
   const clock = createBrowserClock();
   const idGen = createBrowserIdGen();
   const params = new URLSearchParams(window.location.search);
-  const sessionId = params.get('sessionId') ?? idGen.nextId('web-session');
-  const fixtureParam = params.get('fixture');
-  const seedParam = params.get('seed');
+  const rawSessionId = params.get('sessionId')?.trim() ?? '';
+  const sessionId = rawSessionId.length > 0 ? rawSessionId : idGen.nextId('web-session');
+  const fixtureParam = params.get('fixture')?.trim() ?? '';
+  const seedParam = params.get('seed')?.trim() ?? '';
 
   const records: LogRecord[] = [];
   window.__MAHJONG_LOGS__ = records;
@@ -78,7 +79,10 @@ export function createWebHostBindings(): WebHostBundle {
   });
   worker.addEventListener('message', (event: MessageEvent<unknown>) => {
     if (isLogEnvelope(event.data)) {
-      logAdapter.emit(event.data.__mahjong_log__);
+      logAdapter.emit({
+        ...event.data.__mahjong_log__,
+        sessionId,
+      });
     }
   });
 
@@ -98,7 +102,10 @@ export function createWebHostBindings(): WebHostBundle {
     return (await navStorage.getDirectory()) as unknown as OpfsDirectoryHandleLike;
   }, logger);
 
-  const parsedSeed = seedParam !== null ? Number(seedParam) : undefined;
+  const parsedSeed =
+    /^\d+$/.test(seedParam) && Number.isSafeInteger(Number(seedParam))
+      ? Number(seedParam)
+      : undefined;
   const host: MahjongHostBindings = {
     platform: 'web',
     sessionId,
@@ -108,10 +115,8 @@ export function createWebHostBindings(): WebHostBundle {
     idGen,
     logger,
     logAdapter,
-    ...(fixtureParam !== null && fixtureParam.length > 0
-      ? { initialFixtureId: fixtureParam as FixtureId }
-      : {}),
-    ...(parsedSeed !== undefined && Number.isFinite(parsedSeed) ? { initialSeed: parsedSeed } : {}),
+    ...(fixtureParam.length > 0 ? { initialFixtureId: fixtureParam as FixtureId } : {}),
+    ...(parsedSeed !== undefined ? { initialSeed: parsedSeed } : {}),
   };
 
   return {
