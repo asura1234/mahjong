@@ -5,9 +5,9 @@ use mahjong_bots::{Bot, DrawDiscardBot, TreeSearchBot};
 use mahjong_core::{Game, SeatAccess};
 use mahjong_runner::Controller;
 use mahjong_types::{
-    Action, Command, DecisionKey, EngineError, EventKind, GameConfig, GameId, GameStatus, HandId,
-    LayoutEdit, NativeScore, ObligationId, Phase, ReplayPoint, Ruling, SeatCursor, SeatId, SeatMap,
-    ShuffleSeed, SortPlan, StartingSeat,
+    Action, BlockReason, BranchId, Command, DecisionKey, EngineError, EventKind, GameConfig,
+    GameId, GameStatus, HandId, LayoutEdit, NativeScore, ObligationId, Phase, ReplayPoint, Ruling,
+    SeatCursor, SeatId, SeatMap, ShuffleSeed, SortPlan, StartingSeat, WindowId,
 };
 
 use crate::catalog::resolve_preset;
@@ -18,7 +18,8 @@ use crate::history::{
 };
 use crate::projection::{
     action_kind_label, build_controllers, build_god_view_response, compute_drawn_slot,
-    infer_human_seat, lookup_preset_name, plan_rearrange_edits,
+    infer_human_seat, lookup_preset_name, normalize_action, plan_rearrange_edits,
+    simulate_rearrange_edits,
 };
 use crate::wire::{
     BotProfile, BotStepRecord, ExpireHumanRequest, ExportReplayResponse, GodViewResponse,
@@ -42,6 +43,7 @@ pub struct MahjongSession {
     event_cursor: Option<SeatCursor>,
     practice_god_view_used: bool,
     undo_points: Vec<UndoPointSummary>,
+    current_undo_window: Option<(HandId, BranchId, WindowId)>,
 }
 
 impl MahjongSession {
@@ -143,6 +145,7 @@ impl MahjongSession {
             event_cursor: None,
             practice_god_view_used,
             undo_points,
+            current_undo_window: None,
         };
         session.record_current_human_boundary()?;
         Ok(session)
@@ -206,13 +209,18 @@ impl MahjongSession {
             GameStatus::Finished(res) => Some(res.clone()),
             GameStatus::Waiting(_) => None,
         };
-        let settlement = snapshot.events.iter().rev().find_map(|ev| {
-            if let EventKind::HandSettled(settled) = &ev.kind {
-                Some(settled.clone())
-            } else {
+        let settlement = if matches!(status, GameStatus::Finished(_)) {
+            snapshot.events.iter().rev().find_map(|ev| {
+                if ev.branch == snapshot.branch {
+                    if let EventKind::HandSettled(settled) = &ev.kind {
+                        return Some(settled.clone());
+                    }
+                }
                 None
-            }
-        });
+            })
+        } else {
+            None
+        };
         let layout_revision = snapshot
             .seat_states
             .get(self.human_seat.index())
@@ -251,7 +259,8 @@ impl MahjongSession {
         })
     }
 
-    /// Return the explicit developer-only God View exposing all concealed hands and remaining wall.
+    /// Return the explicit developer-only God View exposing all concealed hands and remaining wall
+    /// count (keeping unrevealed wall order hidden).
     ///
     /// Permanently marks `practice_god_view_used = true` on a live game while leaving RNG,
     /// legal actions, seat observations, and bot decisions untouched.
@@ -298,7 +307,8 @@ impl MahjongSession {
     pub fn classify_action(&self, action: &Action) -> Result<Ruling, BindingError> {
         let key = self.current_human_key()?;
         let human_access = self.human_access()?;
-        Ok(self.game.classify(human_access, &key, action)?)
+        let normalized = normalize_action(action);
+        Ok(self.game.classify(human_access, &key, &normalized)?)
     }
 
     /// Submit a human gameplay action (`discard`, `碰`, `杠`, `吃`, `胡`, `过`, `换三张`, `定缺`).
@@ -315,12 +325,7 @@ impl MahjongSession {
             .access
             .get(self.human_seat)
             .ok_or(BindingError::Engine(EngineError::AccessDenied))?;
-        let normalized_action = if let Action::Exchange(mut handles) = request.action {
-            handles.sort();
-            Action::Exchange(handles)
-        } else {
-            request.action
-        };
+        let normalized_action = normalize_action(&request.action);
         let _transition = self.game.submit(
             human_access,
             Command::Attempt {
@@ -358,6 +363,8 @@ impl MahjongSession {
         if edits.is_empty() {
             return Err(BindingError::Engine(EngineError::InvalidArgument));
         }
+
+        self.prevalidate_rearrange_edits(&view, &edits)?;
 
         for edit in edits {
             self.apply_single_layout_edit(edit)?;
@@ -431,6 +438,7 @@ impl MahjongSession {
         self.access = self.game.bind_seats();
         self.event_cursor = None;
         self.undo_points = reconstruct_undo_points(&self.game, self.human_seat)?;
+        self.current_undo_window = None;
         self.record_current_human_boundary()?;
 
         let visible_delta = self.visible_since(true)?;
@@ -476,6 +484,37 @@ impl MahjongSession {
             .get(self.human_seat.index())
             .map(|seat| seat.layout_revision)
             .ok_or(BindingError::Engine(EngineError::UnknownSeat))
+    }
+
+    fn prevalidate_rearrange_edits(
+        &self,
+        view: &mahjong_types::SeatView,
+        edits: &[LayoutEdit],
+    ) -> Result<(), BindingError> {
+        simulate_rearrange_edits(&view.layout, edits)?;
+        let snapshot = self.game.snapshot();
+        let on_own_discard_turn =
+            snapshot.phase == Phase::Discard && snapshot.turn == Some(self.human_seat);
+        if on_own_discard_turn {
+            if let Some(rem) = view.own.arrange_edits_remaining {
+                if edits.len() > usize::from(rem) {
+                    return Err(BindingError::Engine(EngineError::Impossible(
+                        BlockReason::WrongPhase,
+                    )));
+                }
+            }
+            let key = self.current_human_key()?;
+            let first = *edits
+                .first()
+                .ok_or(BindingError::Engine(EngineError::InvalidArgument))?;
+            if let Ruling::Impossible(reason) =
+                self.game
+                    .classify(self.human_access()?, &key, &Action::Arrange(first))?
+            {
+                return Err(BindingError::Engine(EngineError::Impossible(reason)));
+            }
+        }
+        Ok(())
     }
 
     fn apply_single_layout_edit(&mut self, edit: LayoutEdit) -> Result<(), BindingError> {
@@ -651,13 +690,20 @@ impl MahjongSession {
     fn record_current_human_boundary(&mut self) -> Result<(), BindingError> {
         let status = self.game.status();
         let GameStatus::Waiting(keys) = &status else {
+            self.current_undo_window = None;
             return Ok(());
         };
         let Some(human_key) = keys.iter().find(|k| k.seat == self.human_seat) else {
+            self.current_undo_window = None;
             return Ok(());
         };
+        let window_key = (human_key.hand, human_key.branch, human_key.window);
+        if self.current_undo_window == Some(window_key) {
+            return Ok(());
+        }
         let point = clean_boundary_point(&self.game)?;
         if self.undo_points.iter().any(|entry| entry.point == point) {
+            self.current_undo_window = Some(window_key);
             return Ok(());
         }
         let decision = self
@@ -674,6 +720,7 @@ impl MahjongSession {
             phase,
             step_index,
         });
+        self.current_undo_window = Some(window_key);
         Ok(())
     }
 
@@ -688,10 +735,24 @@ impl MahjongSession {
             ));
         }
         let current_boundary = clean_boundary_point(&self.game)?;
+        let active_window = match self.game.status() {
+            GameStatus::Waiting(keys) => keys
+                .into_iter()
+                .find(|k| k.seat == self.human_seat)
+                .map(|k| (k.hand, k.branch, k.window)),
+            GameStatus::Finished(_) => None,
+        };
+        let exclude_last_window =
+            active_window.is_some() && active_window == self.current_undo_window;
+        let last_idx = self.undo_points.len().checked_sub(1);
         let eligible: Vec<&UndoPointSummary> = self
             .undo_points
             .iter()
-            .filter(|entry| entry.point != current_boundary)
+            .enumerate()
+            .filter(|(idx, entry)| {
+                entry.point != current_boundary && !(exclude_last_window && Some(*idx) == last_idx)
+            })
+            .map(|(_, entry)| entry)
             .collect();
         if eligible.len() < steps {
             return Err(BindingError::NothingToUndo);

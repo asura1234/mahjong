@@ -89,7 +89,7 @@ impl BindingError {
     }
 
     /// Serialize this error into a UTF-8 JSON object for cross-boundary rejection.
-    pub fn to_wire_json(&self) -> String {
+    pub(crate) fn to_wire_json(&self) -> String {
         serde_json::to_string(&self.to_wire()).unwrap_or_else(|_err| {
             r#"{"code":"serialization_failed","message":"failed to encode wire error"}"#.to_owned()
         })

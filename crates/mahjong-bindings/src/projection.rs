@@ -145,7 +145,13 @@ pub(crate) fn plan_rearrange_edits(
                 Ok(edits)
             } else if rows.len() == 2 {
                 let row0_len = rows.first().map_or(0, Vec::len);
-                let default_gap = u8::try_from(row0_len)
+                let in_row0 = rows.first().is_some_and(|r| r.contains(tile));
+                let default_len = if in_row0 {
+                    row0_len.saturating_sub(1)
+                } else {
+                    row0_len
+                };
+                let default_gap = u8::try_from(default_len)
                     .map_err(|_err| BindingError::Engine(EngineError::InvalidArgument))?;
                 let target_gap = gap.unwrap_or(default_gap);
                 Ok(vec![LayoutEdit::Move {
@@ -158,6 +164,28 @@ pub(crate) fn plan_rearrange_edits(
             }
         }
     }
+}
+
+pub(crate) fn normalize_action(action: &Action) -> Action {
+    if let Action::Exchange(mut handles) = *action {
+        handles.sort();
+        Action::Exchange(handles)
+    } else {
+        action.clone()
+    }
+}
+
+pub(crate) fn simulate_rearrange_edits(
+    layout: &HandLayout,
+    edits: &[LayoutEdit],
+) -> Result<(), BindingError> {
+    let mut simulated = layout.clone();
+    for &edit in edits {
+        simulated = simulated
+            .apply(edit)
+            .ok_or(BindingError::Engine(EngineError::InvalidArgument))?;
+    }
+    Ok(())
 }
 
 pub(crate) fn action_kind_label(action: &Action) -> &'static str {

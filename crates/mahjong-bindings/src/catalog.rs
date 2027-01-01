@@ -91,7 +91,7 @@ pub fn preset_summary(preset_id: &str) -> Result<PresetCatalogEntry, BindingErro
 }
 
 /// Resolve a built-in preset by ID with optional bounded [`RuleChange`] overrides.
-pub fn resolve_preset(
+pub(crate) fn resolve_preset(
     preset_id: &str,
     changes: &[RuleChange],
 ) -> Result<(Ruleset, ResolvedRuleset), BindingError> {

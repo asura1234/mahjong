@@ -4,8 +4,8 @@ use std::io::Cursor;
 
 use mahjong_core::{Game, ReplayJsonl};
 use mahjong_types::{
-    ArchiveCatalog, BranchId, BranchMeta, Event, EventKind, FullRecord, GameId, GameStatus, Phase,
-    RecordRef, ReplayPoint, SavedPosition, SeatId,
+    Action, ArchiveCatalog, BranchId, BranchMeta, ClaimSource, Event, EventKind, FullRecord,
+    GameId, GameStatus, Phase, RecordRef, ReplayPoint, SavedPosition, SeatId,
 };
 
 use crate::error::BindingError;
@@ -215,7 +215,14 @@ pub(crate) fn reconstruct_undo_points(
         {
             continue;
         }
-        let phase = infer_phase_from_event(&event.kind);
+        let trigger = preceding_trigger_event(&active_events, boundary_idx);
+        let phase = if let EventKind::Attempted(action) = &event.kind {
+            infer_decision_phase(trigger, Some(action))
+        } else if matches!(event.kind, EventKind::Expired(_)) {
+            infer_decision_phase(trigger, None)
+        } else {
+            continue;
+        };
         points.push(UndoPointSummary {
             point,
             phase,
@@ -270,47 +277,62 @@ fn active_lineage_events(record: &FullRecord) -> Result<Vec<&Event>, BindingErro
     Ok(lineage)
 }
 
-fn infer_phase_from_event(kind: &EventKind) -> SessionPhase {
-    match kind {
-        EventKind::Attempted(action) => match action {
-            mahjong_types::Action::Exchange(_) => SessionPhase::Exchange,
-            mahjong_types::Action::ChooseMissingSuit(_) => SessionPhase::MissingSuit,
-            mahjong_types::Action::OpeningWin => SessionPhase::OpeningBonus,
-            mahjong_types::Action::Draw => SessionPhase::Draw,
-            mahjong_types::Action::Pass
-            | mahjong_types::Action::Chi(_)
-            | mahjong_types::Action::Pong(_) => SessionPhase::Response,
-            mahjong_types::Action::Discard(_)
-            | mahjong_types::Action::Riichi(_)
-            | mahjong_types::Action::Kong(_)
-            | mahjong_types::Action::Win
-            | mahjong_types::Action::FlowerWin
-            | mahjong_types::Action::ExposeFlower(_)
-            | mahjong_types::Action::ExtractBonus(_)
-            | mahjong_types::Action::ChooseKongReplacement(_)
-            | mahjong_types::Action::WinKongCandidate(_)
-            | mahjong_types::Action::Declare(_)
-            | mahjong_types::Action::Arrange(_)
-            | mahjong_types::Action::EndTurn => SessionPhase::Discard,
-        },
-        EventKind::Expired(_) => SessionPhase::Discard,
-        EventKind::HandStarted(_)
-        | EventKind::BranchStarted(_)
-        | EventKind::Violation(_)
-        | EventKind::Arranged { .. }
-        | EventKind::KongCompleted(_)
-        | EventKind::KongCandidates { .. }
-        | EventKind::FlowerExposed(_)
-        | EventKind::PostWinFlipped(_)
-        | EventKind::Drawn(_)
-        | EventKind::Discarded(_)
-        | EventKind::ClaimOpened(_)
-        | EventKind::ClaimsResolved(_)
-        | EventKind::Melded(_)
-        | EventKind::Won { .. }
-        | EventKind::Paid(_)
-        | EventKind::HandSettled(_)
-        | EventKind::GameEnded(_) => SessionPhase::Discard,
+fn preceding_trigger_event<'a>(
+    active_events: &[&'a Event],
+    boundary_idx: usize,
+) -> Option<&'a EventKind> {
+    let mut cursor = boundary_idx;
+    while cursor > 0 {
+        cursor -= 1;
+        let kind = &active_events[cursor].kind;
+        if !matches!(
+            kind,
+            EventKind::Arranged { .. } | EventKind::BranchStarted(_)
+        ) {
+            return Some(kind);
+        }
+    }
+    None
+}
+
+fn infer_decision_phase(trigger: Option<&EventKind>, attempted: Option<&Action>) -> SessionPhase {
+    if let Some(EventKind::ClaimOpened(offer)) = trigger {
+        return match offer.source {
+            ClaimSource::AddedKong | ClaimSource::ConcealedKong => SessionPhase::RobKong,
+            ClaimSource::Discard | ClaimSource::Declaration(_) => SessionPhase::Response,
+        };
+    }
+    match attempted {
+        Some(Action::Exchange(_)) => SessionPhase::Exchange,
+        Some(Action::ChooseMissingSuit(_)) => SessionPhase::MissingSuit,
+        Some(Action::OpeningWin) => SessionPhase::OpeningBonus,
+        Some(Action::Pass | Action::ExposeFlower(_))
+            if matches!(
+                trigger,
+                Some(EventKind::HandStarted(_) | EventKind::FlowerExposed(_))
+            ) =>
+        {
+            SessionPhase::OpeningBonus
+        }
+        Some(Action::Draw) => SessionPhase::Draw,
+        Some(
+            Action::ExposeFlower(_)
+            | Action::ExtractBonus(_)
+            | Action::Discard(_)
+            | Action::Chi(_)
+            | Action::Pong(_)
+            | Action::Kong(_)
+            | Action::ChooseKongReplacement(_)
+            | Action::WinKongCandidate(_)
+            | Action::Win
+            | Action::FlowerWin
+            | Action::Pass
+            | Action::Riichi(_)
+            | Action::Declare(_)
+            | Action::Arrange(_)
+            | Action::EndTurn,
+        )
+        | None => SessionPhase::Discard,
     }
 }
 

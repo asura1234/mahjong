@@ -287,7 +287,7 @@ pub struct ExpireHumanRequest {
 /// Request to advance one or more pending bot decisions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StepBotsRequest {
-    /// Maximum number of bot decisions to execute (`None` runs until next human decision or end).
+    /// Maximum number of bot decisions to execute (both `None` and `Some(n)` are capped at `512`).
     #[serde(default)]
     pub max_steps: Option<u32>,
     /// If true, also auto-submits the forced `Action::Draw` when the human's `Phase::Draw` arrives.

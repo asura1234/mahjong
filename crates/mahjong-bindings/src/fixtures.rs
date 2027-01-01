@@ -48,7 +48,7 @@ pub fn list_fixtures() -> Vec<FixtureSummary> {
         FixtureSummary {
             id: "own-turn-violations".to_owned(),
             default_preset_id: DEFAULT_PRESET_ID.to_owned(),
-            description: "Own discard turn with missing-suit tiles present so false 碰/杠/胡 and missing-suit violations are punishable".to_owned(),
+            description: "Own discard turn with missing-suit tiles present so false 碰/杠/胡 are punishable and non-missing-suit discards are blocked by 定缺".to_owned(),
         },
         FixtureSummary {
             id: "sichuan-multi-win-settlement".to_owned(),
@@ -118,7 +118,7 @@ fn start_sichuan_session(
     })
 }
 
-fn advance_past_sichuan_setup(session: &mut MahjongSession) -> Result<(), BindingError> {
+fn advance_past_opening_setup(session: &mut MahjongSession) -> Result<(), BindingError> {
     for _ in 0..8 {
         let view = session.seat_view()?;
         if view.phase == SessionPhase::Discard && view.human_decision.is_some() {
@@ -148,13 +148,13 @@ fn advance_past_sichuan_setup(session: &mut MahjongSession) -> Result<(), Bindin
 
 fn fixture_manual_sorting(seed: u64) -> Result<MahjongSession, BindingError> {
     let mut session = start_sichuan_session(seed, SortPlan::Manual, "manual-sorting")?;
-    advance_past_sichuan_setup(&mut session)?;
+    advance_past_opening_setup(&mut session)?;
     Ok(session)
 }
 
 fn fixture_two_row_hand(seed: u64) -> Result<MahjongSession, BindingError> {
     let mut session = start_sichuan_session(seed, SortPlan::Manual, "two-row-hand")?;
-    advance_past_sichuan_setup(&mut session)?;
+    advance_past_opening_setup(&mut session)?;
     let view = session.seat_view()?;
     let split_tile = view
         .seat_view
@@ -214,7 +214,7 @@ fn fixture_own_turn_violations(seed: u64) -> Result<MahjongSession, BindingError
 
 fn fixture_undo_and_branching(seed: u64) -> Result<MahjongSession, BindingError> {
     let mut session = start_sichuan_session(seed, SortPlan::Automatic, "undo-and-branching")?;
-    advance_past_sichuan_setup(&mut session)?;
+    advance_past_opening_setup(&mut session)?;
     let mut discards_done = 0u8;
     for _ in 0..40 {
         let view = session.seat_view()?;
@@ -264,7 +264,7 @@ fn fixture_undo_and_branching(seed: u64) -> Result<MahjongSession, BindingError>
 
 fn fixture_saved_games_resume(seed: u64) -> Result<MahjongSession, BindingError> {
     let mut session = start_sichuan_session(seed, SortPlan::Automatic, "saved-games-resume")?;
-    advance_past_sichuan_setup(&mut session)?;
+    advance_past_opening_setup(&mut session)?;
     let view = session.seat_view()?;
     if let Some(decision) = view.human_decision {
         let discard = decision
@@ -332,12 +332,12 @@ fn fixture_multi_ruleset_smoke(preset_id: &str, seed: u64) -> Result<MahjongSess
         rule_changes: Vec::new(),
         starting_score: Some(NativeScore::ZERO),
     })?;
-    advance_past_sichuan_setup(&mut session)?;
+    advance_past_opening_setup(&mut session)?;
     Ok(session)
 }
 
 fn fixture_god_view_isolation(seed: u64) -> Result<MahjongSession, BindingError> {
     let mut session = start_sichuan_session(seed, SortPlan::Automatic, "god-view-isolation")?;
-    advance_past_sichuan_setup(&mut session)?;
+    advance_past_opening_setup(&mut session)?;
     Ok(session)
 }

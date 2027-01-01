@@ -1,13 +1,12 @@
 //! Fixed-wall deterministic QA fixtures (`response-window-legal-peng`,
 //! `response-window-no-legal-call`, and `sichuan-multi-win-settlement`).
 
-use mahjong_core::Game;
+use mahjong_core::{wall::Wall, Game};
 use mahjong_rules_core::expand_inventory;
 use mahjong_types::{
     Action, Command, DiceRoll, DrawWalkDirection, EngineError, GameConfig, GameId, GameStatus,
-    NativeScore, Phase, PhysicalTileId, ResolvedRuleset, SeatCountRule, SeatId, SeatMap,
-    ShuffleSeed, SortPlan, StackReadOrder, StackSkipRule, StartingSeat, Suit, TileKind,
-    WallBreakPolicy, WallProcedure,
+    NativeScore, Phase, PhysicalTileId, ResolvedRuleset, SeatId, SeatMap, ShuffleSeed, SortPlan,
+    StackReadOrder, StartingSeat, Suit, TileKind, WallProcedure,
 };
 
 use crate::catalog::{resolve_preset, DEFAULT_PRESET_ID};
@@ -16,7 +15,7 @@ use crate::session::MahjongSession;
 use crate::wire::BotProfile;
 
 pub(crate) fn fixture_response_window_legal_peng() -> Result<MahjongSession, BindingError> {
-    let (_preset, resolved) = resolve_preset(DEFAULT_PRESET_ID, &[])?;
+    let (preset, resolved) = resolve_preset(DEFAULT_PRESET_ID, &[])?;
     let w = |r: u8| TileKind::suited(Suit::Wan, r);
     let p = |r: u8| TileKind::suited(Suit::Tong, r);
 
@@ -98,7 +97,7 @@ pub(crate) fn fixture_response_window_legal_peng() -> Result<MahjongSession, Bin
 
     MahjongSession::from_live_game(
         game,
-        "四川血战到底".to_owned(),
+        preset.name,
         SeatId::EAST,
         BotProfile::BeginnerTreeSearch,
         false,
@@ -106,7 +105,7 @@ pub(crate) fn fixture_response_window_legal_peng() -> Result<MahjongSession, Bin
 }
 
 pub(crate) fn fixture_response_window_no_legal_call() -> Result<MahjongSession, BindingError> {
-    let (_preset, resolved) = resolve_preset(DEFAULT_PRESET_ID, &[])?;
+    let (preset, resolved) = resolve_preset(DEFAULT_PRESET_ID, &[])?;
     let w = |r: u8| TileKind::suited(Suit::Wan, r);
     let p = |r: u8| TileKind::suited(Suit::Tong, r);
 
@@ -187,7 +186,7 @@ pub(crate) fn fixture_response_window_no_legal_call() -> Result<MahjongSession, 
 
     MahjongSession::from_live_game(
         game,
-        "四川血战到底".to_owned(),
+        preset.name,
         SeatId::EAST,
         BotProfile::BeginnerTreeSearch,
         false,
@@ -195,7 +194,7 @@ pub(crate) fn fixture_response_window_no_legal_call() -> Result<MahjongSession, 
 }
 
 pub(crate) fn fixture_sichuan_multi_win_settlement() -> Result<MahjongSession, BindingError> {
-    let (_preset, resolved) = resolve_preset(DEFAULT_PRESET_ID, &[])?;
+    let (preset, resolved) = resolve_preset(DEFAULT_PRESET_ID, &[])?;
     let w = |r: u8| TileKind::suited(Suit::Wan, r);
     let p = |r: u8| TileKind::suited(Suit::Tong, r);
     let s = |r: u8| TileKind::suited(Suit::Tiao, r);
@@ -292,7 +291,7 @@ pub(crate) fn fixture_sichuan_multi_win_settlement() -> Result<MahjongSession, B
 
     MahjongSession::from_live_game(
         game,
-        "四川血战到底".to_owned(),
+        preset.name,
         SeatId::EAST,
         BotProfile::BeginnerTreeSearch,
         false,
@@ -386,7 +385,14 @@ fn ring_from_draw_order(
     draw_order: &[(PhysicalTileId, TileKind)],
 ) -> Result<Vec<(PhysicalTileId, TileKind)>, BindingError> {
     let total_stacks = draw_order.len() / 2;
-    let start_stack = compute_start_stack(procedure, dealer, dice, total_stacks)?;
+    let start_stack = Wall::build_with_fixed_dice(
+        procedure.clone(),
+        draw_order.to_vec(),
+        dealer,
+        dice.to_vec(),
+    )?
+    .break_index()
+        / 2;
     let mut ring = vec![(PhysicalTileId(0), TileKind::suited(Suit::Wan, 1)); draw_order.len()];
 
     for step in 0..total_stacks {
@@ -410,61 +416,6 @@ fn ring_from_draw_order(
         }
     }
     Ok(ring)
-}
-
-fn compute_start_stack(
-    procedure: &WallProcedure,
-    dealer: SeatId,
-    dice: &[DiceRoll],
-    total_stacks: usize,
-) -> Result<usize, BindingError> {
-    let seat_count = procedure.seat_stacks.len();
-    let roll = dice
-        .first()
-        .ok_or_else(|| BindingError::InvalidConfig("missing dice roll".to_owned()))?;
-    let sum = usize::from(roll.sum());
-    let min_die = usize::from(roll.dice().iter().copied().min().unwrap_or(1));
-    let max_die = usize::from(roll.dice().iter().copied().max().unwrap_or(1));
-    let (target_seat, skip_stacks) = match procedure.dice.break_policy {
-        WallBreakPolicy::SequentialFromIndex => return Ok(0),
-        WallBreakPolicy::FixedBreak {
-            seat_offset,
-            skip_stacks,
-        } => (
-            (dealer.index() + usize::from(seat_offset)) % seat_count,
-            usize::from(skip_stacks),
-        ),
-        WallBreakPolicy::StandardDiceSum {
-            seat_count_rule,
-            skip_rule,
-        } => {
-            let offset = sum.saturating_sub(1) % seat_count;
-            let target = match seat_count_rule {
-                SeatCountRule::FromDealerCounterClockwise => (dealer.index() + offset) % seat_count,
-                SeatCountRule::FromDealerClockwise => {
-                    (dealer.index() + seat_count - offset) % seat_count
-                }
-                SeatCountRule::FixedSeatOffset(fixed) => {
-                    (dealer.index() + usize::from(fixed)) % seat_count
-                }
-            };
-            let skip = match skip_rule {
-                StackSkipRule::MinDie => min_die,
-                StackSkipRule::MaxDie => max_die,
-                StackSkipRule::Sum => sum,
-                StackSkipRule::SumModStacks => sum % total_stacks,
-                StackSkipRule::Fixed(n) => usize::from(n),
-            };
-            (target, skip)
-        }
-    };
-    let mut ring_offset = 0usize;
-    let mut cur = 0usize;
-    while cur != target_seat {
-        ring_offset += usize::from(procedure.seat_stacks[cur]);
-        cur = (cur + seat_count - 1) % seat_count;
-    }
-    Ok((ring_offset + skip_stacks) % total_stacks)
 }
 
 fn run_sichuan_setup_tong_exchange_tiao_missing(game: &mut Game) -> Result<(), BindingError> {

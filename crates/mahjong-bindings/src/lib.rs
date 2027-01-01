@@ -15,8 +15,8 @@ pub mod wasm;
 pub mod wire;
 
 pub use catalog::{
-    list_presets, preset_summary, resolve_preset, PresetCatalogEntry, PresetFamily,
-    PresetRulesSummary, RulesCapabilitySummary, DEFAULT_PRESET_ID,
+    list_presets, preset_summary, PresetCatalogEntry, PresetFamily, PresetRulesSummary,
+    RulesCapabilitySummary, DEFAULT_PRESET_ID,
 };
 pub use error::{BindingError, BindingErrorCode, WireError};
 pub use fixtures::{list_fixtures, load_fixture};
