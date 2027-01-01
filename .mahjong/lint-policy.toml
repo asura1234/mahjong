@@ -1,0 +1,51 @@
+max_file_lines = 800
+
+# Only after the strict library and binary pass.
+all_targets_test_allow = [
+    "clippy::wildcard_imports",
+    "clippy::enum_glob_use",
+    "clippy::too_many_lines",
+    "clippy::too_many_arguments",
+    "clippy::cognitive_complexity",
+    "clippy::unreachable",
+    "clippy::panic_in_result_fn",
+    "clippy::get_unwrap",
+    "clippy::exit",
+    "clippy::wildcard_enum_match_arm",
+    "clippy::cast_possible_truncation",
+    "clippy::cast_sign_loss",
+    "clippy::cast_possible_wrap",
+    "clippy::cast_lossless",
+    "clippy::shadow_unrelated",
+    "clippy::map_err_ignore",
+    "clippy::let_underscore_must_use",
+    "clippy::struct_excessive_bools",
+    "clippy::str_to_string",
+    "clippy::allow_attributes",
+    "clippy::allow_attributes_without_reason",
+    "clippy::large_stack_arrays",
+    "clippy::unwrap_used",
+    "clippy::expect_used",
+    "clippy::panic",
+    "clippy::print_stdout",
+    "clippy::print_stderr",
+    "clippy::dbg_macro",
+]
+
+[grandfathered_file_lines]
+"crates/mahjong-rules-core/src/solver/distance.rs" = 2957
+"crates/mahjong-core/src/settlement.rs" = 1531
+"crates/mahjong-core/src/game.rs" = 1502
+"crates/mahjong-bots/src/tree_search.rs" = 1499
+"crates/mahjong-rules-core/src/solver.rs" = 1453
+"crates/mahjong-core/src/view.rs" = 1430
+"crates/mahjong-runner/src/runner.rs" = 1248
+"crates/mahjong-rules-presets/src/regional_china.rs" = 1190
+"crates/mahjong-core/src/wall.rs" = 1125
+"crates/mahjong-core/src/adjudication.rs" = 1068
+"crates/mahjong-rules-core/src/scoring.rs" = 961
+"crates/mahjong-rules-presets/src/mcr_hk_tw.rs" = 941
+"crates/mahjong-rules-presets/src/sichuan.rs" = 856
+"crates/mahjong-runner/src/batch.rs" = 838
+"crates/mahjong-rules-presets/src/hubei_hunan.rs" = 822
+"crates/mahjong-rules-presets/src/guangdong_dazhong.rs" = 820
