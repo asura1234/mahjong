@@ -28,12 +28,17 @@ exit "$STUB_STATUS"
         cargo.chmod(0o755)
 
     def launch(self, *args, status=0, artifact=True):
-        env = dict(os.environ, PATH=f"{self.cwd}{os.pathsep}{os.environ['PATH']}",
-                   CARGO_TARGET_DIR=str(self.cwd / "custom target"),
-                   STUB_ARTIFACT="yes" if artifact else "no", STUB_STATUS=str(status))
+        env = dict(
+            os.environ,
+            PATH=f"{self.cwd}{os.pathsep}{os.environ['PATH']}",
+            CARGO_TARGET_DIR=str(self.cwd / "custom target"),
+            STUB_ARTIFACT="yes" if artifact else "no",
+            STUB_STATUS=str(status),
+        )
         env.pop("CARGO_BUILD_TARGET", None)
-        return subprocess.run([ROOT / "run", *args], cwd=self.cwd, env=env,
-                              text=True, capture_output=True)
+        return subprocess.run(
+            [ROOT / "run", *args], cwd=self.cwd, env=env, text=True, capture_output=True
+        )
 
     def test_help(self):
         for command in [(), ("build",)]:
@@ -52,11 +57,15 @@ exit "$STUB_STATUS"
                     debug = "--debug" in flags
                     profile = "debug" if debug else "release"
                     release = "" if debug else " --release"
-                    self.assertEqual(result.stderr.strip(), f"{ROOT} build --locked{release} "
-                                     "--workspace --message-format=json-render-diagnostics")
-                    self.assertEqual(result.stdout.splitlines()[0],
-                                     str(self.cwd / "custom target" / profile / "mahjong-bench"))
-                    self.assertEqual("not scaffolded" in result.stdout, not target)
+                    self.assertEqual(
+                        result.stderr.strip(),
+                        f"{ROOT} build --locked{release} "
+                        "--workspace --message-format=json-render-diagnostics",
+                    )
+                    self.assertEqual(
+                        result.stdout.splitlines()[0],
+                        str(self.cwd / "custom target" / profile / "mahjong-bench"),
+                    )
 
     def test_failure_does_not_announce_artifact(self):
         result = self.launch("build", status=42)
@@ -70,16 +79,15 @@ exit "$STUB_STATUS"
         self.assertEqual(result.stdout, "")
 
     def test_invalid_args(self):
-        for args in [("--debug", "--release"), ("other",), ("engine", "extra"),
-                     ("--deb",), ("--unknown",)]:
+        for args in [("--debug", "--release"), ("other",), ("engine", "extra"), ("--deb",), ("--unknown",)]:
             with self.subTest(args=args):
                 result = self.launch("build", *args)
                 self.assertEqual(result.returncode, 2)
                 self.assertIn("usage:", result.stderr)
                 self.assertEqual(result.stdout, "")
 
-    def test_ui_targets(self):
-        for target in ("web", "macos", "windows", "android", "ios"):
+    def test_unscaffolded_ui_targets(self):
+        for target in ("windows", "android", "ios"):
             with self.subTest(target=target):
                 result = self.launch("build", target)
                 self.assertEqual(result.returncode, 2)

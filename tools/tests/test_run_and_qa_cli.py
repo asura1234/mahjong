@@ -1,0 +1,135 @@
+"""Unit tests for ./run CLI and standalone tools/qa_cli.py."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import sys
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+
+import qa_cli  # noqa: E402
+import run_cli  # noqa: E402
+
+
+class RunAndQaCliTests(unittest.TestCase):
+    def test_run_help_and_every_subcommand_help_work_offline(self):
+        subcommands = [
+            (),
+            ("setup",),
+            ("build",),
+            ("web",),
+            ("electron",),
+            ("start",),
+            ("list",),
+            ("stop",),
+            ("logs",),
+        ]
+        for sub in subcommands:
+            with self.subTest(sub=sub):
+                done = subprocess.run(
+                    [str(ROOT / "run"), *sub, "--help"],
+                    cwd=ROOT,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertTrue(len(done.stdout.strip()) > 20)
+
+    def test_qa_cli_help_covers_all_27_subcommands_offline(self):
+        done = subprocess.run(
+            [sys.executable, "-I", str(ROOT / "tools" / "qa_cli.py"), "--help"],
+            cwd=ROOT,
+            text=True,
+            capture_output=True,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        for cmd in qa_cli.QA_SUBCOMMANDS:
+            with self.subTest(cmd=cmd):
+                sub_done = subprocess.run(
+                    [sys.executable, "-I", str(ROOT / "tools" / "qa_cli.py"), cmd, "--help"],
+                    cwd=ROOT,
+                    text=True,
+                    capture_output=True,
+                )
+                self.assertEqual(sub_done.returncode, 0, sub_done.stderr)
+
+    def test_target_alias_mapping(self):
+        self.assertEqual(run_cli.normalize_target("web"), "web")
+        self.assertEqual(run_cli.normalize_target("electron"), "electron")
+        self.assertEqual(run_cli.normalize_target("macos"), "electron")
+        self.assertEqual(qa_cli.normalize_target("macos"), "electron")
+        with self.assertRaises(ValueError):
+            run_cli.normalize_target("ios")
+
+    def test_log_filter_argument_forwarding(self):
+        parser = qa_cli.build_parser()
+        args = parser.parse_args(
+            [
+                "logs",
+                "smoke-web",
+                "--min-level",
+                "warn",
+                "--source",
+                "renderer,worker",
+                "--category",
+                "engine",
+                "--grep",
+                "timeout",
+                "--since",
+                "30s",
+                "--tail",
+                "25",
+                "--limit",
+                "10",
+                "--follow",
+                "--json",
+            ]
+        )
+        argv = qa_cli.build_qa_argv(args)
+        self.assertEqual(argv[0], "logs")
+        self.assertIn("smoke-web", argv)
+        self.assertIn("--min-level", argv)
+        self.assertIn("warn", argv)
+        self.assertIn("--source", argv)
+        self.assertIn("renderer,worker", argv)
+        self.assertIn("--since", argv)
+        self.assertIn("30s", argv)
+        self.assertIn("--tail", argv)
+        self.assertIn("25", argv)
+        self.assertIn("--limit", argv)
+        self.assertIn("10", argv)
+        self.assertIn("--follow", argv)
+        self.assertIn("--json", argv)
+
+    def test_report_and_regression_forwarding(self):
+        parser = qa_cli.build_parser()
+        rep = parser.parse_args(
+            ["report", "--inputs", "a.json", "b.json", "--out", "temp/qa/r/report.html", "--json"]
+        )
+        rep_argv = qa_cli.build_qa_argv(rep)
+        self.assertEqual(
+            rep_argv,
+            ["report", "--json", "--inputs", "a.json", "b.json", "--out", "temp/qa/r/report.html"],
+        )
+
+        reg = parser.parse_args(["regression", "--target", "macos", "--case", "two-row-hand"])
+        reg_argv = qa_cli.build_qa_argv(reg)
+        self.assertEqual(
+            reg_argv,
+            ["regression", "--target", "electron", "--case", "two-row-hand"],
+        )
+
+    def test_gesture_and_session_forwarding(self):
+        parser = qa_cli.build_parser()
+        args = parser.parse_args(["drag-interrupt", "1", "--by", "settings", "--session", "s1", "--json"])
+        self.assertEqual(
+            qa_cli.build_qa_argv(args),
+            ["drag-interrupt", "--session", "s1", "--json", "1", "--by", "settings"],
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

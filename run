@@ -3,22 +3,6 @@ set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 
-usage() {
-    echo "Usage: ./run install-skills [--yes]" >&2
-    echo "       ./run remove-skills [--yes]" >&2
-    echo "       ./run skills-status" >&2
-    echo "       ./run build [engine] [--debug|--release]" >&2
-    echo "" >&2
-    echo "Manage cross-provider installation of this repository's canonical skills/ tree." >&2
-    echo "Build the headless game engine without starting it (release by default)." >&2
-    echo "" >&2
-    echo "Examples:" >&2
-    echo "  ./run install-skills --yes" >&2
-    echo "  ./run remove-skills --yes" >&2
-    echo "  ./run skills-status" >&2
-    echo "  ./run build engine --debug" >&2
-}
-
 case "${1:-}" in
     build)
         shift
@@ -35,11 +19,7 @@ case "${1:-}" in
         esac
         exec python3 -I "$REPO_ROOT/tools/install_skills.py" "$verb" "$@"
         ;;
-    -h|--help)
-        usage
-        ;;
     *)
-        usage
-        exit 2
+        exec python3 -I "$REPO_ROOT/tools/run_cli.py" "$@"
         ;;
 esac
