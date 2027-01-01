@@ -1,0 +1,21 @@
+too-many-arguments-threshold = 7
+too-many-lines-threshold = 150
+cognitive-complexity-threshold = 25
+max-fn-params-bools = 1
+
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-print-in-tests = true
+allow-dbg-in-tests = true
+
+disallowed-types = [
+  { path = "std::rc::Rc", reason = "prefer unique ownership and borrowing; require #[expect] if local sharing is truly necessary" },
+]
+
+disallowed-methods = [
+  { path = "std::sync::PoisonError::into_inner", reason = "never read state from a poisoned lock" },
+  { path = "std::sync::PoisonError::get_ref", reason = "never read state from a poisoned lock" },
+  { path = "std::sync::PoisonError::get_mut", reason = "never read state from a poisoned lock" },
+  { path = "std::panic::catch_unwind", reason = "do not use catch_unwind as error handling; require #[expect] only for explicit panic-isolation boundaries" },
+]

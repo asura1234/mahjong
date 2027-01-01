@@ -358,6 +358,10 @@ fn run_batch_supervised_with_factory(
 
         std::thread::spawn(move || {
             let mut active_game = None;
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "Isolate batch worker panics and report the active game to the supervisor"
+            )]
             let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| {
                 let clock = MonotonicClock::new();
                 let (controllers, bots) = worker_factory(&worker_ruleset);

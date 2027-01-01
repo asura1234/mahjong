@@ -14,3 +14,6 @@ mahjong-bots.workspace = true
 mahjong-runner.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+# Inherits workspace lints in follow-up lint cleanup PR.
+[lints]
