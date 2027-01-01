@@ -71,9 +71,9 @@ function buildRowTargets(
     }
     const gapBbox: Rect = {
       x: cursorX - 10,
-      y: yBase - 8,
+      y: yBase,
       width: 20,
-      height: HAND_TILE_HEIGHT + 16,
+      height: HAND_TILE_HEIGHT + 8,
     };
     gaps.push({
       row: visualRow,
@@ -109,9 +109,9 @@ function buildRowTargets(
 
   const endGapBbox: Rect = {
     x: cursorX - 10,
-    y: yBase - 8,
+    y: yBase,
     width: 24,
-    height: HAND_TILE_HEIGHT + 16,
+    height: HAND_TILE_HEIGHT + 8,
   };
   gaps.push({
     row: visualRow,
@@ -167,9 +167,9 @@ function buildOneRowSplitTargets(
     }
     const seamBbox: Rect = {
       x: tile.bbox.x + HAND_TILE_WIDTH - 4,
-      y: LOWER_ROW_Y - 12,
-      width: 10,
-      height: 16,
+      y: LOWER_ROW_Y - 16,
+      width: 12,
+      height: 14,
     };
     targets.push({
       row: 0,

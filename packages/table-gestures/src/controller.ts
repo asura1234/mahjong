@@ -2,6 +2,7 @@ import {
   distance,
   hitTestGap,
   hitTestTile,
+  pointInRect,
   screenToTablePoint,
   type GestureDiagnosticsSnapshot,
   type GesturePreviewState,
@@ -162,8 +163,11 @@ function startSessionAtPoint(
       },
     };
   }
-  const hitGap = hitTestGap(layout, tablePoint);
-  if (hitGap !== null && (hitGap.kind === 'split' || hitGap.kind === 'merge')) {
+  const hitGap =
+    layout.gap_targets.find(
+      (g) => (g.kind === 'split' || g.kind === 'merge') && pointInRect(tablePoint, g.bbox),
+    ) ?? null;
+  if (hitGap !== null) {
     return {
       session: {
         pointerId: sample.pointerId,

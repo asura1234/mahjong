@@ -104,6 +104,7 @@ describe('mahjong-app composition facade and read-only QA bridge', () => {
       'getLogs',
       'inspect',
       'loadFixture',
+      'loadPosition',
       'setOffline',
     ]);
 

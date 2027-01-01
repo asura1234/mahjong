@@ -195,6 +195,12 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
     expect(store.getSnapshot().projection?.game_id).toBe(savedId);
     expect(store.getSnapshot().projection?.practice_god_view_used).toBe(true);
 
+    const exportedPos = await engine.exportReplay();
+    if (exportedPos.saved_position_jsonl !== null) {
+      await store.loadPosition(exportedPos.saved_position_jsonl);
+      expect(store.getSnapshot().screen).toBe('table');
+    }
+
     // Response window timer defaults to 3s and auto-expires as Pass (advancing past the old window).
     await store.loadFixture('response-window-no-legal-call');
     const beforeWindow = store.getSnapshot().projection?.human_decision?.key.window;

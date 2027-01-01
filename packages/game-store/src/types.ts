@@ -103,6 +103,7 @@ export interface GameStore {
   cancelSetup(): void;
   startMatch(seedOverride?: number): Promise<void>;
   loadFixture(fixtureId: FixtureId | string, seed?: number, presetId?: string): Promise<void>;
+  loadPosition(positionJsonl: string): Promise<void>;
   openReplayHistory(): Promise<void>;
   resumeSavedGame(gameId: string): Promise<void>;
   submitAction(action: Action, stepBotsAfter?: boolean): Promise<void>;

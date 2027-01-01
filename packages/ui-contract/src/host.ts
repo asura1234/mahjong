@@ -127,6 +127,11 @@ export interface QaInspectSnapshot {
   readonly preset_id: string | null;
   readonly branch: number | null;
   readonly offline: boolean;
+  readonly modal_kind: string | null;
+  readonly locale: LocaleCode;
+  readonly last_notice: string | null;
+  readonly presets_count: number;
+  readonly saved_games_count: number;
   readonly practice_god_view_used: boolean;
   readonly god_view_open: boolean;
   readonly canvas_frame_seq: number;
@@ -138,12 +143,14 @@ export interface QaInspectSnapshot {
   };
   readonly gesture_diagnostics: GestureDiagnosticsSnapshot;
   readonly seat_view: SeatProjectionResponse | null;
+  readonly god_view: GodViewResponse | null;
   readonly visible_text?: readonly string[];
 }
 
 export interface QaBridge {
   inspect(options?: QaInspectOptions): QaInspectSnapshot;
   loadFixture(fixtureId: FixtureId | string, seed?: number, presetId?: string): Promise<QaInspectSnapshot>;
+  loadPosition(positionJsonl: string): Promise<QaInspectSnapshot>;
   advanceClock(deltaMs: number): Promise<QaInspectSnapshot>;
   setOffline(offline: boolean): void;
   getLogs(): readonly LogRecord[];

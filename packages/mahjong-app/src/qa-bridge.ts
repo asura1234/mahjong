@@ -34,6 +34,11 @@ export function createReadOnlyQaBridge(options: CreateQaBridgeOptions): QaBridge
       preset_id: state.projection?.preset_id ?? null,
       branch: state.projection?.branch ?? null,
       offline: state.offline,
+      modal_kind: state.modal?.kind ?? null,
+      locale: state.preferences.locale,
+      last_notice: state.toastMessage ?? state.lastError,
+      presets_count: state.presets.length,
+      saved_games_count: state.savedGames.length,
       practice_god_view_used: state.projection?.practice_god_view_used ?? false,
       god_view_open: state.godView !== null,
       canvas_frame_seq: layout?.canvas_frame_seq ?? 0,
@@ -45,6 +50,7 @@ export function createReadOnlyQaBridge(options: CreateQaBridgeOptions): QaBridge
       },
       gesture_diagnostics: state.gestureDiagnostics,
       seat_view: state.projection,
+      god_view: state.godView,
     };
 
     if (inspectOptions?.includeText === true) {
@@ -65,6 +71,10 @@ export function createReadOnlyQaBridge(options: CreateQaBridgeOptions): QaBridge
     inspect,
     loadFixture: async (fixtureId, seed, presetId) => {
       await store.loadFixture(fixtureId, seed, presetId);
+      return inspect();
+    },
+    loadPosition: async (positionJsonl) => {
+      await store.loadPosition(positionJsonl);
       return inspect();
     },
     advanceClock: async (deltaMs) => {

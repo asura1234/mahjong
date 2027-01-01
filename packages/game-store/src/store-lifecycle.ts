@@ -81,6 +81,16 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
       rt.emit({ ...rt.getState(), exchangeSelected: [] });
       rt.applyProjection(projection, false);
     },
+    loadPosition: async (positionJsonl: string) => {
+      rt.emit({ ...rt.getState(), loading: true, modal: null, animation: null, lastError: null });
+      const projection = await engine.loadPosition({
+        position_jsonl: positionJsonl,
+        human_seat: 0,
+        bot_profile: 'beginner_tree_search',
+      });
+      rt.emit({ ...rt.getState(), exchangeSelected: [] });
+      rt.applyProjection(projection, false);
+    },
     openReplayHistory: async () => {
       const savedGames = await storage.listGames();
       rt.emit({ ...rt.getState(), savedGames, modal: { kind: 'replay' } });
