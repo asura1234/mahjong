@@ -640,16 +640,12 @@ pub fn quote_with_marker_and_rob(
         ds.push((treasure, None));
     }
     if matches!(input.source, WinSource::Other(WinOrigin::OpeningWin)) && ds.is_empty() {
-        let wildcards_used = u8::try_from(
-            tiles
-                .iter()
-                .filter(|t| {
-                    r.setup.wildcards.iter().any(|w| w.wildcards.contains(t))
-                        || c.wildcards.contains(t)
-                })
-                .count(),
-        )
-        .map_err(|_out_of_range| InvalidHand)?;
+        let wildcards_used = tiles
+            .iter()
+            .filter(|t| {
+                r.setup.wildcards.iter().any(|w| w.wildcards.contains(t)) || c.wildcards.contains(t)
+            })
+            .fold(0u8, |n, _| n.wrapping_add(1));
         ds.push((
             Decomposition {
                 pattern: HandPattern::Custom("opening".into()),
