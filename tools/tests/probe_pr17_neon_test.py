@@ -79,3 +79,17 @@ class CoverageEdgeCaseProbeTests(unittest.TestCase):
         hits = cli.line_hits(f"SF:{src}\nDA:1,1\nDA:2,1\nend_of_record\n")
         summary = cli.production_summary(repo_root, export, hits, cli.coverage_policy())
         self.assertEqual(summary["total"], cli.totals(2, 2))
+
+    def test_inline_test_lines_does_not_swallow_production_after_const_unsafe_fn(self):
+        path = self.write_source(
+            "crates/a/src/lib.rs",
+            "#[cfg(test)]\n"
+            "pub const unsafe fn helper() -> u8 {\n"
+            "    1\n"
+            "}\n"
+            "\n"
+            "pub fn prod() -> u8 {\n"
+            "    2\n"
+            "}\n",
+        )
+        self.assertEqual(cli.inline_test_lines(path), {1, 2, 3, 4})

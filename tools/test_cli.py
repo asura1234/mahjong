@@ -204,26 +204,29 @@ def test_attribute(attr):
     return "".join(attr) in ("test", "core::prelude::v1::test", "std::prelude::v1::test")
 
 
-def item_end(tokens, pairs, i, limit, *, type_fields=False):
+def item_end(tokens, pairs, i, limit, *, type_fields=False, in_match=False):
     """Stop at one attributed declaration, statement, field or match arm."""
-    if tokens[i] == "pub":
+    if i < limit and tokens[i] == "pub":
         i += 1
-        if tokens[i] == "(":
+        if i < limit and tokens[i] == "(":
             i = pairs[i] + 1
-    if tokens[i] == "'" and tokens[i + 2:i + 3] == [":"]:
+    if i + 2 < limit and tokens[i] == "'" and tokens[i + 2] == ":":
         i += 3  # labeled block or loop
-    while tokens[i] in ("async", "unsafe", "move", "extern"):
+    if i + 1 < limit and tokens[i] == "const" and tokens[i + 1] in ("fn", "unsafe", "extern"):
         i += 1
-        if tokens[i].startswith('"'):
+    while i < limit and tokens[i] in ("async", "unsafe", "move", "extern"):
+        i += 1
+        if i < limit and tokens[i].startswith('"'):
             i += 1  # extern "ABI" fn
-    if tokens[i:i + 2] == ["const", "fn"]:
-        i += 1
+    if i >= limit:
+        return limit - 1
 
     head = tokens[i]
     declaration = head in ("fn", "struct", "enum", "trait", "impl", "type", "union")
     # These bindings end at a semicolon even with a block or closure initializer.
-    binding = head in ("let", "static") or (head == "const" and tokens[i + 1] != "{")
-    block = head in ("if", "while", "for", "match", "loop", "{")
+    const_block = head == "const" and i + 1 < limit and tokens[i + 1] == "{"
+    binding = head in ("let", "static", "const") and not const_block
+    block = const_block or head in ("if", "while", "for", "match", "loop", "{")
     parameters = head == "|"
     if parameters:
         i += 1
@@ -231,7 +234,7 @@ def item_end(tokens, pairs, i, limit, *, type_fields=False):
     angles = 0
     while i < limit:
         token = tokens[i]
-        if token == "=>" and not angles:
+        if in_match and token == "=>" and not angles:
             return item_end(tokens, pairs, i + 1, limit)
         if token == "|":
             parameters = False
@@ -245,12 +248,16 @@ def item_end(tokens, pairs, i, limit, *, type_fields=False):
         if token == ">" and angles:
             angles -= 1
         if i in pairs:
+            opening = i
             i = pairs[i]
             if token == "{" and not (binding or angles):
                 following = tokens[i + 1] if i + 1 < limit else None
-                # Continue through a conditional chain or a destructuring pattern.
-                if following in ("else", "=>", "=", ".") or (
-                        following == "if" and not (block or declaration)):
+                # Only a match pattern can have a guard. A braced macro can
+                # end a statement without a semicolon before the next if.
+                guard = (following == "if" and not (block or declaration)
+                         and tokens[opening - 1] != "!")
+                if (following in ("=", ".") or (head == "if" and following == "else")
+                        or (in_match and (following == "=>" or guard))):
                     i += 1
                     continue
                 return i + 1 if following in (";", ",") else i
@@ -258,8 +265,8 @@ def item_end(tokens, pairs, i, limit, *, type_fields=False):
     return limit - 1
 
 
-def module_directory(path):
-    if path.name in ("lib.rs", "main.rs", "mod.rs") or path.parent.name == "bin":
+def module_directory(path, *, is_root=False):
+    if is_root or path.name == "mod.rs":
         return path.parent
     return path.with_suffix("")
 
@@ -299,10 +306,20 @@ def scan_rust(path, module_dir):
     tokens, lines, pairs = rust_tokens(source)
     excluded, modules = set(), []
 
-    def visit(start, limit, directory, inherited=False, type_fields=False):
+    def has_arms(start, limit):
+        # The scrutinee can itself contain blocks, including nested matches.
+        i = start
+        while i < limit:
+            if tokens[i] == "=>":
+                return True
+            i = pairs.get(i, i) + 1
+        return False
+
+    def visit(start, limit, directory, inherited=False, type_fields=False, in_match=False):
         i = start
         end = start - 1
         declaration = None
+        pending_matches = 0
         while i < limit:
             first, i, inner, outer, override = attributes(tokens, pairs, i, limit)
             if inner:
@@ -313,7 +330,7 @@ def scan_rust(path, module_dir):
             if i >= limit:
                 break
             if outer and not inherited:
-                end = item_end(tokens, pairs, i, limit, type_fields=type_fields)
+                end = item_end(tokens, pairs, i, limit, type_fields=type_fields, in_match=in_match)
                 excluded.update(range(lines[first], lines[end] + 1))
             test_only = inherited or i <= end
             if tokens[i] == "pub" and i + 1 < limit:
@@ -322,8 +339,11 @@ def scan_rust(path, module_dir):
                     i = pairs[i] + 1
             if tokens[i] in ("struct", "enum", "union", "fn"):
                 declaration = tokens[i]
+            elif tokens[i] == "match":
+                pending_matches += 1
             elif tokens[i] == ";":
                 declaration = None
+                pending_matches = 0
             elif i + 2 < limit and tokens[i] == "mod" and tokens[i + 2] in (";", "{"):
                 name = tokens[i + 1].removeprefix("r#")
                 i += 2
@@ -344,7 +364,11 @@ def scan_rust(path, module_dir):
                 # A declaration contains field types, a struct literal contains expressions.
                 fields = type_fields or declaration in ("struct", "enum", "union") or (
                     declaration == "fn" and tokens[i] == "(")
-                visit(i + 1, pairs[i], directory, test_only, fields)
+                arms = (pending_matches > 0 and tokens[i] == "{" and tokens[i - 1] != "!"
+                        and has_arms(i + 1, pairs[i]))
+                if arms:
+                    pending_matches -= 1
+                visit(i + 1, pairs[i], directory, test_only, fields, in_match=arms)
                 if tokens[i] == "{":
                     declaration = None
                 i = pairs[i]
@@ -360,24 +384,54 @@ def inline_test_lines(path):
     return scan_rust(path, module_directory(path))[0]
 
 
+def target_roots(crate):
+    """Resolve Cargo target paths, including name-only explicit binaries."""
+    manifest = crate / "Cargo.toml"
+    config = tomllib.loads(manifest.read_text()) if manifest.is_file() else {}
+    package = config.get("package", {})
+    src = crate / "src"
+    roots = set()
+    if "lib" in config or package.get("autolib", True):
+        roots.add(crate / config.get("lib", {}).get("path", "src/lib.rs"))
+
+    # Explicit entries can use conventional paths even with autobins disabled.
+    defaults = {path.stem: path for path in (src / "bin").glob("*.rs")}
+    defaults.update({path.parent.name: path for path in (src / "bin").glob("*/main.rs")})
+    if (src / "main.rs").is_file():
+        defaults[package.get("name")] = src / "main.rs"
+    for binary in config.get("bin", []):
+        default = defaults.pop(binary["name"], None)
+        if "path" in binary:
+            roots.add(crate / binary["path"])
+        elif default:
+            roots.add(default)
+    if package.get("autobins", True):
+        roots.update(defaults.values())
+    return {Path(os.path.normpath(path)) for path in roots if path.is_file()}
+
+
 def coverage_sources(root, policy):
     """Apply checkout-relative policy and propagate test scope through mod declarations."""
-    paths = list(production_sources(root))
+    crates = {crate for crate in (root / "crates").glob("*")
+              if crate.is_dir() and crate.name != "mahjong-verify"}
+    roots = {path for crate in crates for path in target_roots(crate) if crate in path.parents}
+    available = set(production_sources(root)) | roots
     scans = {}
 
-    def discover(path, directory):
-        if path not in scans and path in available:
-            scans[path] = scan_rust(path, directory)
-            for child, child_dir, _ in scans[path][1]:
+    def discover(path, directory=None):
+        if path in scans:
+            return
+        if directory is None or path in roots:
+            directory = module_directory(path, is_root=path in roots)
+        scans[path] = scan_rust(path, directory)
+        for child, child_dir, _ in scans[path][1]:
+            if child in available or (not crates.isdisjoint(child.parents) and child.is_file()):
                 discover(child, child_dir)
 
     # Start with crate roots so #[path] overrides determine the directory
     # for child modules. Also cover standalone sources without a known root.
-    available = set(paths)
-    entry_point = re.compile(r"crates/[^/]+/src/(?:lib|main|bin/[^/]+(?:/main)?)\.rs")
-    roots = {p for p in paths if entry_point.fullmatch(p.relative_to(root).as_posix())}
-    for path in sorted(paths, key=lambda p: p not in roots):
-        discover(path, module_directory(path))
+    for path in sorted(roots) + sorted(available - roots):
+        discover(path)
 
     def reachable(starts, blocked, *, production):
         seen = set()
@@ -391,9 +445,8 @@ def coverage_sources(root, policy):
         return seen
 
     # A test import cannot override a production owner, even several edges down.
-    referenced = {child for _, modules, _ in scans.values() for child, _, _ in modules}
     inner_test = {path for path, (_, _, inner) in scans.items() if inner}
-    prod_reachable = reachable(roots | (available - referenced), inner_test, production=True)
+    prod_reachable = reachable(roots, inner_test, production=True)
     test_targets = {child for _, modules, _ in scans.values() for child, _, test in modules if test}
     test_only = reachable(inner_test | test_targets, prod_reachable, production=False)
     exclude = re.compile(policy["exclude_filename_regex"])

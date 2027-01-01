@@ -211,6 +211,35 @@ fn after() {}
 """)
         self.assertEqual(cli.inline_test_lines(path), set(range(2, 10)))
 
+    def test_braced_test_statement_keeps_production_if_inside_arm(self):
+        for statement in ("assert! { !doubles }", "const { check() }"):
+            with self.subTest(statement=statement):
+                path = self.source(self.old, f"""fn seats(event: Foo, doubles: bool) -> u8 {{
+    match {{ event }} {{
+        #[cfg(test)]
+        Foo {{ a }} if a < 3 => {{
+            1
+        }},
+        _ => {{
+            #[cfg(test)]
+            {statement}
+            if doubles {{ return 4; }}
+            2
+        }}
+    }}
+}}
+""")
+                self.assertEqual(cli.inline_test_lines(path), {3, 4, 5, 6, 8, 9})
+
+    def test_qualified_const_functions_stop_before_production_fn(self):
+        for qualifiers in ("const", "const unsafe", 'const extern "C"', 'const unsafe extern "C"'):
+            with self.subTest(qualifiers=qualifiers):
+                path = self.source(self.old, f"""#[cfg(test)]
+pub(crate) {qualifiers} fn helper() -> u8 {{ 1 }}
+fn production() -> u8 {{ 2 }}
+""")
+                self.assertEqual(cli.inline_test_lines(path), {1, 2})
+
     def test_attributed_expression_boundaries(self):
         for statement in (
             "while n < 3 { break; }", "for x in 0..n { check(x); }", "loop { break; }",
@@ -313,6 +342,67 @@ mod two;
         one = self.source(src + "bin/one.rs", "fn main() {}")
         two = self.source(src + "bin/two/main.rs", "fn main() {}")
         self.assertEqual(set(cli.coverage_sources(self.root, cli.coverage_policy())), {lib, one, two})
+
+    def test_disabled_autobins_protects_only_declared_targets_and_their_modules(self):
+        manifest = self.source("crates/a/Cargo.toml", """[package]
+name = "a"
+autobins = false
+[[bin]]
+name = "bench"
+path = "src/bin/bench.rs"
+""")
+        src = "crates/a/src/bin/"
+        bench = self.source(src + "bench.rs", "#[cfg(test)] mod fixtures;\n"
+                                             "#[cfg(test)] mod support;\nfn main() {}")
+        fixtures = self.source(src + "fixtures.rs", "#[cfg(not(test))] mod support;\nfn main() {}")
+        support = self.source(src + "support.rs", "pub fn helper() {}")
+        self.assertEqual(set(cli.coverage_sources(self.root, cli.coverage_policy())), {bench})
+        manifest.write_text(manifest.read_text() + '[[bin]]\nname = "fixtures"\n')
+        self.assertEqual(set(cli.coverage_sources(self.root, cli.coverage_policy())),
+                         {bench, fixtures, support})
+
+    def test_custom_targets_resolve_siblings_and_replace_default_names(self):
+        self.source("crates/a/Cargo.toml", """[package]
+name = "a"
+autolib = false
+[lib]
+path = "api.rs"
+[[bin]]
+name = "game"
+path = "src/play.rs"
+""")
+        src = "crates/a/src/"
+        api = self.source("crates/a/api.rs", '#[cfg(test)] #[path = "src/lib.rs"] mod lib;\nmod score;')
+        play = self.source(src + "play.rs", '#[cfg(test)] #[path = "bin/game.rs"] mod game;\n'
+                                           '#[cfg(test)] mod helper;\nfn main() {}')
+        self.source(src + "helper.rs", "fn fixture() {}")
+        score = self.source("crates/a/score.rs", "fn score() {}")
+        self.source(src + "lib.rs", "fn fixture() {}")
+        self.source(src + "bin/game.rs", "fn fixture() {}")
+        self.assertEqual(set(cli.coverage_sources(self.root, cli.coverage_policy())), {api, play, score})
+
+    def test_name_only_bins_use_conventional_paths_when_discovery_is_disabled(self):
+        self.source("crates/a/Cargo.toml", """[package]
+name = "a"
+autolib = false
+autobins = false
+[[bin]]
+name = "a"
+[[bin]]
+name = "demo"
+[[bin]]
+name = "driver"
+path = "src/driver.rs"
+""")
+        src = "crates/a/src/"
+        driver = self.source(src + "driver.rs", '#[cfg(test)] mod main;\n#[cfg(test)] mod lib;\n'
+                                               '#[cfg(test)] #[path = "bin/demo/main.rs"] mod demo;\n'
+                                               'fn main() {}')
+        self.source(src + "lib.rs", "fn fixture() {}")
+        main = self.source(src + "main.rs", "fn main() {}")
+        demo = self.source(src + "bin/demo/main.rs", "fn main() {}")
+        self.assertEqual(set(cli.coverage_sources(self.root, cli.coverage_policy())),
+                         {driver, main, demo})
 
     def test_external_module_tree_with_inline_scope_and_path_override(self):
         self.source("crates/a/src/lib.rs", "mod outer;\n")
