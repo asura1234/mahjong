@@ -1,0 +1,245 @@
+import fs from 'node:fs';
+import path from 'node:path';
+
+import type { Page } from 'playwright';
+
+import { readLogRecords } from './logs.js';
+import type {
+  HitGapInfo,
+  HitLayoutInfo,
+  HitTileInfo,
+  QaCommandArtifacts,
+  QaInspectResult,
+  SeatPublicInspect,
+  SessionRecord,
+} from './types.js';
+
+const FORBIDDEN_COPY_PATTERNS: readonly RegExp[] = [
+  /\bAI\b/i,
+  /人工智能/,
+  /人工智慧/,
+  /人工知能/,
+  /인공지능/,
+  /\b(?:LLM|WASM|IPC|JSONL|GPT|Claude|DeepSeek|Gemini|AlphaGo|Suphx|Mortal|Botzone)\b/i,
+];
+
+interface RawQaInspect {
+  readonly screen: string;
+  readonly phase: string | null;
+  readonly game_id: string | null;
+  readonly preset_id: string | null;
+  readonly branch: number | null;
+  readonly offline: boolean;
+  readonly modal_kind?: string | null;
+  readonly locale?: string;
+  readonly last_notice?: string | null;
+  readonly practice_god_view_used: boolean;
+  readonly god_view_open: boolean;
+  readonly canvas_frame_seq: number;
+  readonly layout: HitLayoutInfo | null;
+  readonly timers: {
+    readonly discard_remaining_ms: number | null;
+    readonly response_remaining_ms: number | null;
+    readonly paused: boolean;
+  };
+  readonly gesture_diagnostics: {
+    readonly committed_commands_count: number;
+    readonly cancelled_gestures_count: number;
+    readonly active_pointer_owners: readonly number[];
+  };
+  readonly seat_view: {
+    readonly seat_view?: {
+      readonly table?: ReadonlyArray<{
+        readonly seat: number;
+        readonly active: boolean;
+        readonly score: number;
+        readonly concealed_count: number;
+        readonly missing_suit: string | null;
+        readonly discards: readonly unknown[];
+        readonly melds: readonly unknown[];
+      }>;
+    };
+    readonly human_decision?: { readonly legal_actions?: readonly unknown[] } | null;
+    readonly result?: unknown;
+  } | null;
+  readonly god_view?: {
+    readonly seats?: ReadonlyArray<{
+      readonly seat: number;
+      readonly hand: readonly unknown[];
+    }>;
+  } | null;
+  readonly visible_text?: readonly string[];
+}
+
+export interface PageInspectBundle {
+  readonly raw: RawQaInspect;
+  readonly actionButtons: readonly string[];
+  readonly viewportWidth: number;
+  readonly viewportHeight: number;
+  readonly dpr: number;
+}
+
+export async function inspectPage(
+  page: Page,
+  session: SessionRecord,
+  includeText = false,
+): Promise<QaInspectResult> {
+  const bundle = await page.evaluate((incText: boolean): PageInspectBundle => {
+    const win = window as unknown as {
+      __MAHJONG_QA__?: { inspect: (opts?: { includeText?: boolean }) => RawQaInspect };
+    };
+    const qa = win.__MAHJONG_QA__;
+    if (qa === undefined) {
+      throw new Error('__MAHJONG_QA__ bridge is not ready on page');
+    }
+    const raw = qa.inspect({ includeText: incText });
+    const buttons = Array.from(document.querySelectorAll('[data-call-kind]'))
+      .map((el) => el.getAttribute('data-call-kind'))
+      .filter((v): v is string => v !== null);
+    return {
+      raw,
+      actionButtons: buttons,
+      viewportWidth: window.innerWidth,
+      viewportHeight: window.innerHeight,
+      dpr: window.devicePixelRatio || 1,
+    };
+  }, includeText);
+
+  const raw = bundle.raw;
+  const godSeats = raw.god_view_open ? (raw.god_view?.seats ?? []) : [];
+  const tableSeats = raw.seat_view?.seat_view?.table ?? [];
+  const seats: SeatPublicInspect[] = tableSeats.map((pub) => {
+    const godMatch = raw.god_view_open ? godSeats.find((s) => s.seat === pub.seat) : undefined;
+    return {
+      seat: pub.seat,
+      active: pub.active,
+      score: pub.score,
+      concealed_count: pub.concealed_count,
+      concealed_tiles: godMatch !== undefined ? godMatch.hand : null,
+      missing_suit: pub.missing_suit,
+      discards_count: pub.discards.length,
+      melds_count: pub.melds.length,
+    };
+  });
+
+  const base: QaInspectResult = {
+    session_id: session.session_id,
+    target: session.target,
+    commit_sha: session.commit_sha,
+    screen: raw.screen,
+    phase: raw.phase,
+    game_id: raw.game_id,
+    preset_id: raw.preset_id,
+    branch: raw.branch,
+    locale: raw.locale ?? 'zh-Hans',
+    offline: raw.offline,
+    modal_kind: raw.modal_kind ?? null,
+    viewport: { width: bundle.viewportWidth, height: bundle.viewportHeight },
+    dpr: bundle.dpr,
+    canvas_frame_seq: raw.canvas_frame_seq,
+    practice_god_view_used: raw.practice_god_view_used,
+    god_view_open: raw.god_view_open,
+    timers: raw.timers,
+    hand_rows: raw.layout?.hand_rows ?? [],
+    drawn_tile: raw.layout?.drawn_tile ?? null,
+    gap_targets: raw.layout?.gap_targets ?? [],
+    seats,
+    action_buttons: bundle.actionButtons,
+    pending_claim_choices: raw.seat_view?.human_decision?.legal_actions ?? [],
+    last_notice: raw.last_notice ?? null,
+    settlement: raw.seat_view?.result ?? null,
+    gesture_diagnostics: raw.gesture_diagnostics,
+    ...(includeText && raw.visible_text !== undefined ? { visible_text: raw.visible_text } : {}),
+  };
+  return base;
+}
+
+export interface TextAuditResult {
+  readonly ok: boolean;
+  readonly checked_count: number;
+  readonly violations: readonly string[];
+  readonly visible_text: readonly string[];
+}
+
+export async function auditPageText(page: Page, session: SessionRecord): Promise<TextAuditResult> {
+  const snap = await inspectPage(page, session, true);
+  const texts = snap.visible_text ?? [];
+  const violations: string[] = [];
+  for (const text of texts) {
+    for (const pattern of FORBIDDEN_COPY_PATTERNS) {
+      if (pattern.test(text)) {
+        violations.push(`Forbidden copy matched ${String(pattern)} in "${text}"`);
+      }
+    }
+  }
+  return {
+    ok: violations.length === 0,
+    checked_count: texts.length,
+    violations,
+    visible_text: texts,
+  };
+}
+
+export function buildLogArtifacts(session: SessionRecord): QaCommandArtifacts {
+  const records = readLogRecords(session.log_path);
+  const recent = records
+    .filter((r) => r.level === 'warn' || r.level === 'error')
+    .slice(-10);
+  return {
+    log_path: session.log_path,
+    log_line_offset: records.length,
+    recent_warnings_or_errors: recent,
+  };
+}
+
+export async function captureScreenshot(
+  page: Page,
+  session: SessionRecord,
+  outPath: string,
+): Promise<QaCommandArtifacts> {
+  const resolved = path.resolve(outPath);
+  fs.mkdirSync(path.dirname(resolved), { recursive: true });
+  await page.screenshot({ path: resolved, type: 'png' });
+  return {
+    ...buildLogArtifacts(session),
+    screenshot: resolved,
+  };
+}
+
+export function findTileBySelector(
+  inspect: QaInspectResult,
+  selector: string,
+): HitTileInfo | null {
+  if (selector === 'drawn') {
+    return inspect.drawn_tile;
+  }
+  const index = Number(selector);
+  if (!Number.isInteger(index) || index < 1) {
+    return null;
+  }
+  for (const row of inspect.hand_rows) {
+    for (const tile of row) {
+      if (tile.index === index) {
+        return tile;
+      }
+    }
+  }
+  return null;
+}
+
+export function findInsertGap(
+  inspect: QaInspectResult,
+  row: 0 | 1,
+  slot: number,
+): HitGapInfo | null {
+  const exact = inspect.gap_targets.find(
+    (g) => g.kind === 'insert' && g.row === row && g.gap === slot,
+  );
+  if (exact !== undefined) {
+    return exact;
+  }
+  if (row === 1 && inspect.hand_rows.length === 1) {
+    return inspect.gap_targets.find((g) => g.kind === 'promote_upper') ?? null;
+  }
+  return null;
+}
