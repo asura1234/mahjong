@@ -1,15 +1,15 @@
-//! Version 1 practice rules for MCR, Botzone, Hong Kong and Taiwan.
+//! Version 1 practice rules for MCR, 136-tile competition MCR, Hong Kong and Taiwan.
 //! Edition details without an Effect live in the reference description so
 //! they survive resolution. Ruleset itself has no edition_note field.
 
+use crate::sichuan::{practice_declaration, practice_violation};
 use mahjong_types::{
     ActionKind, AmountFormula, AwardValue, BonusConfig, BonusRole, ChangePolicy,
     ClaimPriorityConfig, Clause, ContinuationMode, DealOrder, Effect, ExactRatio, Fact,
     FactVisibility, Flower, HandPattern, Hook, MultiWinPolicy, NativeAmount, OpeningFlowerPolicy,
-    PatternAwardSpec, PatternId, Payer, PaymentTiming, Penalty, Predicate, Recipients, Recovery,
-    ReferenceWinSpec, ReplacementOrigin, RobbedKongPayment, Rule, Ruleset, SeatCount,
-    SelfDrawPaymentRule, SettlementRule, TileInventorySpec, TileKind, ViolationPlan,
-    WallBreakPolicy, WallProcedure,
+    PatternAwardSpec, PatternId, Predicate, Recovery, ReferenceWinSpec, ReplacementOrigin,
+    RobbedKongPayment, Rule, Ruleset, SeatCount, SelfDrawPaymentRule, SettlementRule,
+    TileInventorySpec, TileKind, WallBreakPolicy, WallProcedure,
 };
 
 pub fn presets() -> Vec<Ruleset> {
@@ -61,33 +61,18 @@ fn not(when: Predicate) -> Predicate {
     Predicate::Not(Box::new(when))
 }
 
-fn fine(rule: &str, code: &str, response: bool) -> Effect {
-    Effect::Punish(ViolationPlan {
-        rule: rule.into(),
-        code: code.into(),
-        penalty: Penalty {
-            payer: Payer::Actor,
-            recipients: Recipients::OtherStartingSeats,
-            amount: AmountFormula::EachBeans(ExactRatio::from_int(200)),
-            timing: if response {
-                PaymentTiming::AtResolution
-            } else {
-                PaymentTiming::Now
-            },
-        },
-        recovery: if response {
-            Recovery::ForfeitClaim
-        } else {
-            Recovery::RetrySameObligation
-        },
-    })
-}
-
 fn play_rules() -> Vec<Rule> {
-    use ActionKind::{Arrange, Chi, Discard, Draw, EndTurn, Kong, Pass, Pong, Win};
+    use ActionKind::{Chi, Discard, Draw, EndTurn, Kong, Pass, Pong, Win};
     use Predicate::{All, Any, Fact as F};
 
     let response = Any(vec![F(Fact::DiscardResponse), F(Fact::RobKongResponse)]);
+    let penalty_amount = AmountFormula::EachBeans(ExactRatio::from_int(200));
+    let missed = Effect::Punish(practice_violation(
+        "missed_discard",
+        "missed_discard",
+        penalty_amount,
+        Recovery::RetrySameObligation,
+    ));
     let mut rules = vec![
         rule(
             "turn",
@@ -98,8 +83,7 @@ fn play_rules() -> Vec<Rule> {
                     F(Fact::OwnDiscardTurn),
                     Effect::Legal,
                 ),
-                clause(Hook::Attempt(Pass), response.clone(), Effect::Legal),
-                clause(Hook::Attempt(Arrange), Predicate::Always, Effect::Legal),
+                clause(Hook::Attempt(Pass), response, Effect::Legal),
             ],
         ),
         rule(
@@ -108,60 +92,39 @@ fn play_rules() -> Vec<Rule> {
                 clause(
                     Hook::Attempt(EndTurn),
                     F(Fact::OwnDiscardTurn),
-                    fine("missed_discard", "漏打", false),
+                    missed.clone(),
                 ),
-                clause(
-                    Hook::ObligationExpired,
-                    F(Fact::OwnDiscardTurn),
-                    fine("missed_discard", "漏打", false),
-                ),
+                clause(Hook::ObligationExpired, F(Fact::OwnDiscardTurn), missed),
             ],
         ),
     ];
 
     for (action, id, code, offered, own) in [
-        (Chi, "chi", "错吃", Fact::HasSequenceForOffered, None),
-        (Pong, "pong", "错碰", Fact::HasPairForOffered, None),
+        (Chi, "chi", "wrong_chi", Fact::HasSequenceForOffered, None),
+        (Pong, "pong", "wrong_pong", Fact::HasPairForOffered, None),
         (
             Kong,
             "kong",
-            "错杠",
+            "wrong_kong",
             Fact::HasTripletForOffered,
             Some(Any(vec![F(Fact::HasConcealedKong), F(Fact::HasAddedKong)])),
         ),
         (
             Win,
             "win",
-            "诈胡",
+            "false_win",
             Fact::CanWinOnOffered,
             Some(F(Fact::CanSelfDrawWin)),
         ),
     ] {
-        let hook = Hook::Attempt(action);
-        let window = if action == Win {
-            response.clone()
-        } else {
-            F(Fact::DiscardResponse)
-        };
-        let eligible = All(vec![F(Fact::MayClaim), F(offered)]);
-        let mut clauses = vec![
-            clause(
-                hook,
-                All(vec![window.clone(), eligible.clone()]),
-                Effect::Legal,
-            ),
-            clause(hook, All(vec![window, not(eligible)]), fine(id, code, true)),
-        ];
-        let mut invalid = F(Fact::OwnDiscardTurn);
-        if let Some(own) = own {
-            clauses.push(clause(
-                hook,
-                All(vec![F(Fact::OwnDiscardTurn), own.clone()]),
-                Effect::Legal,
-            ));
-            invalid = All(vec![invalid, not(own)]);
-        }
-        clauses.push(clause(hook, invalid, fine(id, code, false)));
+        let clauses = practice_declaration(
+            action,
+            own,
+            All(vec![F(Fact::MayClaim), F(offered)]),
+            |recovery| practice_violation(id, code, penalty_amount, recovery),
+        )
+        .into_iter()
+        .collect();
         rules.push(rule(id, clauses));
     }
     rules
@@ -299,7 +262,7 @@ pub fn mcr_144() -> Ruleset {
     )
 }
 
-/// Botzone uses a private descending cursor for both normal and kong draws.
+/// 136-tile competition MCR uses a private descending cursor for both normal and kong draws.
 pub fn mcr_botzone_136() -> Ruleset {
     let mut wall = WallProcedure::standard_136();
     wall.dice.num_dice = 0;
@@ -311,7 +274,7 @@ pub fn mcr_botzone_136() -> Ruleset {
         rule("deal", vec![
             setup(Effect::SetTileInventory(TileInventorySpec::Standard136)),
             setup(Effect::SetWallProcedure(wall)),
-            reference("8pt ron 16+8+8. Botzone uses 4 independent per-seat segment cursors. Each 34-tile segment runs backwards from offset 33 through 21 for the deal, then 20 down to 0 for draws and kong replacements.", 32),
+            reference("8pt ron 16+8+8. Competition 136-tile MCR uses 4 independent per-seat segment cursors. Each 34-tile segment runs backwards from offset 33 through 21 for the deal, then 20 down to 0 for draws and kong replacements.", 32),
         ]),
         mcr_win(),
         mcr_patterns(false),
@@ -361,7 +324,7 @@ const MCR: [(&str, i128, &[usize]); 81] = [
     ("xiao_san_yuan", 64, &[54, 59]),
     ("zi_yi_se", 64, &[49, 55, 73]),
     ("si_an_ke", 64, &[33, 49, 62, 66]),
-    ("yi_se_shuang_long_hui", 64, &[19, 22, 63, 69, 72, 76]),
+    ("yi_se_shuang_long_hui", 64, &[22, 63, 69, 72, 76]),
     ("yi_se_si_tong_shun", 48, &[23, 24, 64, 69]), // 14 一色四同顺
     ("yi_se_si_jie_gao", 48, &[23, 24, 49]),
     ("yi_se_si_bu_gao", 32, &[30, 71, 72]), // 16 一色四步高
@@ -386,7 +349,7 @@ const MCR: [(&str, i128, &[usize]); 81] = [
     ("zu_he_long", 12, &[]),
     ("da_yu_wu", 12, &[76]),
     ("xiao_yu_wu", 12, &[76]),
-    ("san_feng_ke", 12, &[]),
+    ("san_feng_ke", 12, &[73]),
     ("hua_long", 8, &[]), // 39 花龙
     ("tui_bu_dao", 8, &[75]),
     ("san_se_san_tong_shun", 8, &[70]),
@@ -569,7 +532,10 @@ fn regional_scores(
                 pair_ranks: None,
             }),
             "ping_hu" => Predicate::All(vec![
-                Predicate::Fact(Fact::DiscardWin),
+                Predicate::Any(vec![
+                    Predicate::Fact(Fact::DiscardWin),
+                    Predicate::Fact(Fact::RobAddedKongWin),
+                ]),
                 condition("wu_hua"),
                 condition("wu_zi"),
                 condition("ping_hu"),
@@ -605,14 +571,15 @@ pub fn hong_kong_qingzhang() -> Ruleset {
         &[
             ("wu_hua", 1, &[]),
             ("ping_hu", 1, &[]),
-            ("gang_shang_hua", 2, &[]),
+            ("gang_shang_hua", 2, &["zi_mo"]),
             ("hun_yi_se", 3, &[]),
             ("dui_dui_hu", 3, &[]),
             ("xiao_san_yuan", 3, &[]),
             ("hun_yao_jiu", 3, &[]),
             ("da_san_yuan", 5, &[]),
+            ("xiao_si_xi", 6, &[]),
             ("qing_yi_se", 7, &["hun_yi_se"]),
-            ("si_an_ke", 8, &[]),
+            ("si_an_ke", 8, &["dui_dui_hu", "men_qing"]),
             ("zi_yi_se", 10, &[]),
             ("da_si_xi", 13, &[]),
             ("shi_ba_luo_han", 13, &[]),
@@ -708,7 +675,7 @@ pub fn taiwan_16() -> Ruleset {
 mod tests {
     use super::*;
     use mahjong_rules_core::{classify_attempt, eval_predicate, inventory_len, RulesetExt};
-    use mahjong_types::{DrawWalkDirection, Ruling, StackReadOrder, StackSkipRule};
+    use mahjong_types::{DrawWalkDirection, Recipients, Ruling, StackReadOrder, StackSkipRule};
     use std::collections::BTreeSet;
 
     #[test]
