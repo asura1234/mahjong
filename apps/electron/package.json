@@ -1,0 +1,20 @@
+{
+  "name": "@mahjong/electron",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "main": "dist/node/apps/electron/src/main/main.js",
+  "scripts": {
+    "build:renderer": "vite build",
+    "build:node": "tsc -p tsconfig.node.json",
+    "build": "pnpm run build:renderer && pnpm run build:node"
+  },
+  "dependencies": {
+    "@mahjong/engine-bridge": "workspace:*",
+    "@mahjong/game-storage": "workspace:*",
+    "@mahjong/mahjong-app": "workspace:*",
+    "@mahjong/ui-contract": "workspace:*",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0"
+  }
+}
