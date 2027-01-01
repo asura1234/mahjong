@@ -1,7 +1,6 @@
 import type { SavedGameSummary, StoredGamePayload } from '@mahjong/ui-contract';
 
 import {
-  computeAppendableSuffix,
   sanitizeGameDirName,
   sortSummariesDesc,
   type GameStoragePort,
@@ -34,16 +33,11 @@ export function createMemoryGameStorage(): GameStoragePort {
     },
     saveGame: (payload: StoredGamePayload) => {
       const key = sanitizeGameDirName(payload.summary.game_id);
-      const existing = dirs.get(key);
-      const suffix =
-        existing !== undefined
-          ? computeAppendableSuffix(existing.eventsJsonl, payload.events_jsonl)
-          : null;
-      const eventsJsonl =
-        existing !== undefined && suffix !== null
-          ? `${existing.eventsJsonl}${suffix}`
-          : payload.events_jsonl;
-      dirs.set(key, { summary: payload.summary, meta: payload.meta, eventsJsonl });
+      dirs.set(key, {
+        summary: payload.summary,
+        meta: payload.meta,
+        eventsJsonl: payload.events_jsonl,
+      });
       return Promise.resolve();
     },
     deleteGame: (gameId: string) => {

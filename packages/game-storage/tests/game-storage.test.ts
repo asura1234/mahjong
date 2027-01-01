@@ -166,17 +166,38 @@ describe('game-storage memory, OPFS, and Node filesystem adapters', () => {
     await opfs.deleteGame('opfs-1');
     expect(await opfs.listGames()).toHaveLength(0);
 
-    // Undefined getter, null root, non-Error throw, and throwing removeEntry.
-    const undefOpfs = createOpfsGameStorage(undefined, logger);
+    // Undefined getter, null root, rejected getRootDir, and removeEntry NotFoundError vs hard error.
+    const warnings: { readonly category: string; readonly msg: string }[] = [];
+    const spyLogger = {
+      debug: () => undefined,
+      info: () => undefined,
+      warn: (category: string, msg: string) => {
+        warnings.push({ category, msg });
+      },
+      error: () => undefined,
+    };
+    const undefOpfs = createOpfsGameStorage(undefined, spyLogger);
     expect(await undefOpfs.listGames()).toEqual([]);
-    const nullOpfs = createOpfsGameStorage(() => Promise.resolve(null), logger);
+    const nullOpfs = createOpfsGameStorage(() => Promise.resolve(null), spyLogger);
     expect(await nullOpfs.listGames()).toEqual([]);
-    const strThrow = createOpfsGameStorage(() => Promise.reject(new Error('denied')), logger);
-    await strThrow.saveGame(makePayload('fb-1', '{"seq":1}\n', '2027-01-01T01:00:00Z'));
-    expect((await strThrow.listGames()).map((g) => g.game_id)).toEqual(['fb-1']);
-    expect((await strThrow.loadGame('fb-1'))?.summary.game_id).toBe('fb-1');
-    await strThrow.deleteGame('fb-1');
-    expect(await strThrow.rebuildIndex()).toHaveLength(0);
+    const deniedOpfs = createOpfsGameStorage(() => Promise.reject(new Error('denied')), spyLogger);
+    await deniedOpfs.saveGame(makePayload('fb-1', '{"seq":1}\n', '2027-01-01T01:00:00Z'));
+    expect((await deniedOpfs.listGames()).map((g) => g.game_id)).toEqual(['fb-1']);
+    expect((await deniedOpfs.loadGame('fb-1'))?.summary.game_id).toBe('fb-1');
+    await deniedOpfs.deleteGame('fb-1');
+    expect(await deniedOpfs.rebuildIndex()).toHaveLength(0);
+    expect(warnings.filter((w) => w.category === 'game-storage').length).toBeGreaterThanOrEqual(3);
+
+    const notFoundDir: OpfsDirectoryHandleLike = {
+      ...fakeRoot,
+      getDirectoryHandle: () =>
+        Promise.resolve({
+          ...fakeRoot,
+          removeEntry: () => Promise.reject(new DOMException('missing', 'NotFoundError')),
+        }),
+    };
+    const notFoundOpfs = createOpfsGameStorage(() => Promise.resolve(notFoundDir), spyLogger);
+    await expect(notFoundOpfs.deleteGame('missing')).resolves.toBeUndefined();
 
     const errRemoveDir: OpfsDirectoryHandleLike = {
       ...fakeRoot,
@@ -186,8 +207,8 @@ describe('game-storage memory, OPFS, and Node filesystem adapters', () => {
           removeEntry: () => Promise.reject(new Error('busy')),
         }),
     };
-    const errDelOpfs = createOpfsGameStorage(() => Promise.resolve(errRemoveDir), logger);
-    await errDelOpfs.deleteGame('any');
+    const errDelOpfs = createOpfsGameStorage(() => Promise.resolve(errRemoveDir), spyLogger);
+    await expect(errDelOpfs.deleteGame('any')).rejects.toThrow('busy');
   });
 
   it('writes game.json + append-only events.jsonl on disk under isolated profile dir', async () => {

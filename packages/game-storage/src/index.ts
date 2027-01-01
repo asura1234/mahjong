@@ -7,6 +7,7 @@ export {
 } from './opfs-storage.js';
 export {
   computeAppendableSuffix,
+  isSavedGameSummary,
   parseGameJson,
   sanitizeGameDirName,
   serializeGameJson,

@@ -74,12 +74,38 @@ async function appendOrWriteEvents(
   await writeTextFile(dir, 'events.jsonl', nextEventsJsonl);
 }
 
+function isNotFoundError(error: unknown): boolean {
+  return (
+    error !== null &&
+    typeof error === 'object' &&
+    'name' in error &&
+    error.name === 'NotFoundError'
+  );
+}
+
 export function createOpfsGameStorage(
   getRootDir: (() => Promise<OpfsDirectoryHandleLike | null>) | undefined,
   logger: LoggerPort,
 ): GameStoragePort {
   const fallback = createMemoryGameStorage();
   let gamesDirPromise: Promise<OpfsDirectoryHandleLike | null> | null = null;
+  const gameQueues = new Map<string, Promise<void>>();
+
+  const enqueueGame = (key: string, work: () => Promise<void>): Promise<void> => {
+    const prev = gameQueues.get(key) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(work);
+    const tail = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    gameQueues.set(key, tail);
+    void tail.finally(() => {
+      if (gameQueues.get(key) === tail) {
+        gameQueues.delete(key);
+      }
+    });
+    return next;
+  };
 
   const getGamesDir = (): Promise<OpfsDirectoryHandleLike | null> => {
     if (gamesDirPromise !== null) {
@@ -87,11 +113,17 @@ export function createOpfsGameStorage(
     }
     gamesDirPromise = (async () => {
       if (getRootDir === undefined) {
+        logger.warn('game-storage', 'OPFS unavailable, falling back to memory storage', {
+          reason: 'getRootDir callback not provided',
+        });
         return null;
       }
       try {
         const root = await getRootDir();
         if (root === null) {
+          logger.warn('game-storage', 'OPFS unavailable, falling back to memory storage', {
+            reason: 'OPFS root directory returned null',
+          });
           return null;
         }
         return await root.getDirectoryHandle('mahjong-games', { create: true });
@@ -165,12 +197,13 @@ export function createOpfsGameStorage(
         await fallback.saveGame(payload);
         return;
       }
-      const sub = await gamesDir.getDirectoryHandle(sanitizeGameDirName(payload.summary.game_id), {
-        create: true,
+      const key = sanitizeGameDirName(payload.summary.game_id);
+      await enqueueGame(key, async () => {
+        const sub = await gamesDir.getDirectoryHandle(key, { create: true });
+        // Durable append to events.jsonl before updating game.json (matches game-history contract).
+        await appendOrWriteEvents(sub, payload.events_jsonl);
+        await writeTextFile(sub, 'game.json', serializeGameJson(payload));
       });
-      // Durable append to events.jsonl before updating game.json (matches game-history contract).
-      await appendOrWriteEvents(sub, payload.events_jsonl);
-      await writeTextFile(sub, 'game.json', serializeGameJson(payload));
     },
     deleteGame: async (gameId: string) => {
       const gamesDir = await getGamesDir();
@@ -178,11 +211,21 @@ export function createOpfsGameStorage(
         await fallback.deleteGame(gameId);
         return;
       }
-      try {
-        await gamesDir.removeEntry(sanitizeGameDirName(gameId), { recursive: true });
-      } catch {
-        return;
-      }
+      const key = sanitizeGameDirName(gameId);
+      await enqueueGame(key, async () => {
+        try {
+          await gamesDir.removeEntry(key, { recursive: true });
+        } catch (error: unknown) {
+          if (isNotFoundError(error)) {
+            return;
+          }
+          logger.warn('game-storage', 'OPFS deleteGame failed', {
+            game_id: gameId,
+            reason: error instanceof Error ? error.message : String(error),
+          });
+          throw error;
+        }
+      });
     },
     rebuildIndex: async () => {
       const gamesDir = await getGamesDir();

@@ -8,8 +8,30 @@ export interface PersistedGameJson {
   readonly meta: Readonly<Record<string, unknown>>;
 }
 
+function isPlainObject(value: unknown): value is Readonly<Record<string, unknown>> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+export function isSavedGameSummary(value: unknown): value is SavedGameSummary {
+  if (!isPlainObject(value)) {
+    return false;
+  }
+  return (
+    typeof value['game_id'] === 'string' &&
+    typeof value['preset_id'] === 'string' &&
+    typeof value['preset_name'] === 'string' &&
+    (value['status'] === 'in_progress' || value['status'] === 'finished') &&
+    typeof value['updated_at'] === 'string' &&
+    typeof value['branch_count'] === 'number' &&
+    typeof value['active_branch'] === 'number' &&
+    typeof value['practice_god_view_used'] === 'boolean'
+  );
+}
+
 export function sanitizeGameDirName(gameId: string): string {
-  const cleaned = gameId.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const cleaned = gameId
+    .replace(/[^a-zA-Z0-9._-]/g, '_')
+    .replace(/^\.+/, (dots) => '_'.repeat(dots.length));
   return cleaned.length > 0 ? cleaned : 'unnamed-game';
 }
 
@@ -26,16 +48,16 @@ export function parseGameJson(raw: string): PersistedGameJson | null {
   try {
     const parsed: unknown = JSON.parse(raw);
     if (
-      parsed !== null &&
-      typeof parsed === 'object' &&
-      'summary' in parsed &&
-      'meta' in parsed &&
-      parsed.summary !== null &&
-      typeof parsed.summary === 'object' &&
-      parsed.meta !== null &&
-      typeof parsed.meta === 'object'
+      isPlainObject(parsed) &&
+      parsed['schema_version'] === 1 &&
+      isSavedGameSummary(parsed['summary']) &&
+      isPlainObject(parsed['meta'])
     ) {
-      return parsed as PersistedGameJson;
+      return {
+        schema_version: 1,
+        summary: parsed['summary'],
+        meta: parsed['meta'],
+      };
     }
     return null;
   } catch {
