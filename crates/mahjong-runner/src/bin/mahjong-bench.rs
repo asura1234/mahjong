@@ -15,6 +15,11 @@ struct Args {
     all_presets: bool,
 }
 
+#[expect(
+    clippy::print_stdout,
+    clippy::exit,
+    reason = "CLI benchmark binary prints usage and exits on --help"
+)]
 fn parse_args() -> Result<Args, String> {
     let mut args = Args {
         games: 1000,
@@ -29,18 +34,18 @@ fn parse_args() -> Result<Args, String> {
             "--games" => {
                 let val = iter
                     .next()
-                    .ok_or_else(|| "--games requires a value".to_string())?;
+                    .ok_or_else(|| "--games requires a value".to_owned())?;
                 args.games = val
                     .parse::<usize>()
-                    .map_err(|_| format!("invalid --games value: {val}"))?;
+                    .map_err(|_parse_error| format!("invalid --games value: {val}"))?;
             }
             "--seed" => {
                 let val = iter
                     .next()
-                    .ok_or_else(|| "--seed requires a value".to_string())?;
+                    .ok_or_else(|| "--seed requires a value".to_owned())?;
                 args.seed = val
                     .parse::<u64>()
-                    .map_err(|_| format!("invalid --seed value: {val}"))?;
+                    .map_err(|_parse_error| format!("invalid --seed value: {val}"))?;
             }
             "--verify-every-step" => {
                 args.verify_every_step = true;
@@ -82,6 +87,76 @@ fn format_beans(stats: &BatchStats) -> String {
         .join(" ")
 }
 
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI benchmark binary writes results to stdout and diagnostics to stderr"
+)]
+fn presets_failed(args: &Args) -> bool {
+    let mut failed = false;
+    match resolve_all_presets() {
+        Ok(presets) => {
+            println!(
+                "\nRunning 1-game smoke across all {} presets...",
+                presets.len()
+            );
+            let mut ok_count = 0usize;
+            for (idx, preset) in presets.iter().enumerate() {
+                let seed = args.seed.wrapping_add(idx as u64);
+                match run_batch(
+                    preset,
+                    MatchupConfig::FourDrawDiscard,
+                    1,
+                    seed,
+                    args.verify_every_step,
+                ) {
+                    Ok(s)
+                        if s.tile_conservation_failures == 0
+                            && s.ledger_conservation_failures == 0 =>
+                    {
+                        ok_count += 1;
+                    }
+                    Ok(s) => {
+                        match &s.first_conservation_failure {
+                            Some(diag) => eprintln!(
+                                "FAIL: preset {} (matchup={}, seed={seed}) conservation failures (tile={}, ledger={}, first: {diag})",
+                                preset.id.0,
+                                s.config,
+                                s.tile_conservation_failures,
+                                s.ledger_conservation_failures,
+                            ),
+                            None => eprintln!(
+                                "FAIL: preset {} (matchup={}, seed={seed}) conservation failures (tile={}, ledger={})",
+                                preset.id.0,
+                                s.config,
+                                s.tile_conservation_failures,
+                                s.ledger_conservation_failures,
+                            ),
+                        }
+                        failed = true;
+                    }
+                    Err(e) => {
+                        eprintln!("FAIL: preset {} (seed={seed}) errored: {e}", preset.id.0);
+                        failed = true;
+                    }
+                }
+            }
+            println!("All-presets smoke: {ok_count}/{} passed.", presets.len());
+        }
+        Err(e) => {
+            eprintln!("FAIL: resolve_all_presets errored: {e}");
+            failed = true;
+        }
+    }
+
+    failed
+}
+
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "CLI benchmark binary writes results to stdout and diagnostics to stderr"
+)]
 fn main() -> ExitCode {
     let args = match parse_args() {
         Ok(a) => a,
@@ -182,60 +257,7 @@ fn main() -> ExitCode {
     }
 
     if args.all_presets {
-        match resolve_all_presets() {
-            Ok(presets) => {
-                println!(
-                    "\nRunning 1-game smoke across all {} presets...",
-                    presets.len()
-                );
-                let mut ok_count = 0usize;
-                for (idx, preset) in presets.iter().enumerate() {
-                    let seed = args.seed.wrapping_add(idx as u64);
-                    match run_batch(
-                        preset,
-                        MatchupConfig::FourDrawDiscard,
-                        1,
-                        seed,
-                        args.verify_every_step,
-                    ) {
-                        Ok(s)
-                            if s.tile_conservation_failures == 0
-                                && s.ledger_conservation_failures == 0 =>
-                        {
-                            ok_count += 1;
-                        }
-                        Ok(s) => {
-                            match &s.first_conservation_failure {
-                                Some(diag) => eprintln!(
-                                    "FAIL: preset {} (matchup={}, seed={seed}) conservation failures (tile={}, ledger={}, first: {diag})",
-                                    preset.id.0,
-                                    s.config,
-                                    s.tile_conservation_failures,
-                                    s.ledger_conservation_failures,
-                                ),
-                                None => eprintln!(
-                                    "FAIL: preset {} (matchup={}, seed={seed}) conservation failures (tile={}, ledger={})",
-                                    preset.id.0,
-                                    s.config,
-                                    s.tile_conservation_failures,
-                                    s.ledger_conservation_failures,
-                                ),
-                            }
-                            failed = true;
-                        }
-                        Err(e) => {
-                            eprintln!("FAIL: preset {} (seed={seed}) errored: {e}", preset.id.0);
-                            failed = true;
-                        }
-                    }
-                }
-                println!("All-presets smoke: {ok_count}/{} passed.", presets.len());
-            }
-            Err(e) => {
-                eprintln!("FAIL: resolve_all_presets errored: {e}");
-                failed = true;
-            }
-        }
+        failed |= presets_failed(&args);
     }
 
     if failed {

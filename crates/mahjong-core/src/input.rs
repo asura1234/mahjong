@@ -52,8 +52,7 @@ mod tests {
     };
 
     fn sample_decision(
-        in_furiten: bool,
-        missed_win_pass: bool,
+        own: SeatRestrictions,
         discards: Vec<VisibleDiscard>,
         history: Vec<mahjong_types::VisibleEvent>,
     ) -> Decision {
@@ -86,11 +85,7 @@ mod tests {
                 kind: TileKind::suited(Suit::Wan, 5),
             }],
             drawn: Some(SeatTileId(1)),
-            own: SeatRestrictions {
-                in_furiten,
-                missed_win_pass,
-                ..Default::default()
-            },
+            own,
             layout: HandLayout {
                 rows: vec![vec![SeatTileId(1)]],
             },
@@ -102,7 +97,7 @@ mod tests {
                     score: NativeScore(1000),
                     concealed_count: 1,
                     melds: Vec::new(),
-                    discards: discards.clone(),
+                    discards,
                     revealed: Vec::new(),
                     declared: Vec::new(),
                     missing_suit: None,
@@ -187,7 +182,15 @@ mod tests {
             claimed: false,
             riichi_declaration: false,
         }];
-        let decision = sample_decision(true, true, discards, vec![]);
+        let decision = sample_decision(
+            SeatRestrictions {
+                in_furiten: true,
+                missed_win_pass: true,
+                ..Default::default()
+            },
+            discards,
+            vec![],
+        );
 
         // Waiting on 3p when 3p is in the pool -> ambiguous!
         assert!(check_decision_pooled_ambiguity(
@@ -271,8 +274,7 @@ mod tests {
             TileKind::suited(Suit::Tong, 2),
         ];
         let decision = sample_decision(
-            false,
-            false,
+            SeatRestrictions::default(),
             vec![],
             vec![VisibleEvent::Public(PublicFact::KongCandidates {
                 seat: SeatId::SOUTH,

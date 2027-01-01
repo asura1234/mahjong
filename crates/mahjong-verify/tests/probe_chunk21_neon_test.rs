@@ -264,9 +264,9 @@ fn pooled_policy_input_attempts_order_does_not_leak_furiten_attribution() {
     // Game B: Turn 1 E discards 2s (NOT furiten), S discards 5m (E passes temporary),
     //         W discards 8p, N discards 9s;
     //         Turn 2 E draws & discards 1m (clears temporary missed_win_pass), S draws & discards 5m.
-    let mut east_b = east_tenpai.clone();
+    let mut east_b = east_tenpai;
     east_b.push(t(2));
-    let mut south_b = filler_s.clone();
+    let mut south_b = filler_s;
     south_b.push(m(5));
     let wall_b = ring(&rules, [east_b, south_b, filler_w, filler_n], &draws);
     let mut game_b = Table::start(rules, wall_b);

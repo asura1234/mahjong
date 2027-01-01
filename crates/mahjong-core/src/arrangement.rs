@@ -71,6 +71,11 @@ pub(crate) fn apply_edit(
     Ok(())
 }
 
+// Layout and discard events have always stored the low byte of each coordinate.
+pub(crate) fn layout_index(index: usize) -> u8 {
+    index.to_le_bytes()[0]
+}
+
 /// Project a committed [`LayoutEdit`] into an opponent-observable [`VisibleMovement`]
 /// (strips private tile handles, hidden faces, and edit origin).
 pub(crate) fn describe_visible_movement(
@@ -85,8 +90,8 @@ pub(crate) fn describe_visible_movement(
             Some(VisibleMovement {
                 seat,
                 kind: MovementKind::Move,
-                from_row: Some(from_row as u8),
-                from_slot: Some(from_slot as u8),
+                from_row: Some(layout_index(from_row)),
+                from_slot: Some(layout_index(from_slot)),
                 to_row: Some(row),
                 to_slot: Some(gap),
             })
@@ -96,8 +101,8 @@ pub(crate) fn describe_visible_movement(
             Some(VisibleMovement {
                 seat,
                 kind: MovementKind::Split,
-                from_row: Some(from_row as u8),
-                from_slot: Some(from_slot as u8),
+                from_row: Some(layout_index(from_row)),
+                from_slot: Some(layout_index(from_slot)),
                 to_row: Some(1),
                 to_slot: Some(0),
             })
@@ -108,7 +113,7 @@ pub(crate) fn describe_visible_movement(
             from_row: Some(1),
             from_slot: Some(0),
             to_row: Some(0),
-            to_slot: before.rows.first().map(|r| r.len() as u8),
+            to_slot: before.rows.first().map(|r| layout_index(r.len())),
         }),
     }
 }
@@ -179,8 +184,8 @@ pub(crate) fn insert_retained_draw(
 
     let edit = LayoutEdit::Move {
         tile: drawn,
-        row: dst_row as u8,
-        gap: dst_gap as u8,
+        row: layout_index(dst_row),
+        gap: layout_index(dst_gap),
     };
 
     let next = layout.apply(edit)?;

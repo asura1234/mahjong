@@ -57,9 +57,12 @@ impl Bot<DrawDiscardInput> for DrawDiscardBot {
         if let Some(min_handle) = input
             .legal
             .iter()
-            .filter_map(|a| match a {
-                Action::Discard(h) => Some(*h),
-                _ => None,
+            .filter_map(|a| {
+                if let Action::Discard(h) = a {
+                    Some(*h)
+                } else {
+                    None
+                }
             })
             .min()
         {

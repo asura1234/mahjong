@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use mahjong_types::{EngineError, SeatId, SeatMap};
 
-#[allow(dead_code)]
 static NEXT_SESSION_NONCE: AtomicU64 = AtomicU64::new(1);
 
 /// Opaque runtime-only binding identifying one live `Game` instance's current seat-binding epoch.
@@ -26,10 +25,10 @@ impl fmt::Debug for SessionBinding {
     }
 }
 
-#[allow(dead_code)]
 impl SessionBinding {
     /// Create a runtime session binding with an explicit nonce (crate-internal only).
-    pub(crate) const fn new_runtime(session_nonce: u64) -> Self {
+    #[cfg(test)]
+    const fn new_runtime(session_nonce: u64) -> Self {
         Self {
             nonce: session_nonce,
         }
@@ -64,7 +63,6 @@ impl fmt::Debug for SeatAccess {
     }
 }
 
-#[allow(dead_code)]
 impl SeatAccess {
     /// Issue a new [`SeatAccess`] token for `(session, seat)` (crate-internal only).
     pub(crate) const fn issue_seat_access(session: SessionBinding, seat: SeatId) -> Self {
@@ -100,7 +98,8 @@ impl SeatAccess {
     }
 
     /// Authorized seat of this token (crate-internal only).
-    pub(crate) const fn seat(&self) -> SeatId {
+    #[cfg(test)]
+    const fn seat(&self) -> SeatId {
         self.seat
     }
 }

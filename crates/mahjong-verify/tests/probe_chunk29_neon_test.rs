@@ -121,7 +121,7 @@ fn xueliu_dealer_second_self_draw_does_not_repeat_heavenly_hand() {
     south.push(b(6));
     let mut west = base.clone();
     west.push(b(7));
-    let mut north = base.clone();
+    let mut north = base;
     north.push(b(8));
 
     let (mut game, seats) =

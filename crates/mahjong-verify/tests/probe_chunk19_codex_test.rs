@@ -291,7 +291,7 @@ fn regional_fuzhou_three_gold_in_deal_wins_before_east_discards() {
             linked_kong_event: None,
             dora_indicators: vec![],
             ura_dora_indicators: vec![],
-            wildcards: d.tree_search_input().scoring_context.wildcards.clone(),
+            wildcards: d.tree_search_input().scoring_context.wildcards,
             post_win_flips: vec![],
         },
     };

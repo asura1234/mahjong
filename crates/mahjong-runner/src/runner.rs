@@ -297,14 +297,12 @@ impl Runner {
         // Checkpoint events already include replies buffered in the open window.
         let mut decisions_taken = 0u32;
         for event in &snapshot.events {
-            match event.kind {
-                EventKind::Attempted(_) => {
-                    if let Some(cause) = &event.cause {
-                        attempted_causes.insert(cause.clone());
-                    }
+            if let EventKind::Attempted(_) = event.kind {
+                if let Some(cause) = &event.cause {
+                    attempted_causes.insert(cause.clone());
                 }
-                EventKind::Expired(_) => {}
-                _ => continue,
+            } else if !matches!(event.kind, EventKind::Expired(_)) {
+                continue;
             }
             decisions_taken = decisions_taken.saturating_add(1);
         }
@@ -341,7 +339,7 @@ impl Runner {
                         .get(pending_ob)
                         .copied()
                         .unwrap_or(0)
-                        .saturating_add(arrange_count.min(u32::MAX as usize) as u32);
+                        .saturating_add(u32::try_from(arrange_count).unwrap_or(u32::MAX));
                 }
             }
         }
@@ -447,7 +445,12 @@ impl Runner {
                         discard_mode: DiscardMode::Pooled,
                         ..
                     } => Some(decision.meld_projection()),
-                    _ => None,
+                    RequestKind::Human
+                    | RequestKind::Policy {
+                        discard_mode: DiscardMode::OrderedBySeat,
+                        ..
+                    }
+                    | RequestKind::DrawDiscard => None,
                 },
                 key: key.clone(),
                 obligation,
@@ -887,19 +890,14 @@ impl Runner {
 
 #[cfg(test)]
 mod tests {
-    use std::time::{Duration, Instant};
 
-    use mahjong_core::Game;
     use mahjong_rules_core::resolve_ruleset;
     use mahjong_rules_presets::sichuan_xuezhan;
-    use mahjong_types::{
-        BotId, GameConfig, GameId, NativeScore, SeatId, SeatMap, ShuffleSeed, SortPlan,
-        StartingSeat,
-    };
+    use mahjong_types::{BotId, GameConfig, NativeScore, SortPlan, StartingSeat};
 
     use super::*;
-    use crate::controller::{DrawDiscardBot, FaultInjectingBot, FaultMode, SeatBot};
-    use crate::watchdog::{FakeClock, MonotonicClock, RunLimits};
+    use crate::controller::{DrawDiscardBot, FaultInjectingBot, FaultMode};
+    use crate::watchdog::{FakeClock, MonotonicClock};
 
     fn test_runner(limits: RunLimits) -> Runner {
         let ruleset = resolve_ruleset(&sichuan_xuezhan(), &[]).expect("valid sichuan ruleset");

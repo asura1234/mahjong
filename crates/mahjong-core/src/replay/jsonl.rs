@@ -1,9 +1,16 @@
 //! One newline-terminated UTF-8 value per record. Streams belong to the host.
 use crate::{game::VERSION, Game};
-use mahjong_types::*;
+use mahjong_types::{
+    ArchiveCatalog, BranchId, BranchMeta, Event, EventId, FullRecord, GameId, GameMeta, GameSource,
+    GameStatus, HistoryError, RecordView, ReplayPoint, SavedPosition, SeatId, SeatMap, SeatRecord,
+    SortPlan, StartingSeat, VisibleEvent, HISTORY_FORMAT_VERSION,
+};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::io::{BufRead, Write};
-use HistoryError::*;
+use HistoryError::{
+    BrokenSequence, IncompatibleEngine, InvalidLine, InvalidPosition, Io, MissingDefinition,
+    UnsupportedVersion, WrongView,
+};
 
 pub struct ReplayJsonl;
 type ResultOf<T> = Result<T, HistoryError>;
@@ -55,7 +62,7 @@ fn line(src: &mut impl BufRead, n: u64) -> ResultOf<Option<Vec<u8>>> {
     Ok(Some(data))
 }
 fn parse<T: DeserializeOwned>(data: &[u8], n: u64) -> ResultOf<T> {
-    serde_json::from_slice(data).map_err(|_| InvalidLine(n))
+    serde_json::from_slice(data).map_err(|_json_error| InvalidLine(n))
 }
 fn version(v: u32) -> ResultOf<()> {
     if v != HISTORY_FORMAT_VERSION {
@@ -95,7 +102,7 @@ fn verify(record: &FullRecord) -> ResultOf<Game> {
     }
     version(m.format_version)?;
     engine_version(&m.engine_version)?;
-    Game::replay(record, m.resume_point).map_err(|_| BrokenSequence)
+    Game::replay(record, m.resume_point).map_err(|_replay_error| BrokenSequence)
 }
 fn seat_check(r: &SeatRecord) -> ResultOf<()> {
     version(r.format_version)?;
@@ -131,7 +138,7 @@ fn seat_check(r: &SeatRecord) -> ResultOf<()> {
 fn checked_position(mut start: SavedPosition) -> ResultOf<SavedPosition> {
     version(start.snapshot.format_version)?;
     engine_version(&start.snapshot.engine_version)?;
-    let game = Game::training_start(&start).map_err(|_| InvalidPosition)?;
+    let game = Game::training_start(&start).map_err(|_restore_error| InvalidPosition)?;
     start.snapshot = game.snapshot();
     Ok(start)
 }
@@ -237,7 +244,7 @@ impl ReplayJsonl {
         let access = game.bind_seats();
         let events = game
             .view(access.get(seat).ok_or(WrongView)?)
-            .map_err(|_| WrongView)?
+            .map_err(|_access_error| WrongView)?
             .history;
         let m = &record.meta;
         write(

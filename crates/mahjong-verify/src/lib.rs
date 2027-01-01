@@ -170,7 +170,7 @@ pub(crate) fn handle(hand: &[TileRef], k: TileKind) -> SeatTileId {
 
 /// Swap East's and South's first discards so only the first East is in
 /// discard furiten when South offers 5m again. Both pools contain the same tiles.
-pub fn furiten_pair(starting_score: NativeScore) -> (Decision, Decision) {
+pub(crate) fn furiten_pair(starting_score: NativeScore) -> (Decision, Decision) {
     let rules = riichi_wrc_2025().resolve(&[]).unwrap();
     let play = |east_discard, south_discard| {
         let mut east = waiting_on_five(p);
@@ -190,3 +190,7 @@ pub fn furiten_pair(starting_score: NativeScore) -> (Decision, Decision) {
     };
     (play(m(5), t(1)), play(t(1), m(5)))
 }
+
+// Cargo also builds this file as a standalone test library, without either
+// integration target. Check the shared fixture's entry point in that build.
+const _: fn(NativeScore) -> (Decision, Decision) = furiten_pair;

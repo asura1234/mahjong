@@ -118,7 +118,9 @@ impl Wall {
         let reserved = procedure.dead_wall.reserved_tiles as usize;
         let dead_wall_start = total_tiles - reserved;
         let dead_wall_end = total_tiles;
-        let live_remaining = dead_wall_start as u16;
+        // A standalone wall can use all 65,536 physical IDs. Preserve the cursor's low 16 bits.
+        let [lo, hi, ..] = dead_wall_start.to_le_bytes();
+        let live_remaining = u16::from_le_bytes([lo, hi]);
 
         let cursor = WallCursor {
             head: 0,
@@ -472,7 +474,7 @@ impl Wall {
             return Err(EngineError::InvalidRecord);
         }
         validate_procedure_and_tiles(&procedure, &snap.wall_order, SeatId::EAST)
-            .map_err(|_| EngineError::InvalidRecord)?;
+            .map_err(|_error| EngineError::InvalidRecord)?;
         if snap.break_index >= total_tiles || !snap.break_index.is_multiple_of(2) {
             return Err(EngineError::InvalidRecord);
         }
@@ -747,7 +749,10 @@ fn ring_stack_to_seat_stack(seat_stacks: &[u8], ring_stack: usize) -> Option<(Se
     for seat in clockwise_seat_order(seat_stacks.len()) {
         let len = seat_stacks[seat] as usize;
         if ring_stack < offset + len {
-            return Some((SeatId(seat as u8), (ring_stack - offset) as u8));
+            return Some((
+                SeatId(seat.to_le_bytes()[0]),
+                u8::try_from(ring_stack - offset).ok()?,
+            ));
         }
         offset += len;
     }
@@ -783,7 +788,7 @@ fn compute_start_stack(
             }
             let first_roll = &dice_rolls[0];
             let last_roll = &dice_rolls[dice_rolls.len() - 1];
-            let total_sum: u32 = dice_rolls.iter().map(|r| r.sum() as u32).sum();
+            let total_sum: u32 = dice_rolls.iter().map(|r| u32::from(r.sum())).sum();
 
             let break_seat = match seat_count_rule {
                 SeatCountRule::FromDealerCounterClockwise => {
@@ -896,13 +901,9 @@ mod tests {
     fn sichuan_108_fixed_4_plus_3_exact_geometry() {
         let proc = WallProcedure::sichuan_practice();
         let tiles = make_108_tiles();
-        let mut wall = Wall::build_with_fixed_dice(
-            proc,
-            tiles.clone(),
-            SeatId::EAST,
-            vec![DiceRoll::new(vec![4, 3])],
-        )
-        .expect("valid sichuan wall");
+        let mut wall =
+            Wall::build_with_fixed_dice(proc, tiles, SeatId::EAST, vec![DiceRoll::new(vec![4, 3])])
+                .expect("valid sichuan wall");
 
         assert_eq!(wall.total_tile_count(), 108);
         assert_eq!(wall.peek_remaining_count(), 108);

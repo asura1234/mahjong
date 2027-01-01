@@ -343,7 +343,7 @@ fn pooled_policy_input_hides_jipinghu_win_when_prior_pass_discard_was_claimed() 
     let (mut game_a, access_a) = start(
         [
             vec![p(4), m(5)],
-            south_tenpai.clone(),
+            south_tenpai,
             vec![m(5)],
             vec![m(5), m(5), t(4)],
         ],

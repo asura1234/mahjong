@@ -227,7 +227,7 @@ fn bot_only_driver_rejects_human_seat_before_delivering_hand() {
             (
                 s,
                 if s == first {
-                    SeatBot::tree_search(HandObserver(seen.clone()))
+                    SeatBot::tree_search(HandObserver(Arc::clone(&seen)))
                 } else {
                     SeatBot::draw_discard(DrawDiscardBot::new())
                 },

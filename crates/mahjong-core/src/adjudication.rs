@@ -10,7 +10,13 @@ use mahjong_rules_core::{
     is_valid_meld_chi, quote_with_marker, shanten_with_wildcards, winning_tiles_with_wildcards,
     wuhan_neighbor, SetGroup,
 };
-use mahjong_types::*;
+use mahjong_types::{
+    Action, ActionKind, BlockReason, CompletedHand, Declaration, DeclarationKind, Dragon,
+    DrawCause, Effect, EngineError, EventId, EventKind, Fact, HandPattern, Hook, JokerSlot, Kong,
+    KongCandidate, KongReplacementChoice, Meld, MeldId, MeldKind, Phase, Ruling, SeatId,
+    SeatTileId, SortPlan, Suit, TileCounts, TileInventorySpec, TileKind, ViolationPlan, WinInput,
+    WinSource, Wind,
+};
 use std::collections::BTreeSet;
 
 fn kind(a: &Action) -> ActionKind {
@@ -125,7 +131,7 @@ impl Game {
         self.s
             .public_indicators
             .iter()
-            .any(|&m| m == k || wuhan_neighbor(m, false) == Some(k))
+            .any(|&m| m == k || matches!(wuhan_neighbor(m, false), Some(n) if n == k))
     }
     pub(crate) fn forced_special(&self, k: TileKind) -> bool {
         k == TileKind::Dragon(Dragon::Red)
@@ -148,13 +154,88 @@ impl Game {
             .any(|c| c.hook == Hook::Attempt(action))
     }
 
+    fn custom_action_fact(
+        &self,
+        p: SeatId,
+        a: &Action,
+        selected: Option<TileKind>,
+        held_flower: bool,
+        name: &str,
+    ) -> bool {
+        let seat = self.seat(p);
+        let held_or_winning = move |matches: fn(TileKind) -> bool| {
+            seat.hand.iter().any(|t| matches(t.2))
+                || *a == Action::Win && selected.is_some_and(matches)
+        };
+        match name {
+            "si_xi" => self.opening_types(p)[0],
+            "ban_ban_hu" => self.opening_types(p)[1],
+            "que_yi_se" => self.opening_types(p)[2],
+            "liu_liu_shun" => self.opening_types(p)[3],
+            "selected_hong_zhong" => selected == Some(TileKind::Dragon(Dragon::Red)),
+            "selected_fa_cai" => selected == Some(TileKind::Dragon(Dragon::Green)),
+            "selected_pi" | "selected_pi_zi" => selected.is_some_and(|k| self.pi(k)),
+            "holds_hong_zhong" => held_or_winning(|k| k == TileKind::Dragon(Dragon::Red)),
+            "holds_fa_cai" => held_or_winning(|k| k == TileKind::Dragon(Dragon::Green)),
+            "holds_pi" => {
+                seat.hand.iter().any(|t| self.pi(t.2))
+                    || *a == Action::Win && selected.is_some_and(|k| self.pi(k))
+            }
+            "passed_win_face" => selected.is_some_and(|k| {
+                self.s
+                    .passed_win
+                    .get(p)
+                    .is_some_and(|v| v.contains(&k.base_kind()))
+            }),
+            "passed_pong_face" => selected.is_some_and(|k| {
+                self.s
+                    .passed_pong
+                    .get(p)
+                    .is_some_and(|v| v.contains(&k.base_kind()))
+            }),
+            "flower_win_pending" => {
+                held_flower || self.s.flower_offer.is_some_and(|o| o.owner == p)
+            }
+            "other_seat_exposes_eighth_flower" => self.s.flower_offer.is_some_and(|o| o.owner != p),
+            "deferred_seven_flower_win" => self.s.deferred_seven.contains(&p),
+            "can_qiang_jin" => self
+                .qiang_jin_input(p)
+                .and_then(|input| self.score(&input).ok())
+                .is_some_and(|score| {
+                    score
+                        .patterns
+                        .iter()
+                        .any(|award| award.pattern.as_str() == "qiang_jin")
+                }),
+            "tile_is_jin" | "selected_lai_zi" | "selected_wildcard" => {
+                selected.is_some_and(|t| self.s.wildcards.contains(&t))
+            }
+            "selected_north" | "holds_north" | "can_extract_north" => {
+                selected == Some(TileKind::Wind(Wind::North))
+            }
+            _ => false,
+        }
+    }
+
     fn action_facts<'a>(
         &'a self,
         p: SeatId,
         a: &'a Action,
         valid: bool,
     ) -> impl Fn(&Fact) -> bool + 'a {
-        use Fact::*;
+        use Fact::{
+            ActiveSeatsEq, ActiveSeatsLte, AfterClaim, CanSelfDrawWin, CanWinOnOffered,
+            ChainedKong, ClosedHand, Custom, Declared, DiscardResponse, DiscardWin,
+            DrawCauseFlowerReplacement, DrawCauseKongReplacement, FirstDiscardAfterKong,
+            FlowerCountGte, HasAddedKong, HasConcealedKong, HasFlower, HasPairForOffered,
+            HasSequenceForOffered, HasSpecialKong, HasTripletForOffered, HiddenWallTileMatches,
+            HoldsMissingSuit, InFuriten, InMissedWinPass, IsDealer, IsReady, LastDiscard,
+            LastWallTile, MayClaim, NotDeclared, OpenHand, OpeningHandWin, OpeningPhase,
+            OwnDiscardTurn, OwnDrawTurn, PostChiSameTile, RobAddedKongWin, RobConcealedKongWin,
+            RobKongResponse, SeatHasMissingSuit, SeatIsReady, SeatIsWinner, SelfDraw,
+            ThirdWinnerTriggered, TileIsMissingSuit, WallExhausted, WallRemainingEq,
+            WallRemainingLte, WildcardCountEq, WildcardCountGte, WinningHandHasMissingSuit,
+        };
         let seat = self.seat(p);
         let r = &seat.restrictions;
         let selected = match a {
@@ -163,34 +244,53 @@ impl Game {
             | Action::ExposeFlower(h)
             | Action::ExtractBonus(h)
             | Action::Riichi(h) => seat.hand.iter().find(|t| t.1 == *h).map(|t| t.2),
-            _ => self.s.window.offer.map(|o| o.kind),
+            Action::Exchange(_)
+            | Action::ChooseMissingSuit(_)
+            | Action::Draw
+            | Action::Chi(_)
+            | Action::Pong(_)
+            | Action::Kong(
+                Kong::Unspecified | Kong::Open(_) | Kong::Concealed(_) | Kong::Added(..),
+            )
+            | Action::ChooseKongReplacement(_)
+            | Action::WinKongCandidate(_)
+            | Action::Win
+            | Action::FlowerWin
+            | Action::OpeningWin
+            | Action::Pass
+            | Action::Declare(_)
+            | Action::Arrange(_)
+            | Action::EndTurn => self.s.window.offer.map(|o| o.kind),
         };
         let held_flower = self.s.flower_offer.is_none()
             && seat
                 .drawn
                 .is_some_and(|h| seat.hand.iter().any(|t| t.1 == h && t.2.is_flower()));
-        let held_or_winning = move |matches: fn(TileKind) -> bool| {
-            seat.hand.iter().any(|t| matches(t.2))
-                || *a == Action::Win && selected.is_some_and(matches)
-        };
         let wild = move || {
             if *a == Action::OpeningWin
                 && self.rules.setup.tile_inventory == TileInventorySpec::Malaysian3p84
             {
-                if let EventKind::HandStarted(deal) = &self.events[0].kind {
-                    return deal
-                        .hands
-                        .get(p)
-                        .unwrap()
-                        .iter()
-                        .filter(|t| t.1 == TileKind::Joker(JokerSlot::General))
-                        .count() as u8;
+                #[expect(
+                    clippy::expect_used,
+                    reason = "HandStarted records every seat's hand before flower replacements"
+                )]
+                let hand = if let EventKind::HandStarted(deal) = &self.events[0].kind {
+                    deal.hands.get(p)
+                } else {
+                    None
                 }
+                .expect("Malaysian opening win requires the seat's initially dealt hand");
+                return hand
+                    .iter()
+                    .filter(|t| t.1 == TileKind::Joker(JokerSlot::General))
+                    .count()
+                    .to_le_bytes()[0];
             }
             seat.hand
                 .iter()
                 .filter(|t| self.s.wildcards.contains(&t.2))
-                .count() as u8
+                .count()
+                .to_le_bytes()[0]
         };
         let phase = self.s.phase;
         move |f: &Fact| match f {
@@ -238,57 +338,21 @@ impl Game {
                 .is_some_and(|k| selected.map(TileKind::base_kind) == Some(k.base_kind())),
             LastWallTile | LastDiscard => self.remaining() == 0,
             FirstDiscardAfterKong => self.s.linked.is_some(),
-            Custom { name, .. } => match name.as_str() {
-                "si_xi" => self.opening_types(p)[0],
-                "ban_ban_hu" => self.opening_types(p)[1],
-                "que_yi_se" => self.opening_types(p)[2],
-                "liu_liu_shun" => self.opening_types(p)[3],
-                "selected_hong_zhong" => selected == Some(TileKind::Dragon(Dragon::Red)),
-                "selected_fa_cai" => selected == Some(TileKind::Dragon(Dragon::Green)),
-                "selected_pi" | "selected_pi_zi" => selected.is_some_and(|k| self.pi(k)),
-                "holds_hong_zhong" => held_or_winning(|k| k == TileKind::Dragon(Dragon::Red)),
-                "holds_fa_cai" => held_or_winning(|k| k == TileKind::Dragon(Dragon::Green)),
-                "holds_pi" => {
-                    seat.hand.iter().any(|t| self.pi(t.2))
-                        || *a == Action::Win && selected.is_some_and(|k| self.pi(k))
-                }
-                "passed_win_face" => selected.is_some_and(|k| {
-                    self.s
-                        .passed_win
-                        .get(p)
-                        .is_some_and(|v| v.contains(&k.base_kind()))
-                }),
-                "passed_pong_face" => selected.is_some_and(|k| {
-                    self.s
-                        .passed_pong
-                        .get(p)
-                        .is_some_and(|v| v.contains(&k.base_kind()))
-                }),
-                "flower_win_pending" => {
-                    held_flower || self.s.flower_offer.is_some_and(|o| o.owner == p)
-                }
-                "other_seat_exposes_eighth_flower" => {
-                    self.s.flower_offer.is_some_and(|o| o.owner != p)
-                }
-                "deferred_seven_flower_win" => self.s.deferred_seven.contains(&p),
-                "can_qiang_jin" => self
-                    .qiang_jin_input(p)
-                    .and_then(|input| self.score(&input).ok())
-                    .is_some_and(|score| {
-                        score
-                            .patterns
-                            .iter()
-                            .any(|a| a.pattern.as_str() == "qiang_jin")
-                    }),
-                "tile_is_jin" | "selected_lai_zi" | "selected_wildcard" => {
-                    selected.is_some_and(|t| self.s.wildcards.contains(&t))
-                }
-                "selected_north" | "holds_north" | "can_extract_north" => {
-                    selected == Some(TileKind::Wind(Wind::North))
-                }
-                _ => false,
-            },
-            _ => false,
+            Custom { name, .. } => self.custom_action_fact(p, a, selected, held_flower, name),
+            SelfDraw
+            | DiscardWin
+            | RobAddedKongWin
+            | RobConcealedKongWin
+            | DrawCauseKongReplacement
+            | DrawCauseFlowerReplacement
+            | ChainedKong
+            | OpeningHandWin
+            | SeatHasMissingSuit
+            | SeatIsReady
+            | SeatIsWinner
+            | ThirdWinnerTriggered
+            | WallExhausted
+            | HiddenWallTileMatches(_) => false,
         }
     }
     fn rule_ruling(&self, p: SeatId, a: &Action, valid: bool) -> Ruling {
@@ -326,18 +390,17 @@ impl Game {
             .rules
             .iter()
             .flat_map(|r| &r.clauses)
-            .find_map(|c| match &c.effect {
-                Effect::Punish(plan)
-                    if c.hook == Hook::ObligationExpired
-                        && mahjong_rules_core::eval_predicate_with_patterns(
-                            &c.when,
-                            &facts,
-                            &|pattern| self.matches_action_pattern(p, pattern, false),
-                        ) =>
-                {
-                    Some(plan.clone())
-                }
-                _ => None,
+            .find_map(|c| {
+                let Effect::Punish(plan) = &c.effect else {
+                    return None;
+                };
+                (c.hook == Hook::ObligationExpired
+                    && mahjong_rules_core::eval_predicate_with_patterns(
+                        &c.when,
+                        &facts,
+                        &|pattern| self.matches_action_pattern(p, pattern, false),
+                    ))
+                .then(|| plan.clone())
             })
     }
     pub(crate) fn enumerate(&self, e: &mut Entry) {
@@ -437,7 +500,7 @@ impl Game {
                 Ruling::Punishable(plan) if *a == Action::Win => {
                     e.mistakes.push((Action::Win, plan))
                 }
-                _ => (),
+                Ruling::Impossible(_) | Ruling::Punishable(_) => (),
             }
             false
         });
@@ -486,7 +549,7 @@ impl Game {
                 {
                     self.expiry_plan(p)
                 }
-                _ => None,
+                Ruling::Impossible(_) | Ruling::Legal => None,
             };
             if let Some(plan) = plan {
                 e.mistakes.push((a, plan));
@@ -633,6 +696,38 @@ impl Game {
                 .win_input(p, false)
                 .is_some_and(|input| self.score(&input).is_ok())
     }
+    fn discard_declarations(&self, p: SeatId, h: SeatTileId, out: &mut Vec<Action>) {
+        let seat = self.seat(p);
+        for d in &self.rules.actions.declarations {
+            if d.requires_closed && !is_closed_hand(&seat.melds)
+                || d.kind == DeclarationKind::ChiTing && self.s.after_call != Some(MeldKind::Chi)
+                || d.kind == DeclarationKind::PongTing && self.s.after_call != Some(MeldKind::Pong)
+            {
+                continue;
+            }
+            if d.requires_ready {
+                let rest = seat.hand.iter().filter(|t| t.1 != h).map(|t| t.2).collect();
+                if !self.declaration_ready(p, d.kind, rest, &seat.melds) {
+                    continue;
+                }
+            }
+            if d.kind == DeclarationKind::Riichi {
+                out.push(Action::Riichi(h));
+            } else {
+                let exposed_tiles = if d.exposes_hand {
+                    seat.hand.iter().filter(|t| t.1 != h).map(|t| t.1).collect()
+                } else {
+                    vec![]
+                };
+                out.push(Action::Declare(Declaration {
+                    kind: d.kind,
+                    discard: Some(h),
+                    exposed_tiles,
+                }));
+            }
+        }
+    }
+
     fn turn_choices(&self, p: SeatId, out: &mut Vec<Action>) {
         let seat = self.seat(p);
         let r = &seat.restrictions;
@@ -676,37 +771,7 @@ impl Game {
                 {
                     out.push(Action::Discard(h));
                     if r.declared.is_empty() {
-                        for d in &self.rules.actions.declarations {
-                            if d.requires_closed && !is_closed_hand(&seat.melds)
-                                || d.kind == DeclarationKind::ChiTing
-                                    && self.s.after_call != Some(MeldKind::Chi)
-                                || d.kind == DeclarationKind::PongTing
-                                    && self.s.after_call != Some(MeldKind::Pong)
-                            {
-                                continue;
-                            }
-                            if d.requires_ready {
-                                let rest =
-                                    seat.hand.iter().filter(|t| t.1 != h).map(|t| t.2).collect();
-                                if !self.declaration_ready(p, d.kind, rest, &seat.melds) {
-                                    continue;
-                                }
-                            }
-                            if d.kind == DeclarationKind::Riichi {
-                                out.push(Action::Riichi(h));
-                            } else {
-                                let exposed_tiles = if d.exposes_hand {
-                                    seat.hand.iter().filter(|t| t.1 != h).map(|t| t.1).collect()
-                                } else {
-                                    vec![]
-                                };
-                                out.push(Action::Declare(Declaration {
-                                    kind: d.kind,
-                                    discard: Some(h),
-                                    exposed_tiles,
-                                }));
-                            }
-                        }
+                        self.discard_declarations(p, h, out);
                     }
                 }
                 if !replacement || self.s.after_call.is_some() {
@@ -830,7 +895,9 @@ impl Game {
                 .is_none_or(|s| k.suit() != Some(s))
     }
     fn response_choices(&self, p: SeatId, out: &mut Vec<Action>) {
-        let o = self.s.window.offer.unwrap();
+        let Some(o) = self.s.window.offer else {
+            return;
+        };
         let seat = self.seat(p);
         let r = &seat.restrictions;
         if self.supports(ActionKind::Win)
@@ -913,7 +980,11 @@ impl Game {
                     && pair.iter().any(|&k| {
                         k.suit() == Some(Suit::Tong)
                             && o.kind.suit() == Some(Suit::Tong)
-                            && matches!(k.rank().unwrap().abs_diff(o.kind.rank().unwrap()), 1 | 2)
+                            && k.rank()
+                                .zip(o.kind.rank())
+                                .is_some_and(|(a_rank, offered_rank)| {
+                                    matches!(a_rank.abs_diff(offered_rank), 1 | 2)
+                                })
                     });
                 let (meld, kind) = if pong
                     && can_discard(MeldKind::Pong)
@@ -979,6 +1050,7 @@ impl Game {
 
 /// The other face that completes the same two retained run members.
 fn swap_end(offered: TileKind, pair: [TileKind; 2]) -> Option<TileKind> {
+    let suit = offered.suit()?;
     let rank = offered.rank()?;
     let a = pair[0].rank()?;
     let b = pair[1].rank()?;
@@ -992,5 +1064,5 @@ fn swap_end(offered: TileKind, pair: [TileKind; 2]) -> Option<TileKind> {
     };
     (1..=9)
         .contains(&other)
-        .then(|| TileKind::suited(offered.suit().unwrap(), other))
+        .then(|| TileKind::suited(suit, other))
 }
