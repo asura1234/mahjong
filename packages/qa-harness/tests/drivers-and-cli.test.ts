@@ -408,43 +408,58 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
     expect((await runClockCommand(page, session, 'advance', 3000)).status).toBe('ok');
     expect((await runNetworkCommand(page, session, 'offline')).status).toBe('ok');
 
-    // Exercise every handler in dispatchDaemonCommand + wirePageLogging + mapConsoleLevel!
-    const dispatchCalls: readonly (readonly [string, Record<string, unknown>])[] = [
-      ['inspect', { includeText: true }],
-      ['audit-text', {}],
-      ['screenshot', { out: path.join(dir, 'shots', 'd.png') }],
-      ['load', { fixture: 'manual-sorting', seed: 1 }],
-      ['load', { position: posFile }],
-      ['swap', { from: '1', to: '2' }],
-      ['move', { tile: '1', target: '1:0' }],
-      ['split', { gap: '1' }],
-      ['merge', {}],
-      ['discard', { tile: '1' }],
-      ['drag-cancel', { tile: '1', to: 'outside' }],
-      ['drag-interrupt', { tile: '1', by: 'blur' }],
-      ['press-over-overlay', { control: 'hud-settings-btn', tile: '1' }],
-      ['draw-gesture', { mode: 'drag' }],
-      ['skip-animation', { mode: 'click' }],
-      ['action', { id: 'pong' }],
-      ['navigate', { route: 'settings' }],
-      ['setup', { preset: 'sichuan-xuezhan', search: 'sc', start: true }],
-      ['undo', {}],
-      ['setting', { key: 'promptsEnabled', value: 'true', panel: 'table' }],
-      ['locale', { code: 'en' }],
-      ['viewport', { size: '1280x720' }],
-      ['view-mode', { mode: 'god' }],
-      ['clock', { sub: 'wait', ms: 1 }],
-      ['network', { state: 'online' }],
-    ];
-    const assertDispatched = async (cmd: string, args: Record<string, unknown>): Promise<void> => {
-      const res = await dispatchDaemonCommand(page, session, cmd, args);
-      expect(res, `Expected defined response for daemon command ${cmd}`).toBeDefined();
-      if (res !== null && typeof res === 'object' && 'command_dispatched' in res) {
-        expect((res as { readonly command_dispatched: string }).command_dispatched.length).toBeGreaterThan(0);
-      }
+    // Exercise every handler in dispatchDaemonCommand + wirePageLogging + mapConsoleLevel with explicit observable checks.
+    const shotOut = path.join(dir, 'shots', 'd.png');
+    const inspectRes = (await dispatchDaemonCommand(page, session, 'inspect', { includeText: true })) as {
+      readonly session_id: string;
+      readonly visible_text: readonly string[];
     };
-    for (const [cmd, args] of dispatchCalls) {
-      await assertDispatched(cmd, args);
+    expect(inspectRes.session_id).toBe(session.session_id);
+    expect(inspectRes.visible_text).toEqual(['四川血战到底']);
+
+    const auditRes = (await dispatchDaemonCommand(page, session, 'audit-text', {})) as {
+      readonly ok: boolean;
+      readonly violations: readonly unknown[];
+    };
+    expect(auditRes.ok).toBe(true);
+    expect(auditRes.violations).toEqual([]);
+
+    const shotRes = (await dispatchDaemonCommand(page, session, 'screenshot', { out: shotOut })) as {
+      readonly screenshot: string;
+    };
+    expect(shotRes.screenshot).toBe(shotOut);
+
+    const dispatchExpectations: readonly (readonly [string, Record<string, unknown>, string, string])[] = [
+      ['load', { fixture: 'manual-sorting', seed: 1 }, 'load manual-sorting', 'ok'],
+      ['load', { position: posFile }, `load --position ${posFile}`, 'ok'],
+      ['swap', { from: '1', to: '2' }, 'swap 1 2', 'ok'],
+      ['move', { tile: '1', target: '1:0' }, 'move 1 1:0', 'ok'],
+      ['split', { gap: '1' }, 'split 1', 'ok'],
+      ['merge', {}, 'merge', 'ok'],
+      ['discard', { tile: '1' }, 'discard 1', 'ok'],
+      ['drag-cancel', { tile: '1', to: 'outside' }, 'drag-cancel 1 --to outside', 'ok'],
+      ['drag-interrupt', { tile: '1', by: 'blur' }, 'drag-interrupt 1 --by blur', 'ok'],
+      ['press-over-overlay', { control: 'hud-settings-btn', tile: '1' }, 'press-over-overlay hud-settings-btn --release-on-tile 1', 'ok'],
+      ['draw-gesture', { mode: 'drag' }, 'draw-gesture drag', 'ok'],
+      ['skip-animation', { mode: 'click' }, 'skip-animation click', 'ok'],
+      ['action', { id: 'pong' }, 'action pong', 'ok'],
+      ['navigate', { route: 'settings' }, 'navigate settings', 'ok'],
+      ['setup', { preset: 'sichuan-xuezhan', search: 'sc', start: true }, 'setup {"preset":"sichuan-xuezhan","search":"sc","start":true}', 'rejected'],
+      ['undo', {}, 'undo', 'ok'],
+      ['setting', { key: 'promptsEnabled', value: 'true', panel: 'table' }, 'setting promptsEnabled true --panel table', 'ok'],
+      ['locale', { code: 'en' }, 'setting locale en --panel table', 'ok'],
+      ['viewport', { size: '1280x720' }, 'viewport 1280x720', 'ok'],
+      ['view-mode', { mode: 'god' }, 'view-mode god', 'ok'],
+      ['clock', { sub: 'wait', ms: 1 }, 'clock wait 1', 'ok'],
+      ['network', { state: 'online' }, 'network online', 'ok'],
+    ];
+    for (const [cmd, args, expectedDispatched, expectedStatus] of dispatchExpectations) {
+      const res = (await dispatchDaemonCommand(page, session, cmd, args)) as {
+        readonly command_dispatched: string;
+        readonly status: string;
+      };
+      expect(res.command_dispatched, `Expected command_dispatched for ${cmd}`).toBe(expectedDispatched);
+      expect(res.status, `Expected status for ${cmd}`).toBe(expectedStatus);
     }
     await expect(dispatchDaemonCommand(page, session, 'unknown-xyz', {})).rejects.toThrow(/Unknown command/);
 
@@ -823,31 +838,46 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
       started_at: '2027-01-01T00:00:00.000Z',
     };
     const page = createMockPage();
-    for (const [cmd, args] of [
-      ['inspect', {}],
-      ['screenshot', { out: path.join(dir, 'x.png') }],
-      ['load', {}],
-      ['swap', { from: 1, to: true }],
-      ['move', {}],
-      ['split', {}],
-      ['discard', {}],
-      ['drag-cancel', {}],
-      ['drag-interrupt', {}],
-      ['press-over-overlay', {}],
-      ['draw-gesture', {}],
-      ['skip-animation', {}],
-      ['action', {}],
-      ['navigate', {}],
-      ['setup', {}],
-      ['setting', { key: 'promptsEnabled', value: 'false' }],
-      ['locale', {}],
-      ['viewport', {}],
-      ['view-mode', {}],
-      ['clock', {}],
-      ['network', {}],
+    const defaultInspect = (await dispatchDaemonCommand(page, session, 'inspect', {})) as {
+      readonly session_id: string;
+      readonly visible_text: readonly string[];
+    };
+    expect(defaultInspect.session_id).toBe(session.session_id);
+    expect(defaultInspect.visible_text).toBeUndefined();
+
+    const defaultShotPath = path.join(dir, 'x.png');
+    const dispatchedShot = (await dispatchDaemonCommand(page, session, 'screenshot', { out: defaultShotPath })) as {
+      readonly screenshot: string;
+    };
+    expect(dispatchedShot.screenshot).toBe(defaultShotPath);
+
+    for (const [cmd, args, expectedDispatched, expectedStatus] of [
+      ['load', {}, 'load manual-sorting', 'ok'],
+      ['swap', { from: 1, to: true }, 'swap 1 true', 'rejected'],
+      ['move', {}, 'move  ', 'rejected'],
+      ['split', {}, 'split ', 'ok'],
+      ['discard', {}, 'discard ', 'rejected'],
+      ['drag-cancel', {}, 'drag-cancel  --to above-hand', 'rejected'],
+      ['drag-interrupt', {}, 'drag-interrupt  --by escape', 'rejected'],
+      ['press-over-overlay', {}, 'press-over-overlay  --release-on-tile 1', 'ok'],
+      ['draw-gesture', {}, 'draw-gesture drag', 'ok'],
+      ['skip-animation', {}, 'skip-animation click', 'ok'],
+      ['action', {}, 'action ', 'ok'],
+      ['navigate', {}, 'navigate ', 'rejected'],
+      ['setup', {}, 'setup {}', 'rejected'],
+      ['setting', { key: 'promptsEnabled', value: 'false' }, 'setting promptsEnabled false --panel game', 'ok'],
+      ['locale', {}, 'locale ', 'rejected'],
+      ['viewport', {}, 'viewport 1440x900', 'ok'],
+      ['view-mode', {}, 'view-mode seat', 'ok'],
+      ['clock', {}, 'clock advance 0', 'ok'],
+      ['network', {}, 'network online', 'ok'],
     ] as const) {
-      const res = await dispatchDaemonCommand(page, session, cmd, args);
-      expect(res, `Expected dispatch result for ${cmd}`).toBeDefined();
+      const res = (await dispatchDaemonCommand(page, session, cmd, args)) as {
+        readonly command_dispatched: string;
+        readonly status: string;
+      };
+      expect(res.command_dispatched, `Expected defaulted command_dispatched for ${cmd}`).toBe(expectedDispatched);
+      expect(res.status, `Expected status for ${cmd}`).toBe(expectedStatus);
     }
 
     // 3. Execute real browser evaluate callbacks in jsdom for load/clock/network/drag-interrupt!

@@ -411,4 +411,36 @@ describe('qa-harness action, inspect, and session-ops driver contracts', () => {
     const zeroDprRes = await runViewportCommand(page, session, '1280x720', 0);
     expect(zeroDprRes.status).toBe('rejected');
   });
+
+  it('setup_command_reports_post_navigation_after_screen_when_rejected_on_missing_preset', async () => {
+    const session = makeSession();
+    let screen: 'home' | 'setup' = 'home';
+
+    const page = {
+      evaluate: vi.fn(() => Promise.resolve(makeRawInspect({ screen }))),
+      waitForTimeout: vi.fn(() => Promise.resolve()),
+      locator: vi.fn((selector: string) => {
+        const present = screen === 'home' && selector === '[data-testid="home-start-match-btn"]';
+        const loc = {
+          first: () => loc,
+          count: vi.fn(() => Promise.resolve(present ? 1 : 0)),
+          click: vi.fn(() => {
+            if (selector === '[data-testid="home-start-match-btn"]') {
+              screen = 'setup';
+            }
+            return Promise.resolve();
+          }),
+          fill: vi.fn(() => Promise.resolve()),
+          isDisabled: vi.fn(() => Promise.resolve(false)),
+        };
+        return loc;
+      }),
+    } as unknown as Page;
+
+    const res = await runSetupCommand(page, session, { preset: 'nonexistent-preset' });
+    expect(res.status).toBe('rejected');
+    expect(res.before?.screen).toBe('home');
+    expect(screen).toBe('setup');
+    expect(res.after?.screen).toBe('setup');
+  });
 });

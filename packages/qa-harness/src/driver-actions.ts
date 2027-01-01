@@ -211,12 +211,13 @@ export async function runSetupCommand(
 ): Promise<QaCommandResponse> {
   const cmd = `setup ${JSON.stringify(opts)}`;
   const before = await inspectPage(page, session);
-  const reject = (reason: string): QaCommandResponse => ({
+  let mutated = false;
+  const reject = async (reason: string): Promise<QaCommandResponse> => ({
     status: 'rejected',
     command_dispatched: cmd,
     reason,
     before,
-    after: before,
+    after: mutated ? await inspectPage(page, session) : before,
     artifacts: buildLogArtifacts(session),
   });
   if (before.screen !== 'home' && before.screen !== 'setup') {
@@ -228,6 +229,7 @@ export async function runSetupCommand(
       return reject('Start match button not visible on home screen');
     }
     await startMatchBtn.click();
+    mutated = true;
     await page.waitForTimeout(WAIT_SHORT_MS);
   }
   if (opts.search !== undefined) {
@@ -236,6 +238,7 @@ export async function runSetupCommand(
       return reject('Preset search input not visible');
     }
     await searchInput.fill(opts.search);
+    mutated = true;
   }
   if (opts.preset !== undefined) {
     const card = page.locator(`[data-testid="preset-card-${opts.preset}"]`).first();
@@ -243,6 +246,7 @@ export async function runSetupCommand(
       return reject(`Preset card "${opts.preset}" not visible`);
     }
     await card.click();
+    mutated = true;
   }
   if (opts.start === true) {
     const startBtn = page.locator('[data-testid="setup-start-btn"]').first();
