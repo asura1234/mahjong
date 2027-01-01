@@ -49,12 +49,17 @@ export interface StructuredLoggerOptions {
 const FORBIDDEN_LOG_KEYS: ReadonlySet<string> = new Set([
   'wall_order',
   'wall_remaining',
+  'wall_tiles',
   'wall',
   'deal_seed',
   'shuffle_seed',
+  'rng_seed',
   'seed',
   'concealed_hands',
+  'concealed_hand',
+  'concealed_tiles',
   'opponent_hands',
+  'private_hand',
   'god_seats',
   'physical_tile_id',
   'physical_id',
@@ -91,6 +96,19 @@ function sanitizeValue(value: unknown, depth: number): unknown {
   if (Array.isArray(value)) {
     return value.slice(0, MAX_SANITIZE_ARRAY_LEN).map((item) => sanitizeValue(item, depth + 1));
   }
+  if (value instanceof Date) {
+    return Number.isNaN(value.getTime()) ? 'Invalid Date' : value.toISOString();
+  }
+  if (value instanceof Error) {
+    const base: Record<string, unknown> = {
+      name: value.name,
+      message: value.message,
+    };
+    if (value.cause !== undefined) {
+      base['cause'] = sanitizeValue(value.cause, depth + 1);
+    }
+    return base;
+  }
   if (typeof value === 'object') {
     return sanitizeRecord(value as Readonly<Record<string, unknown>>, depth);
   }
@@ -111,7 +129,9 @@ export function sanitizeLogData(
 }
 
 export function formatNdjsonLine(record: LogRecord): string {
-  return `${JSON.stringify(record)}\n`;
+  const safeRecord: LogRecord =
+    record.data !== undefined ? { ...record, data: sanitizeLogData(record.data) } : record;
+  return `${JSON.stringify(safeRecord)}\n`;
 }
 
 export function createStructuredLogger(options: StructuredLoggerOptions): LoggerPort {

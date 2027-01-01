@@ -151,11 +151,7 @@ export function tableRectToViewport(rect: Rect, canvasBounds: Rect): Rect {
 }
 
 export function hitTestTile(layout: HitLayoutSnapshot, tablePoint: Point): HitTileTarget | null {
-  for (let r = layout.hand_rows.length - 1; r >= 0; r -= 1) {
-    const row = layout.hand_rows[r];
-    if (row === undefined) {
-      continue;
-    }
+  for (const row of layout.hand_rows) {
     for (let i = row.length - 1; i >= 0; i -= 1) {
       const tile = row[i];
       if (tile !== undefined && pointInRect(tablePoint, tile.bbox)) {

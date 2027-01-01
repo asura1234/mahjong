@@ -1,15 +1,17 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   clamp,
   createNoopLogger,
   createStructuredLogger,
   distance,
+  EXCHANGE_TILE_COUNT,
   formatNdjsonLine,
   hitTestGap,
   hitTestTile,
   LOGICAL_STAGE_HEIGHT,
   LOGICAL_STAGE_WIDTH,
+  matchesCallKind,
   pointInRect,
   sanitizeLogData,
   screenToTablePoint,
@@ -104,16 +106,60 @@ describe('ui-contract geometry and logging', () => {
     logger.error('cat', 'error msg');
 
     expect(records).toHaveLength(4);
-    expect(records[1]?.data).toEqual({
-      game_id: 'g1',
-      wall_order: '[redacted]',
-      seed: '[redacted]',
-      nested: { wall_remaining: '[redacted]', ok: [1, true, null] },
+    expect(records[0]).toEqual({
+      ts: '2027-01-01T00:00:00.000Z',
+      seq: 1,
+      sessionId: 'sess-1',
+      platform: 'web',
+      source: 'renderer',
+      level: 'debug',
+      category: 'cat',
+      msg: 'debug msg',
     });
+    expect(records[0]?.data).toBeUndefined();
+    expect(records[1]).toEqual({
+      ts: '2027-01-01T00:00:00.000Z',
+      seq: 2,
+      sessionId: 'sess-1',
+      platform: 'web',
+      source: 'renderer',
+      level: 'info',
+      category: 'cat',
+      msg: 'info msg',
+      data: {
+        game_id: 'g1',
+        wall_order: '[redacted]',
+        seed: '[redacted]',
+        nested: { wall_remaining: '[redacted]', ok: [1, true, null] },
+      },
+    });
+    expect(records[2]).toEqual({
+      ts: '2027-01-01T00:00:00.000Z',
+      seq: 3,
+      sessionId: 'sess-1',
+      platform: 'web',
+      source: 'renderer',
+      level: 'warn',
+      category: 'cat',
+      msg: 'warn msg',
+    });
+    expect(records[3]).toEqual({
+      ts: '2027-01-01T00:00:00.000Z',
+      seq: 4,
+      sessionId: 'sess-1',
+      platform: 'web',
+      source: 'renderer',
+      level: 'error',
+      category: 'cat',
+      msg: 'error msg',
+    });
+
     const firstRecord = records[0];
     expect(firstRecord).toBeDefined();
     if (firstRecord !== undefined) {
-      expect(formatNdjsonLine(firstRecord).endsWith('\n')).toBe(true);
+      const line = formatNdjsonLine(firstRecord);
+      expect(line.endsWith('\n')).toBe(true);
+      expect(JSON.parse(line)).toEqual(firstRecord);
     }
 
     const deep = sanitizeLogData({
@@ -121,16 +167,60 @@ describe('ui-contract geometry and logging', () => {
       sym: Symbol('tag'),
       big: 42n,
       fn: () => 'x',
+      badDate: new Date('not-a-date'),
+      nestedErr: new Error('outer', { cause: new Error('inner') }),
     });
     expect(JSON.stringify(deep)).toContain('[truncated]');
     expect(deep['sym']).toBe('Symbol(tag)');
     expect(deep['big']).toBe('42');
     expect(deep['fn']).toBe('[unserializable]');
+    expect(deep['badDate']).toBe('Invalid Date');
+    expect(deep['nestedErr']).toEqual({
+      name: 'Error',
+      message: 'outer',
+      cause: { name: 'Error', message: 'inner' },
+    });
 
-    const noop = createNoopLogger();
-    noop.debug('x', 'y');
-    noop.info('x', 'y');
-    noop.warn('x', 'y');
-    noop.error('x', 'y');
+    const debugSpy = vi.spyOn(console, 'debug').mockImplementation(() => undefined);
+    const infoSpy = vi.spyOn(console, 'info').mockImplementation(() => undefined);
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    try {
+      const noop = createNoopLogger();
+      const payload = { step: 1 };
+      noop.debug('x', 'y', payload);
+      noop.info('x', 'y', payload);
+      noop.warn('x', 'y', payload);
+      noop.error('x', 'y', payload);
+      expect(payload).toEqual({ step: 1 });
+      expect(debugSpy).not.toHaveBeenCalled();
+      expect(infoSpy).not.toHaveBeenCalled();
+      expect(warnSpy).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+      expect(logSpy).not.toHaveBeenCalled();
+    } finally {
+      debugSpy.mockRestore();
+      infoSpy.mockRestore();
+      warnSpy.mockRestore();
+      errorSpy.mockRestore();
+      logSpy.mockRestore();
+    }
+  });
+
+  it('matches call button kinds against wire actions and exports exchange count', () => {
+    expect(EXCHANGE_TILE_COUNT).toBe(3);
+    expect(matchesCallKind('Pass', 'pass')).toBe(true);
+    expect(matchesCallKind('Win', 'pass')).toBe(false);
+    expect(matchesCallKind('Win', 'win')).toBe(true);
+    expect(matchesCallKind('FlowerWin', 'win')).toBe(true);
+    expect(matchesCallKind('OpeningWin', 'win')).toBe(true);
+    expect(matchesCallKind({ WinKongCandidate: 'First' }, 'win')).toBe(true);
+    expect(matchesCallKind('Draw', 'pong')).toBe(false);
+    expect(matchesCallKind({ Chi: [1, 2] }, 'chi')).toBe(true);
+    expect(matchesCallKind({ Pong: [1, 2] }, 'chi')).toBe(false);
+    expect(matchesCallKind({ Pong: [1, 2] }, 'pong')).toBe(true);
+    expect(matchesCallKind({ Kong: { Open: [1, 2, 3] } }, 'kong')).toBe(true);
+    expect(matchesCallKind({ Discard: 1 }, 'kong')).toBe(false);
   });
 });

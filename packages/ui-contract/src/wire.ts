@@ -208,3 +208,35 @@ export type VisibleEvent =
   | { readonly Arranged: Readonly<Record<string, unknown>> }
   | { readonly Public: Readonly<Record<string, unknown>> }
   | { readonly Private: Readonly<Record<string, unknown>> };
+
+/** Opponent seat index in 3-seat or 4-seat games (relative to human seat 0). */
+export type OpponentSeat = 1 | 2 | 3;
+
+/** Number of tiles selected for Sichuan opening tile exchange. */
+export const EXCHANGE_TILE_COUNT = 3;
+
+export type CallButtonKind = 'chi' | 'pong' | 'kong' | 'win' | 'pass';
+
+export function matchesCallKind(action: Action, kind: CallButtonKind): boolean {
+  if (kind === 'pass') {
+    return action === 'Pass';
+  }
+  if (kind === 'win') {
+    return (
+      action === 'Win' ||
+      action === 'FlowerWin' ||
+      action === 'OpeningWin' ||
+      (typeof action === 'object' && 'WinKongCandidate' in action)
+    );
+  }
+  if (typeof action !== 'object') {
+    return false;
+  }
+  if (kind === 'chi') {
+    return 'Chi' in action;
+  }
+  if (kind === 'pong') {
+    return 'Pong' in action;
+  }
+  return 'Kong' in action;
+}
