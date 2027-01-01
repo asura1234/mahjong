@@ -9,12 +9,12 @@ import {
 } from '@mahjong/ui-contract';
 import { describe, expect, it } from 'vitest';
 
+import { createGameStore } from '../src/index.js';
+import { clampResponseTimerSeconds } from '../src/timers.js';
 import {
-  clampResponseTimerSeconds,
-  createGameStore,
   DEFAULT_DISCARD_TIMER_SECONDS,
   DEFAULT_RESPONSE_TIMER_SECONDS,
-} from '../src/index.js';
+} from '../src/types.js';
 
 function createTestStore() {
   let nowMs = 1_700_000_000_000;
@@ -254,8 +254,11 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
     // Advancing clock with <= 0 or no active timer is a safe no-op.
     await store.advanceClock(0);
     await store.advanceClock(500);
+    expect(store.getSnapshot().timers.discardRemainingMs).toBeNull();
+    expect(store.getSnapshot().timers.discardExpiredFired).toBe(false);
     // toggleExchangeTile outside exchange phase is a safe no-op.
     store.toggleExchangeTile(1);
+    expect(store.getSnapshot().exchangeSelected).toEqual([]);
 
     // Exercise chooseChi / chooseKong disambiguation and error recovery using a stubbed engine.
     const proj = store.getSnapshot().projection;
@@ -299,19 +302,25 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
     await stubStore.submitAction({ Chi: [0, 1] }, false);
     expect(stubStore.getSnapshot().lastError).toBe('submit failed');
     stubStore.closeModal();
+    expect(stubStore.getSnapshot().modal).toBeNull();
     await stubStore.advanceClock(65_000);
+    expect(stubStore.getSnapshot().timers.discardExpiredFired).toBe(true);
+    expect(stubStore.getSnapshot().timers.discardRemainingMs).toBe(0);
 
     // Also cover triggerCallButton when human_decision is null.
+    let noDecSubmitCalls = 0;
     const noDecStore = createGameStore({
       engine: {
         ...engine,
         loadFixture: () => Promise.resolve({ ...proj, human_decision: null }),
-        submitAction: (): Promise<StepResult> =>
-          Promise.resolve({
+        submitAction: (): Promise<StepResult> => {
+          noDecSubmitCalls += 1;
+          return Promise.resolve({
             view: proj,
             bot_steps: [],
             visible_delta: { branch: 0, hand: 0, seat: 0, cursor_offset: 0, events: [] },
-          }),
+          });
+        },
         exportReplay: () => Promise.reject(new Error('persist warn')),
       },
       storage: createMemoryGameStorage(),
@@ -321,33 +330,35 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
     });
     await noDecStore.loadFixture('manual-sorting');
     await noDecStore.triggerCallButton('pong');
+    expect(noDecSubmitCalls).toBe(0);
     noDecStore.openModal({ kind: 'chooseChi', options: [] });
     await noDecStore.submitAction({ Discard: 1 }, false);
+    expect(noDecSubmitCalls).toBe(1);
     expect(noDecStore.getSnapshot().modal).toBeNull();
 
     await engine.dispose();
   });
 
-  it('covers D6 unsorted exchange, D8 violation notices, D9 error parsing, and D12 mid-turn timer updates', async () => {
+  it('handles unsorted exchange selection, violation notices, and mid-turn discard timer updates', async () => {
     const { store, engine } = createTestStore();
     await store.initialize();
     await store.loadFixture('sichuan-opening-setup', 1003);
     const exHand = store.getSnapshot().projection?.seat_view.hand ?? [];
     const three = pickThreeSameSuitHandles(exHand).slice(0, 3);
-    // Select in reverse/unsorted order -> store sorts ascending before submitting!
+    // Select in reverse/unsorted order -> store sorts ascending before submitting.
     for (const h of [...three].reverse()) {
       store.toggleExchangeTile(h);
     }
     await store.confirmExchange();
     expect(store.getSnapshot().projection?.phase).toBe('missing_suit');
 
-    // D8: illegal pong in response-window-no-legal-call emits structured violation notice.
+    // Illegal pong in response-window-no-legal-call emits structured violation notice.
     await store.loadFixture('response-window-no-legal-call');
     await store.triggerCallButton('pong');
     expect(store.getSnapshot().notice?.kind).toBe('violation');
     expect(store.getSnapshot().notice?.code).toBe('wrong_pong');
 
-    // D12: mid-turn discardTimerSeconds=0 disables active countdown immediately; reload resets timer.
+    // Mid-turn discardTimerSeconds=0 disables active countdown immediately; reload resets timer.
     await store.loadFixture('own-turn-violations');
     expect(store.getSnapshot().timers.discardRemainingMs).toBe(60_000);
     store.updatePreferences({ discardTimerSeconds: 0 });
@@ -359,30 +370,30 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
     await store.loadFixture('own-turn-violations');
     expect(store.getSnapshot().timers.discardRemainingMs).toBe(15_000);
 
-    // D8: discard timeout (漏打) emits missed_discard violation notice.
+    // Discard timeout emits missed_discard violation notice.
     await store.advanceClock(20_000);
     expect(store.getSnapshot().notice?.kind).toBe('violation');
     expect(store.getSnapshot().notice?.code).toBe('missed_discard');
     await engine.dispose();
   });
 
-  it('covers D9 error parsing, mid-turn response timer update, and explicit rearrange revision', async () => {
+  it('parses engine error notices accurately and handles mid-turn response timer updates and explicit rearrange revision', async () => {
     const { store, engine } = createTestStore();
     await store.initialize();
     await store.loadFixture('manual-sorting');
 
-    const errorCases = [
-      'RestrictedBy(RuleId("ding_que"))',
-      'ding_que',
-      'missed_win',
-      'stale_decision',
-      'WrongPhase',
-      'nothing_to_undo',
-      'no_pending_decision',
-      'invalid_argument',
-      'unknown failure',
+    const errorCases: readonly (readonly [string, { readonly kind: 'error'; readonly code: string; readonly ruleId?: string }])[] = [
+      ['RestrictedBy(RuleId("ding_que"))', { kind: 'error', code: 'impossible_action', ruleId: 'ding_que' }],
+      ['ding_que', { kind: 'error', code: 'impossible_action', ruleId: 'ding_que' }],
+      ['missed_win', { kind: 'error', code: 'impossible_action', ruleId: 'missed_win' }],
+      ['stale_decision', { kind: 'error', code: 'stale_decision' }],
+      ['WrongPhase', { kind: 'error', code: 'wrong_phase' }],
+      ['nothing_to_undo', { kind: 'error', code: 'nothing_to_undo' }],
+      ['no_pending_decision', { kind: 'error', code: 'no_pending_decision' }],
+      ['invalid_argument', { kind: 'error', code: 'invalid_argument' }],
+      ['unknown failure', { kind: 'error', code: 'generic' }],
     ];
-    for (const msg of errorCases) {
+    for (const [msg, expectedNotice] of errorCases) {
       const errStore = createGameStore({
         engine: {
           ...engine,
@@ -394,25 +405,29 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
         logger: createNoopLogger(),
       });
       await errStore.submitAction({ Discard: 1 }, false, true);
-      expect(errStore.getSnapshot().notice?.kind).toBe('error');
+      expect(errStore.getSnapshot().notice).toEqual(expectedNotice);
     }
 
-    // D12: responseTimerSeconds mid-turn update during response phase + non-timer preference update.
+    // Response timer mid-turn update during response phase + non-timer preference update.
     await store.loadFixture('response-window-legal-peng');
     store.updatePreferences({ responseTimerSeconds: 10 });
     expect(store.getSnapshot().timers.responseRemainingMs).toBe(10_000);
     store.updatePreferences({ feltColor: '#1b4f5c' });
     expect(store.getSnapshot().preferences.feltColor).toBe('#1b4f5c');
 
-    // Explicit expected_revision rearrange branch.
+    // Explicit expected_revision rearrange branch succeeds and updates layout.
     await store.loadFixture('manual-sorting');
     const rev = store.getSnapshot().projection?.layout_revision ?? 0;
     const tile = store.getSnapshot().projection?.seat_view.layout.rows[0]?.[0];
+    expect(tile).toBeDefined();
     if (tile !== undefined) {
       await store.rearrange({
         operation: { kind: 'move_to_upper_row', tile },
         expected_revision: rev,
       });
+      expect(store.getSnapshot().lastError).toBeNull();
+      expect(store.getSnapshot().projection?.layout_revision).toBeGreaterThan(rev);
+      expect(store.getSnapshot().projection?.seat_view.layout.rows).toHaveLength(2);
     }
 
     await engine.dispose();

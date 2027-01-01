@@ -1,17 +1,24 @@
-import type {
-  Action,
-  SeatProjectionResponse,
-  TableNotice,
-  UserPreferences,
-  VisibleEvent,
+import {
+  EXCHANGE_TILE_COUNT,
+  type Action,
+  type ActiveAnimationState,
+  type CallButtonKind,
+  type EngineHostPort,
+  type SeatProjectionResponse,
+  type TableNotice,
+  type UserPreferences,
+  type VisibleEvent,
 } from '@mahjong/ui-contract';
 
-import { EXCHANGE_TILE_COUNT } from './constants.js';
+import {
+  BOT_STEP_BATCH_FOLLOWUP,
+  MAX_BOT_STEP_LOOPS,
+  OPENING_ANIMATION_DURATION_MS,
+} from './constants.js';
 import { createEmptyGestureDiagnostics } from './gesture-tracker.js';
 import { clampResponseTimerSeconds, createEmptyTimers } from './timers.js';
 import {
   DEFAULT_PREFERENCES,
-  type CallButtonKind,
   type GameStoreState,
   type SetupDraft,
 } from './types.js';
@@ -55,29 +62,9 @@ export function buildInitialState(initialPreferences?: Partial<UserPreferences>)
     exchangeSelected: [],
     animation: null,
     notice: null,
-    toastMessage: null,
     lastError: null,
     gestureDiagnostics: createEmptyGestureDiagnostics(),
   };
-}
-
-export function matchesCallKind(action: Action, kind: CallButtonKind): boolean {
-  if (kind === 'win') {
-    return action === 'Win' || action === 'FlowerWin' || action === 'OpeningWin';
-  }
-  if (kind === 'pass') {
-    return action === 'Pass';
-  }
-  if (typeof action !== 'object') {
-    return false;
-  }
-  if (kind === 'chi') {
-    return 'Chi' in action;
-  }
-  if (kind === 'pong') {
-    return 'Pong' in action;
-  }
-  return 'Kong' in action;
 }
 
 export function bareCallAction(kind: CallButtonKind): Action {
@@ -95,14 +82,38 @@ export function bareCallAction(kind: CallButtonKind): Action {
   }
 }
 
-export function isTimerPaused(state: GameStoreState): boolean {
+export function isNonAnimationPaused(state: GameStoreState): boolean {
   return (
     state.screen !== 'table' ||
     state.modal !== null ||
     state.godView !== null ||
-    state.backgroundPaused ||
-    state.animation !== null
+    state.backgroundPaused
   );
+}
+
+export function isTimerPaused(state: GameStoreState): boolean {
+  return isNonAnimationPaused(state) || state.animation !== null;
+}
+
+export function advanceAnimationState(
+  animation: ActiveAnimationState | null,
+  deltaMs: number,
+  paused: boolean,
+): { readonly animation: ActiveAnimationState | null; readonly remainingDeltaMs: number } {
+  if (animation === null || paused || !Number.isFinite(deltaMs) || deltaMs <= 0) {
+    return { animation, remainingDeltaMs: deltaMs };
+  }
+  const remainingAnimMs = Math.max(0, (1 - animation.progress) * OPENING_ANIMATION_DURATION_MS);
+  if (deltaMs >= remainingAnimMs) {
+    return { animation: null, remainingDeltaMs: deltaMs - remainingAnimMs };
+  }
+  return {
+    animation: {
+      ...animation,
+      progress: animation.progress + deltaMs / OPENING_ANIMATION_DURATION_MS,
+    },
+    remainingDeltaMs: 0,
+  };
 }
 
 export function toggleSameSuitSelection(
@@ -196,4 +207,29 @@ export function resolveRearrangeErrorNotice(error: unknown, state: GameStoreStat
     return { kind: 'error', code: 'auto_sort_locked' };
   }
   return parsed;
+}
+
+export async function stepRemainingBots(
+  engine: EngineHostPort,
+  initialView: SeatProjectionResponse,
+  initialNotice: TableNotice | null,
+): Promise<{ readonly view: SeatProjectionResponse; readonly notice: TableNotice | null }> {
+  let latestView = initialView;
+  let notice = initialNotice;
+  for (let i = 0; i < MAX_BOT_STEP_LOOPS; i += 1) {
+    if (
+      latestView.result !== null ||
+      latestView.human_decision !== null ||
+      latestView.pending_bot_seats.length === 0
+    ) {
+      break;
+    }
+    const followUp = await engine.stepBots({
+      max_steps: BOT_STEP_BATCH_FOLLOWUP,
+      auto_draw_human: false,
+    });
+    latestView = followUp.view;
+    notice = extractViolationNotice(followUp.visible_delta.events) ?? notice;
+  }
+  return { view: latestView, notice };
 }

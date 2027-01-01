@@ -56,7 +56,7 @@ function buildInspectBase(
     offline: state.offline,
     modal_kind: state.modal?.kind ?? null,
     locale: state.preferences.locale,
-    last_notice: localizedNotice ?? state.toastMessage,
+    last_notice: localizedNotice,
     presets_count: state.presets.length,
     saved_games_count: state.savedGames.length,
     god_view_open: state.godView !== null,

@@ -234,7 +234,7 @@ export function MahjongApp({
     state.presets[0] ??
     null;
   const tableScene = buildTableScene(state, i18n);
-  const localizedToast = formatTableNotice(state.notice, i18n) ?? state.toastMessage;
+  const localizedToast = formatTableNotice(state.notice, i18n);
 
   const handleGestureCommit = (command: GestureCommand): void => {
     if (command.kind === 'discard') {

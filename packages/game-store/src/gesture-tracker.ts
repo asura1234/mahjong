@@ -46,6 +46,7 @@ export function createGestureTracker(): GestureTracker {
     reconcile: (raw) => {
       if (raw.committed_commands_count < lastRawCommitted) {
         committedBaseline = 0;
+        rejectedGestureCount = 0;
       }
       if (raw.cancelled_gestures_count < lastRawCancelled) {
         cancelledBaseline = 0;

@@ -8,6 +8,12 @@ import {
 } from './types.js';
 
 export function clampResponseTimerSeconds(seconds: number): number {
+  if (Number.isNaN(seconds) || seconds === Number.NEGATIVE_INFINITY) {
+    return MIN_RESPONSE_TIMER_SECONDS;
+  }
+  if (seconds === Number.POSITIVE_INFINITY) {
+    return MAX_RESPONSE_TIMER_SECONDS;
+  }
   const rounded = Math.round(seconds);
   if (rounded < MIN_RESPONSE_TIMER_SECONDS) {
     return MIN_RESPONSE_TIMER_SECONDS;
@@ -74,16 +80,34 @@ export function syncTimersForProjection(
   };
 }
 
+export interface TimerPreferenceChanges {
+  readonly discardTimerChanged: boolean;
+  readonly responseTimerChanged: boolean;
+}
+
 export function syncTimersForPreferenceChange(
   previous: ActiveTimers,
   projection: SeatProjectionResponse | null,
   preferences: UserPreferences,
+  changed: TimerPreferenceChanges = { discardTimerChanged: true, responseTimerChanged: true },
 ): ActiveTimers {
   if (projection === null || projection.human_decision === null) {
     return previous;
   }
   const keyId = decisionKeyToken(projection);
   if (projection.phase === 'discard') {
+    if (!changed.discardTimerChanged) {
+      return previous;
+    }
+    const alreadyExpired = previous.keyId === keyId && previous.discardExpiredFired;
+    if (alreadyExpired) {
+      return {
+        keyId,
+        discardRemainingMs: preferences.discardTimerSeconds > 0 ? 0 : null,
+        responseRemainingMs: null,
+        discardExpiredFired: true,
+      };
+    }
     const discardMs =
       preferences.discardTimerSeconds > 0 ? preferences.discardTimerSeconds * MS_PER_SECOND : null;
     return {
@@ -94,6 +118,9 @@ export function syncTimersForPreferenceChange(
     };
   }
   if (projection.phase === 'response' || projection.phase === 'rob_kong') {
+    if (!changed.responseTimerChanged) {
+      return previous;
+    }
     const responseMs = clampResponseTimerSeconds(preferences.responseTimerSeconds) * MS_PER_SECOND;
     return {
       keyId,
@@ -115,7 +142,7 @@ export function tickActiveTimers(
   deltaMs: number,
   paused: boolean,
 ): TimerTickOutcome {
-  if (paused || deltaMs <= 0) {
+  if (paused || !Number.isFinite(deltaMs) || deltaMs <= 0) {
     return { next: timers, expired: null };
   }
   if (timers.responseRemainingMs !== null) {

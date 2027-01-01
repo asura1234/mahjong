@@ -2,6 +2,7 @@ import type {
   Action,
   ActiveAnimationState,
   AppScreen,
+  CallButtonKind,
   ClockPort,
   DifficultyId,
   EngineHostPort,
@@ -9,6 +10,7 @@ import type {
   GodViewResponse,
   IdGeneratorPort,
   LoggerPort,
+  OpponentSeat,
   PresetCatalogEntry,
   RearrangeRequest,
   SavedGameSummary,
@@ -18,8 +20,6 @@ import type {
   TableNotice,
   UserPreferences,
 } from '@mahjong/ui-contract';
-
-import type { OpponentSeat } from './constants.js';
 
 export const DEFAULT_DISCARD_TIMER_SECONDS = 60;
 export const DEFAULT_RESPONSE_TIMER_SECONDS = 3;
@@ -44,7 +44,7 @@ export interface SetupDraft {
   readonly presetId: string;
   readonly searchQuery: string;
   readonly expandedPresetId: string | null;
-  /** Per-opponent difficulty keyed by seat (1=下家, 2=对家, 3=上家). Seat 2 persists across 4->3->4. */
+  /** Per-opponent difficulty keyed by seat (1=right, 2=across, 3=left). Seat 2 persists across 4->3->4. */
   readonly seatDifficulties: Readonly<Record<OpponentSeat, DifficultyId>>;
 }
 
@@ -80,7 +80,6 @@ export interface GameStoreState {
   readonly exchangeSelected: readonly number[];
   readonly animation: ActiveAnimationState | null;
   readonly notice: TableNotice | null;
-  readonly toastMessage: string | null;
   readonly lastError: string | null;
   readonly gestureDiagnostics: GestureDiagnosticsSnapshot;
 }
@@ -93,8 +92,6 @@ export interface CreateGameStoreOptions {
   readonly logger: LoggerPort;
   readonly initialPreferences?: Partial<UserPreferences>;
 }
-
-export type CallButtonKind = 'chi' | 'pong' | 'kong' | 'win' | 'pass';
 
 export interface GameStore {
   readonly subscribe: (listener: () => void) => () => void;

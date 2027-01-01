@@ -1,31 +1,30 @@
-import type {
-  Action,
-  GestureDiagnosticsSnapshot,
-  RearrangeRequest,
-  SavedGameSummary,
-  SeatProjectionResponse,
-  StoredGamePayload,
-  Suit,
-  TableNotice,
-  UserPreferences,
+import {
+  EXCHANGE_TILE_COUNT,
+  matchesCallKind,
+  type Action,
+  type CallButtonKind,
+  type GestureDiagnosticsSnapshot,
+  type RearrangeRequest,
+  type SavedGameSummary,
+  type SeatProjectionResponse,
+  type StoredGamePayload,
+  type Suit,
+  type TableNotice,
+  type UserPreferences,
 } from '@mahjong/ui-contract';
 
-import {
-  BOT_STEP_BATCH_DEFAULT,
-  BOT_STEP_BATCH_FOLLOWUP,
-  EXCHANGE_TILE_COUNT,
-  INITIAL_SEED,
-  MAX_BOT_STEP_LOOPS,
-} from './constants.js';
+import { BOT_STEP_BATCH_DEFAULT, INITIAL_SEED } from './constants.js';
 import { createGestureTracker } from './gesture-tracker.js';
 import {
+  advanceAnimationState,
   bareCallAction,
   buildInitialState,
   extractViolationNotice,
+  isNonAnimationPaused,
   isTimerPaused,
-  matchesCallKind,
   parseEngineErrorNotice,
   resolveRearrangeErrorNotice,
+  stepRemainingBots,
   toggleSameSuitSelection,
 } from './store-helpers.js';
 import { buildLifecycleMethods, type StoreRuntime } from './store-lifecycle.js';
@@ -37,7 +36,6 @@ import {
 } from './timers.js';
 import type {
   ActiveModal,
-  CallButtonKind,
   CreateGameStoreOptions,
   GameStore,
   GameStoreState,
@@ -106,7 +104,6 @@ function createStoreRuntime(
       timers,
       exchangeSelected: projection.phase === 'exchange' ? state.exchangeSelected : [],
       notice,
-      toastMessage: null,
       lastError: null,
     });
   };
@@ -154,31 +151,23 @@ async function submitActionOnRuntime(
       step_bots_after: stepBotsAfter,
       max_bot_steps: BOT_STEP_BATCH_DEFAULT,
     });
-    let latestView = result.view;
-    let violationNotice = extractViolationNotice(result.visible_delta.events);
-    if (stepBotsAfter) {
-      for (let i = 0; i < MAX_BOT_STEP_LOOPS; i += 1) {
-        if (latestView.result !== null || latestView.human_decision !== null || latestView.pending_bot_seats.length === 0) {
-          break;
-        }
-        const followUp = await engine.stepBots({ max_steps: BOT_STEP_BATCH_FOLLOWUP, auto_draw_human: false });
-        latestView = followUp.view;
-        violationNotice = extractViolationNotice(followUp.visible_delta.events) ?? violationNotice;
-      }
-    }
+    const initialNotice = extractViolationNotice(result.visible_delta.events);
+    const settled = stepBotsAfter
+      ? await stepRemainingBots(engine, result.view, initialNotice)
+      : { view: result.view, notice: initialNotice };
     const cur = rt.getState();
-    if (cur.modal?.kind === 'chooseChi' || cur.modal?.kind === 'chooseKong') {
-      rt.emit({ ...cur, modal: null });
+    const clearModal = cur.modal?.kind === 'chooseChi' || cur.modal?.kind === 'chooseKong';
+    if (clearModal || cur.animation !== null) {
+      rt.emit({ ...cur, modal: clearModal ? null : cur.modal, animation: null });
     }
-    rt.applyProjection(latestView, false, violationNotice);
-    await rt.persistCurrentGame(latestView);
+    rt.applyProjection(settled.view, false, settled.notice);
+    await rt.persistCurrentGame(settled.view);
   } catch (error: unknown) {
     rt.recordEngineRejection(fromGesture);
     rt.emit({
       ...rt.getState(),
       lastError: error instanceof Error ? error.message : String(error),
       notice: parseEngineErrorNotice(error),
-      toastMessage: null,
     });
   }
 }
@@ -245,7 +234,6 @@ function buildGameplayMethods(rt: StoreRuntime) {
           ...cur,
           lastError: error instanceof Error ? error.message : String(error),
           notice: resolveRearrangeErrorNotice(error, cur),
-          toastMessage: null,
         });
       }
     },
@@ -256,7 +244,7 @@ function buildGameplayMethods(rt: StoreRuntime) {
         rt.applyProjection(result.view, false, null);
         await rt.persistCurrentGame(result.view);
       } catch (error: unknown) {
-        rt.emit({ ...rt.getState(), lastError: error instanceof Error ? error.message : String(error), notice: parseEngineErrorNotice(error), toastMessage: null });
+        rt.emit({ ...rt.getState(), lastError: error instanceof Error ? error.message : String(error), notice: parseEngineErrorNotice(error) });
       }
     },
     toggleGodView: async () => {
@@ -272,17 +260,23 @@ function buildGameplayMethods(rt: StoreRuntime) {
     closeGodView,
     advanceClock: async (deltaMs: number) => {
       const cur = rt.getState();
-      const outcome = tickActiveTimers(cur.timers, deltaMs, isTimerPaused(cur));
-      rt.emit({ ...cur, timers: outcome.next });
+      const animStep = advanceAnimationState(cur.animation, deltaMs, isNonAnimationPaused(cur));
+      const afterAnim: GameStoreState = { ...cur, animation: animStep.animation };
+      const outcome = tickActiveTimers(afterAnim.timers, animStep.remainingDeltaMs, isTimerPaused(afterAnim));
+      rt.emit({ ...afterAnim, timers: outcome.next });
       if (outcome.expired !== null && rt.getState().projection?.human_decision !== null) {
         try {
+          const stepBotsAfter = outcome.expired === 'response';
           const result = await engine.expireHuman({
-            step_bots_after: outcome.expired === 'response',
-            max_bot_steps: 64,
+            step_bots_after: stepBotsAfter,
+            max_bot_steps: BOT_STEP_BATCH_DEFAULT,
           });
-          const violationNotice = extractViolationNotice(result.visible_delta.events);
-          rt.applyProjection(result.view, false, violationNotice);
-          await rt.persistCurrentGame(result.view);
+          const initialNotice = extractViolationNotice(result.visible_delta.events);
+          const settled = stepBotsAfter
+            ? await stepRemainingBots(engine, result.view, initialNotice)
+            : { view: result.view, notice: initialNotice };
+          rt.applyProjection(settled.view, false, settled.notice);
+          await rt.persistCurrentGame(settled.view);
         } catch (error: unknown) {
           logger.warn('game-store', 'timer expiration skipped', {
             reason: error instanceof Error ? error.message : String(error),
@@ -317,14 +311,18 @@ export function createGameStore(options: CreateGameStoreOptions): GameStore {
           patch.responseTimerSeconds ?? cur.preferences.responseTimerSeconds,
         ),
       };
-      const timersChanged =
-        patch.discardTimerSeconds !== undefined || patch.responseTimerSeconds !== undefined;
+      const discardTimerChanged = patch.discardTimerSeconds !== undefined;
+      const responseTimerChanged = patch.responseTimerSeconds !== undefined;
       rt.emit({
         ...cur,
         preferences: nextPreferences,
-        timers: timersChanged
-          ? syncTimersForPreferenceChange(cur.timers, cur.projection, nextPreferences)
-          : cur.timers,
+        timers:
+          discardTimerChanged || responseTimerChanged
+            ? syncTimersForPreferenceChange(cur.timers, cur.projection, nextPreferences, {
+                discardTimerChanged,
+                responseTimerChanged,
+              })
+            : cur.timers,
       });
     },
     openModal: (modal: ActiveModal) => { rt.emit({ ...rt.getState(), modal }); },
@@ -341,8 +339,8 @@ export function createGameStore(options: CreateGameStoreOptions): GameStore {
         godView: null,
         modal: null,
         animation: null,
+        exchangeSelected: [],
         notice: null,
-        toastMessage: null,
         gestureDiagnostics: rt.resetGestureTracking(true),
       });
     },
