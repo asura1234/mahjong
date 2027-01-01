@@ -15,12 +15,22 @@ class BuildTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.cwd = Path(tmp.name)
         cargo = self.cwd / "cargo"
-        cargo.write_text('#!/bin/sh\necho "$PWD $*"\nexit "${STUB_STATUS:-0}"\n')
+        cargo.write_text("""#!/bin/sh
+echo "$PWD $*" >&2
+case "$*" in *--release*) profile=release ;; *) profile=debug ;; esac
+echo '{"reason":"compiler-artifact","target":{"name":"other","kind":["bin"]},"executable":"other"}'
+echo '{"reason":"compiler-artifact","target":{"name":"mahjong-bench","kind":["lib"]},"executable":"lib"}'
+if [ "$STUB_ARTIFACT" = yes ]; then
+    printf '{"reason":"compiler-artifact","target":{"name":"mahjong-bench","kind":["bin"]},"executable":"%s/%s/mahjong-bench"}\\n' "$CARGO_TARGET_DIR" "$profile"
+fi
+exit "$STUB_STATUS"
+""")
         cargo.chmod(0o755)
 
-    def launch(self, *args, status=0):
+    def launch(self, *args, status=0, artifact=True):
         env = dict(os.environ, PATH=f"{self.cwd}{os.pathsep}{os.environ['PATH']}",
-                   STUB_STATUS=str(status))
+                   CARGO_TARGET_DIR=str(self.cwd / "custom target"),
+                   STUB_ARTIFACT="yes" if artifact else "no", STUB_STATUS=str(status))
         return subprocess.run([ROOT / "run", *args], cwd=self.cwd, env=env,
                               text=True, capture_output=True)
 
@@ -41,16 +51,22 @@ class BuildTests(unittest.TestCase):
                     debug = "--debug" in flags
                     profile = "debug" if debug else "release"
                     release = "" if debug else " --release"
-                    self.assertEqual(result.stdout.splitlines()[:2], [
-                        f"{ROOT} build --locked{release} --workspace",
-                        str(ROOT / "target" / profile / "mahjong-bench"),
-                    ])
+                    self.assertEqual(result.stderr.strip(), f"{ROOT} build --locked{release} "
+                                     "--workspace --message-format=json-render-diagnostics")
+                    self.assertEqual(result.stdout.splitlines()[0],
+                                     str(self.cwd / "custom target" / profile / "mahjong-bench"))
                     self.assertEqual("not scaffolded" in result.stdout, not target)
 
     def test_failure_does_not_announce_artifact(self):
         result = self.launch("build", status=42)
         self.assertEqual(result.returncode, 42)
         self.assertNotIn("mahjong-bench", result.stdout)
+
+    def test_missing_binary_fails_clearly(self):
+        result = self.launch("build", artifact=False)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("no mahjong-bench executable", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_invalid_args(self):
         for args in [("--debug", "--release"), ("other",), ("engine", "extra"),

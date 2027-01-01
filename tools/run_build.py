@@ -1,6 +1,7 @@
 """Build the headless engine without starting it."""
 
 import argparse
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -24,16 +25,25 @@ def main(argv=None):
     if args.target in UI_TARGETS:
         parser.error(f"{args.target} is not scaffolded yet. Only engine is currently buildable.")
 
-    target = ROOT / "target"
     cmd = ["cargo", "build", "--locked"]
     if not args.debug:
         cmd.append("--release")
-    cmd.append("--workspace")
-    result = subprocess.run(cmd, cwd=ROOT, env=dict(os.environ, CARGO_TARGET_DIR=str(target)))
+    cmd.extend(["--workspace", "--message-format=json-render-diagnostics"])
+    env = os.environ.copy()
+    env.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
+    result = subprocess.run(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True)
     if result.returncode:
         return result.returncode
-    binary = "mahjong-bench.exe" if os.name == "nt" else "mahjong-bench"
-    print(target / ("debug" if args.debug else "release") / binary)
+    for line in result.stdout.splitlines():
+        message = json.loads(line)
+        target = message.get("target", {})
+        if (message.get("reason") == "compiler-artifact" and target.get("name") == "mahjong-bench"
+                and "bin" in target["kind"] and message.get("executable")):
+            print(message["executable"])
+            break
+    else:
+        print("Build failed: Cargo reported no mahjong-bench executable", file=sys.stderr)
+        return 1
     if args.target is None:
         print(f"UI targets ({', '.join(UI_TARGETS)}) are not scaffolded yet.")
     return 0
