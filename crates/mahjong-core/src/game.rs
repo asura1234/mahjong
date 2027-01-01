@@ -1241,10 +1241,8 @@ impl Game {
                     let Action::Exchange(hs) = a else {
                         return Err(EngineError::InvalidArgument);
                     };
-                    let tiles = hs
-                        .into_iter()
-                        .map(|h| self.take(p, h))
-                        .collect::<ResultOf<Vec<_>>>()?;
+                    let tiles: ResultOf<Vec<_>> = hs.into_iter().map(|h| self.take(p, h)).collect();
+                    let tiles = tiles?;
                     self.history
                         .get_mut(p)
                         .ok_or(EngineError::InvalidRecord)?
@@ -1263,10 +1261,9 @@ impl Game {
                     for tile in tiles {
                         self.add_tile(p, tile, false);
                     }
-                    if p == self.dealer && self.seat(p).drawn.is_none() {
-                        self.seat_mut(p).drawn = self.seat(p).hand.last().map(|t| t.1);
-                    }
                     self.sort_hand_automatic(p, None)?;
+                    let is_dealer = p == self.dealer;
+                    arrangement::pin_drawn_trailing(is_dealer, self.seat_mut(p));
                 }
                 self.s.opening = Opening::Missing;
             }

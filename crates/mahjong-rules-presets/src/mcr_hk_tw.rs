@@ -307,7 +307,7 @@ pub fn mcr_botzone_136() -> Ruleset {
     wall.dice.break_policy = WallBreakPolicy::SequentialFromIndex;
     wall.deal_order = DealOrder::PrivateReverseSegments;
     wall.replacement_origin = ReplacementOrigin::SameEndAsHead;
-    practice("mcr-botzone-136", "Botzone 国标", vec![
+    practice("mcr-botzone-136", "国标竞赛规则", vec![
         rule("deal", vec![
             setup(Effect::SetTileInventory(TileInventorySpec::Standard136)),
             setup(Effect::SetWallProcedure(wall)),

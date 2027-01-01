@@ -5,8 +5,8 @@ use mahjong_bots::{Bot, DrawDiscardBot, TreeSearchBot};
 use mahjong_core::{Game, SeatAccess};
 use mahjong_runner::Controller;
 use mahjong_types::{
-    Action, Command, DecisionKey, EngineError, GameConfig, GameId, GameStatus, HandId, LayoutEdit,
-    NativeScore, ObligationId, Phase, ReplayPoint, Ruling, SeatCursor, SeatId, SeatMap,
+    Action, Command, DecisionKey, EngineError, EventKind, GameConfig, GameId, GameStatus, HandId,
+    LayoutEdit, NativeScore, ObligationId, Phase, ReplayPoint, Ruling, SeatCursor, SeatId, SeatMap,
     ShuffleSeed, SortPlan, StartingSeat,
 };
 
@@ -206,6 +206,13 @@ impl MahjongSession {
             GameStatus::Finished(res) => Some(res.clone()),
             GameStatus::Waiting(_) => None,
         };
+        let settlement = snapshot.events.iter().rev().find_map(|ev| {
+            if let EventKind::HandSettled(settled) = &ev.kind {
+                Some(settled.clone())
+            } else {
+                None
+            }
+        });
         let layout_revision = snapshot
             .seat_states
             .get(self.human_seat.index())
@@ -239,6 +246,7 @@ impl MahjongSession {
             pending_bot_seats,
             status,
             result,
+            settlement,
             seat_controllers: self.controllers.clone(),
         })
     }
@@ -307,11 +315,17 @@ impl MahjongSession {
             .access
             .get(self.human_seat)
             .ok_or(BindingError::Engine(EngineError::AccessDenied))?;
+        let normalized_action = if let Action::Exchange(mut handles) = request.action {
+            handles.sort();
+            Action::Exchange(handles)
+        } else {
+            request.action
+        };
         let _transition = self.game.submit(
             human_access,
             Command::Attempt {
                 key,
-                action: request.action,
+                action: normalized_action,
             },
         )?;
 

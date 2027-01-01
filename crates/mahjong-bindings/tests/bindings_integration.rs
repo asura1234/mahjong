@@ -536,7 +536,10 @@ fn god_view_isolation_marks_practice_flag_without_leaking_or_altering_play() {
     assert!(god.practice_god_view_used);
     assert_eq!(god.seats.len(), 4);
     assert!(god.seats.iter().all(|s| !s.hand.is_empty()));
-    assert!(!god.wall_remaining.is_empty());
+    assert!(god.remaining_wall_count > 0);
+    let god_json = serde_json::to_string(&god).expect("serialize god view");
+    assert!(!god_json.contains("wall_remaining"));
+    assert!(!god_json.contains("wall_order"));
 
     // Seat view hides private hands again while preserving practice_god_view_used.
     let view_after = session_a.seat_view().expect("seat view after god view");
@@ -662,4 +665,62 @@ fn multi_ruleset_smoke_supports_mcr_and_three_seat_sanma() {
     let sanma_view = sanma.seat_view().expect("sanma view");
     assert_eq!(sanma_view.preset_id.as_str(), "sanma-nuki");
     assert_eq!(sanma_view.seat_count, 3);
+}
+
+#[test]
+fn drawn_tile_sits_at_far_right_lower_row_after_exchange_and_unsorted_exchange_succeeds() {
+    let manual = load_fixture(&LoadFixtureRequest {
+        fixture_id: "manual-sorting".to_owned(),
+        seed: Some(1001),
+        preset_id: None,
+    })
+    .expect("manual-sorting");
+    let m_view = manual.seat_view().expect("m view");
+    let m_drawn = m_view.drawn_slot.expect("drawn slot present");
+    assert!(m_drawn.is_lower_row);
+    assert_eq!(m_drawn.slot, 13);
+
+    let two_row = load_fixture(&LoadFixtureRequest {
+        fixture_id: "two-row-hand".to_owned(),
+        seed: Some(1002),
+        preset_id: None,
+    })
+    .expect("two-row-hand");
+    let t_view = two_row.seat_view().expect("t view");
+    let t_drawn = t_view.drawn_slot.expect("two-row drawn slot present");
+    assert!(t_drawn.is_lower_row);
+    assert_eq!(t_drawn.row_count, 2);
+    assert_eq!(t_drawn.slot, 7);
+
+    // Unsorted exchange handles must normalize cleanly into MissingSuit.
+    let mut opening = load_fixture(&LoadFixtureRequest {
+        fixture_id: "sichuan-opening-setup".to_owned(),
+        seed: Some(1003),
+        preset_id: None,
+    })
+    .expect("sichuan-opening-setup");
+    let open_view = opening.seat_view().expect("open view");
+    let Action::Exchange([h0, h1, h2]) = open_view
+        .human_decision
+        .expect("opening decision")
+        .legal_actions[0]
+        .clone()
+    else {
+        panic!("expected Action::Exchange");
+    };
+    let step = opening
+        .submit_action(SubmitActionRequest {
+            action: Action::Exchange([h2, h0, h1]),
+            key: None,
+            step_bots_after: true,
+            max_bot_steps: Some(8),
+        })
+        .expect("unsorted exchange must succeed");
+    assert_eq!(step.view.phase, SessionPhase::MissingSuit);
+
+    // Preset catalog contains zero forbidden Botzone display strings.
+    let presets = list_presets().expect("presets");
+    assert!(presets
+        .iter()
+        .all(|p| !p.name.to_ascii_lowercase().contains("botzone")));
 }

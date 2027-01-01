@@ -5,7 +5,7 @@ use mahjong_types::{
     Action, BranchId, BranchMeta, DecisionKey, DiceRoll, ExchangeDirection, GameId, GameMeta,
     GameResult, GameStatus, HandId, HandLayout, LayoutEdit, Meld, NativeScore, ObligationId,
     OfferedTile, Phase, ReplayPoint, RevealedTile, RuleChange, RulesetId, SeatId, SeatMap,
-    SeatRestrictions, SeatTileId, SeatView, SortPlan, TileKind, TileRef, ViolationPlan,
+    SeatRestrictions, SeatTileId, SeatView, Settlement, SortPlan, TileRef, ViolationPlan,
     VisibleDiscard, VisibleEvent,
 };
 use serde::{Deserialize, Serialize};
@@ -187,6 +187,8 @@ pub struct SeatProjectionResponse {
     pub pending_bot_seats: Vec<SeatId>,
     pub status: GameStatus,
     pub result: Option<GameResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement: Option<Settlement>,
     pub seat_controllers: SeatMap<Controller>,
 }
 
@@ -205,7 +207,7 @@ pub struct GodSeatState {
     pub restrictions: SeatRestrictions,
 }
 
-/// Explicit developer-only view exposing all concealed hands and remaining wall order.
+/// Explicit developer-only view exposing all starting seats' hands while keeping the wall hidden.
 ///
 /// Requesting this on a live game marks `practice_god_view_used = true` permanently across saves
 /// and `悔棋` forks while leaving RNG, legal actions, and bot choices untouched.
@@ -215,9 +217,8 @@ pub struct GodViewResponse {
     pub branch: BranchId,
     pub phase: SessionPhase,
     pub practice_god_view_used: bool,
-    pub remaining: u16,
+    pub remaining_wall_count: u16,
     pub dice_rolls: Vec<DiceRoll>,
-    pub wall_remaining: Vec<TileKind>,
     pub seats: Vec<GodSeatState>,
     pub pending_offer: Option<OfferedTile>,
 }

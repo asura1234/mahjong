@@ -355,6 +355,34 @@ fn find_insertion_slot(
         .map_or((0, 0), |(i, row)| (i, row.len()))
 }
 
+/// Pin `drawn` to the trailing slot of the lower row (`rows.last_mut()`) while preserving
+/// every other tile's relative order.
+pub(crate) fn pin_drawn_trailing(is_dealer: bool, seat: &mut mahjong_types::SeatSnapshot) {
+    if is_dealer && seat.drawn.is_none() {
+        seat.drawn = seat.hand.last().map(|t| t.1);
+    }
+    let Some(target) = seat.drawn else {
+        return;
+    };
+    let mut found = false;
+    for row in &mut seat.layout.rows {
+        let before = row.len();
+        row.retain(|&h| h != target);
+        if row.len() != before {
+            found = true;
+        }
+    }
+    if !found {
+        return;
+    }
+    seat.layout.rows.retain(|r| !r.is_empty());
+    if let Some(last) = seat.layout.rows.last_mut() {
+        last.push(target);
+    } else {
+        seat.layout.rows.push(vec![target]);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

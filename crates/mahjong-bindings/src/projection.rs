@@ -4,7 +4,7 @@ use mahjong_core::Game;
 use mahjong_runner::Controller;
 use mahjong_types::{
     Action, BotId, EngineError, HandLayout, LayoutEdit, OfferedTile, ResolvedRuleset, SeatId,
-    SeatMap, SeatTileId, Snapshot, TileKind, TileRef, WallStateSnapshot,
+    SeatMap, SeatTileId, Snapshot, TileRef,
 };
 
 use crate::error::BindingError;
@@ -68,24 +68,11 @@ pub(crate) fn compute_drawn_slot(
     })
 }
 
-pub(crate) fn remaining_wall_kinds(wall: &WallStateSnapshot) -> Vec<TileKind> {
-    let head = wall.cursor.head.min(wall.wall_order.len());
-    let tail = wall.cursor.tail.min(wall.wall_order.len());
-    if head >= tail {
-        return Vec::new();
-    }
-    wall.wall_order[head..tail]
-        .iter()
-        .map(|&(_phys, kind)| kind)
-        .collect()
-}
-
 pub(crate) fn build_god_view_response(
     snapshot: Snapshot,
     phase: SessionPhase,
     practice_god_view_used: bool,
 ) -> GodViewResponse {
-    let wall_remaining = remaining_wall_kinds(&snapshot.wall);
     let seats = snapshot
         .seat_states
         .iter()
@@ -119,9 +106,8 @@ pub(crate) fn build_god_view_response(
         branch: snapshot.branch,
         phase,
         practice_god_view_used,
-        remaining: snapshot.wall.cursor.live_remaining,
+        remaining_wall_count: snapshot.wall.cursor.live_remaining,
         dice_rolls: snapshot.wall.dice_rolls,
-        wall_remaining,
         seats,
         pending_offer,
     }
