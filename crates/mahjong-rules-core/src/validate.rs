@@ -174,13 +174,16 @@ fn validate_fact_in_hook(rule_id: &RuleId, hook: Hook, fact: &Fact) -> Result<()
 // A conservative proof: alternatives must all be incompatible, whereas one
 // incompatible conjunct suffices. Unknown relationships are not disjoint.
 fn disjoint(a: &Predicate, b: &Predicate) -> bool {
-    use Predicate::*;
+    use Predicate::{All, Always, Any, Fact, Matches, Not, Otherwise};
     let incompatible = |left: &Predicate, right: &Predicate| match left {
         Not(inner) => inner.as_ref() == right,
         All(parts) => parts.iter().any(|p| disjoint(p, right)),
         Any(parts) => parts.iter().all(|p| disjoint(p, right)),
         Fact(f) => {
-            use mahjong_types::Fact::*;
+            use mahjong_types::Fact::{
+                ClosedHand, Declared, DiscardResponse, NotDeclared, OpenHand, OpeningPhase,
+                OwnDiscardTurn, OwnDrawTurn, RobKongResponse, WildcardCountEq,
+            };
             let phase = |v: &mahjong_types::Fact| {
                 matches!(
                     v,
@@ -192,7 +195,7 @@ fn disjoint(a: &Predicate, b: &Predicate) -> bool {
                 || matches!((f, right), (Declared(x), Fact(NotDeclared(y))) if x == y)
                 || matches!((f, right), (WildcardCountEq(x), Fact(WildcardCountEq(y))) if x != y)
         }
-        _ => false,
+        Always | Otherwise | Matches(_) => false,
     };
     incompatible(a, b) || incompatible(b, a)
 }
@@ -264,7 +267,30 @@ fn check_continuation_exclusivity(rules: &[Rule]) -> Result<(), RuleError> {
                         explicit_mode = Some(mode);
                     }
                 }
-                _ => {}
+                Effect::Legal
+                | Effect::Impossible(_)
+                | Effect::Punish(_)
+                | Effect::Award(_)
+                | Effect::AdjustKong(_)
+                | Effect::SetSeatCount(_)
+                | Effect::SetStartingHandSize(_)
+                | Effect::SetTileInventory(_)
+                | Effect::SetWallProcedure(_)
+                | Effect::RequireExchange { .. }
+                | Effect::RequireMissingSuit
+                | Effect::AcceptShape(_)
+                | Effect::DenyWin(_)
+                | Effect::EndHand
+                | Effect::SetMinScore { .. }
+                | Effect::SetCap { .. }
+                | Effect::ConfigureBonus(_)
+                | Effect::ConfigureWildcard(_)
+                | Effect::ConfigureDeclaration(_)
+                | Effect::ConfigureSettlement(_)
+                | Effect::ConfigureClaimTiming(_)
+                | Effect::ConfigurePriority(_)
+                | Effect::ConfigureSelfDrawPayment(_)
+                | Effect::ConfigureReferenceWin(_) => {}
             }
         }
     }
@@ -298,7 +324,35 @@ fn check_competing_kong_policies(rules: &[Rule]) -> Result<(), RuleError> {
                 Effect::AdjustKong(KongPaymentRule::CancelOnGangShangPao) => {
                     has_cancel = true;
                 }
-                _ => {}
+                Effect::Legal
+                | Effect::Impossible(_)
+                | Effect::Punish(_)
+                | Effect::Award(_)
+                | Effect::AdjustKong(
+                    KongPaymentRule::PayImmediate | KongPaymentRule::RefundIfUnready,
+                )
+                | Effect::SetSeatCount(_)
+                | Effect::SetStartingHandSize(_)
+                | Effect::SetTileInventory(_)
+                | Effect::SetWallProcedure(_)
+                | Effect::RequireExchange { .. }
+                | Effect::RequireMissingSuit
+                | Effect::AcceptShape(_)
+                | Effect::DenyWin(_)
+                | Effect::RetireWinners
+                | Effect::KeepWinnersActive
+                | Effect::EndHand
+                | Effect::SetMinScore { .. }
+                | Effect::SetCap { .. }
+                | Effect::ConfigureBonus(_)
+                | Effect::ConfigureWildcard(_)
+                | Effect::ConfigureDeclaration(_)
+                | Effect::ConfigureSettlement(_)
+                | Effect::ConfigureClaimTiming(_)
+                | Effect::ConfigurePriority(_)
+                | Effect::ConfigureSelfDrawPayment(_)
+                | Effect::ConfigureReferenceWin(_)
+                | Effect::ConfigureContinuation(_) => {}
             }
         }
     }
@@ -320,7 +374,7 @@ fn covers_phase(guard: &Predicate, phase: &Predicate) -> bool {
         Predicate::Any(parts) => parts.iter().any(|p| covers_phase(p, phase)),
         Predicate::All(parts) => parts.iter().all(|p| covers_phase(p, phase)),
         Predicate::Not(inner) => disjoint(inner, phase),
-        _ => guard == phase,
+        Predicate::Otherwise | Predicate::Fact(_) | Predicate::Matches(_) => guard == phase,
     }
 }
 

@@ -1,4 +1,9 @@
-use super::*;
+use super::{
+    bag, declared, expand_inventory, face, fly_calls, hand_has_missing_suit, index, ordinary,
+    solve, wild_config, winning_tiles_with_wildcards, Bag, Counts, HandPattern, Meld,
+    ResolvedRuleset, SetGroup, Suit, TileCounts, TileInventorySpec, TileKind, Wild,
+    WildcardConstraint, HONOR_RUNS, KNITTED, ORPHANS,
+};
 
 /// Distance to a completed shape, independent of scoring circumstances.
 /// A player in tenpai needs one more draw, hence distance zero.
@@ -78,24 +83,7 @@ pub fn shanten_with_wildcards(
         }
     }
 
-    // On an ordinary four-copy table, a natural ready shape needs no
-    // further search unless a possible completion is already exhausted.
-    let ordinary = b.wild.is_empty()
-        && !melds.iter().flat_map(|m| &m.tiles).any(|t| t.is_joker())
-        && !matches!(
-            ruleset.setup.tile_inventory,
-            TileInventorySpec::Custom(_) | TileInventorySpec::Sanma108
-        )
-        && shapes.iter().all(|p| {
-            matches!(
-                p,
-                HandPattern::SetsAndPair {
-                    pair_ranks: None,
-                    ..
-                } | HandPattern::SevenPairs { .. }
-                    | HandPattern::ThirteenOrphans
-            )
-        });
+    let ordinary = ordinary_table(ruleset, &b, melds);
     if ordinary {
         let mut held = b.n;
         for i in melds
@@ -187,6 +175,32 @@ pub fn shanten_with_wildcards(
         rest.insert(i, t);
     }
     positive_distance()
+}
+
+fn ordinary_table(ruleset: &ResolvedRuleset, b: &Bag, melds: &[Meld]) -> bool {
+    // On an ordinary four-copy table, a natural ready shape needs no
+    // further search unless a possible completion is already exhausted.
+    b.wild.is_empty()
+        && !melds.iter().flat_map(|m| &m.tiles).any(|t| t.is_joker())
+        && !matches!(
+            ruleset.setup.tile_inventory,
+            TileInventorySpec::Custom(_) | TileInventorySpec::Sanma108
+        )
+        && ruleset.winning.accepted_shapes.iter().all(|p| {
+            matches!(
+                p,
+                HandPattern::SetsAndPair {
+                    pair_ranks: None,
+                    ..
+                } | HandPattern::SevenPairs { .. }
+                    | HandPattern::ThirteenOrphans
+            )
+        })
+}
+
+fn hand_count(count: usize) -> i8 {
+    // Preserve the signed low byte even for oversized custom hands.
+    count.to_le_bytes()[0].cast_signed()
 }
 
 // Use the same Cartesian expansion as solve. Only the declared faces change
@@ -287,9 +301,9 @@ impl TableStock {
     // Tiles filtered out of the bag must be replaced. A drawn hand has
     // one spare discard, so its deficit can be negative.
     fn deficit(&self, b: &Bag, locked: &[SetGroup]) -> i8 {
-        self.start as i8
-            - 3 * locked.len() as i8
-            - (b.n.iter().sum::<u8>() as i8 + b.wild.len() as i8)
+        self.start.cast_signed()
+            - 3 * hand_count(locked.len())
+            - (b.n.iter().sum::<u8>().cast_signed() + hand_count(b.wild.len()))
     }
 
     fn available(&self, i: usize) -> bool {
@@ -309,7 +323,11 @@ fn needs_stock(p: &HandPattern) -> bool {
         HandPattern::AnyOf(ps) | HandPattern::AllOf(ps) => ps.iter().any(needs_stock),
         HandPattern::Custom(id) => matches!(id.as_str(), "gen" | "yao_jiu" | "zi_shun"),
         HandPattern::Not(_) => true,
-        _ => false,
+        HandPattern::SetsAndPair { .. }
+        | HandPattern::SevenPairs { .. }
+        | HandPattern::ThirteenOrphans
+        | HandPattern::AllHonors
+        | HandPattern::FlowerHand { .. } => false,
     }
 }
 
@@ -348,7 +366,7 @@ fn table_stock(
     let configs = &setup.wildcards;
     let mut table = TableStock {
         start: setup.starting_hand_size,
-        printed_simples: tiles.iter().filter(|t| !t.is_terminal_or_honor()).count() as i8,
+        printed_simples: hand_count(tiles.iter().filter(|t| !t.is_terminal_or_honor()).count()),
         printed: [0; 34],
         in_conjunction: false,
         capped_joker_quads: 0,
@@ -436,7 +454,7 @@ fn table_stock(
             if need_quad && in_deck && wilds.deck.iter().filter(|&&x| x == tw).count() < limit {
                 wilds.deck.push(tw);
             }
-            (&mut cfg_supply[k], limit.min(u8::MAX as usize) as u8)
+            (&mut cfg_supply[k], u8::try_from(limit).unwrap_or(u8::MAX))
         } else {
             if need_quad && in_deck {
                 wilds.deck.push(tw);
@@ -492,8 +510,15 @@ fn known_estimate(
 ) -> Option<i8> {
     ps.iter()
         .filter_map(|p| match p {
-            HandPattern::AnyOf(ps) => known_estimate(ps, b, locked, wilds, table),
-            _ => distance(p, b, locked, wilds, table),
+            HandPattern::AnyOf(parts) => known_estimate(parts, b, locked, wilds, table),
+            HandPattern::SetsAndPair { .. }
+            | HandPattern::SevenPairs { .. }
+            | HandPattern::ThirteenOrphans
+            | HandPattern::AllHonors
+            | HandPattern::FlowerHand { .. }
+            | HandPattern::AllOf(_)
+            | HandPattern::Not(_)
+            | HandPattern::Custom(_) => distance(p, b, locked, wilds, table),
         })
         .filter(|&k| k < 99)
         .min()
@@ -508,35 +533,25 @@ fn distance(
     wilds: &WildSupply,
     table: &TableStock,
 ) -> Option<i8> {
-    let wild = b.wild.len() as i8;
+    let wild = hand_count(b.wild.len());
     Some(match p {
         HandPattern::SetsAndPair {
             sets,
             require_sequences,
             forbid_sequences,
             pair_ranks,
-        } => {
-            if locked.len() > *sets as usize
-                || locked.iter().any(|g| {
-                    if matches!(g, SetGroup::Sequence(_)) {
-                        *forbid_sequences
-                    } else {
-                        *require_sequences
-                    }
-                })
-            {
-                return Some(99);
-            }
-            standard_distance(
-                b,
-                *sets - locked.len() as u8,
-                !*forbid_sequences,
-                !*require_sequences,
-                pair_ranks.as_deref(),
-                wilds,
-                table.has_wildcards,
-            )
-        }
+        } => standard_distance(
+            b,
+            locked,
+            *sets,
+            SetOptions {
+                run: !*forbid_sequences,
+                pung: !*require_sequences,
+                pair_ranks: pair_ranks.as_deref(),
+            },
+            wilds,
+            table.has_wildcards,
+        ),
         HandPattern::SevenPairs { allow_duplicates } if locked.is_empty() => {
             let pairs: u8 =
                 b.n.iter()
@@ -548,7 +563,7 @@ fn distance(
                         }
                     })
                     .sum();
-            let single =
+            let single = u8::try_from(
                 b.n.iter()
                     .filter(|&&n| {
                         if *allow_duplicates {
@@ -557,16 +572,20 @@ fn distance(
                             n == 1
                         }
                     })
-                    .count() as u8;
-            let usable = b
-                .wild
-                .iter()
-                .filter(|w| w.rule != WildcardConstraint::SetsOnly)
-                .count() as i8;
-            (13 - (pairs * 2 + single.min(7u8.saturating_sub(pairs))) as i8 - usable).max(-1)
+                    .count(),
+            )
+            .ok()?;
+            let usable = hand_count(
+                b.wild
+                    .iter()
+                    .filter(|w| w.rule != WildcardConstraint::SetsOnly)
+                    .count(),
+            );
+            (13 - (pairs * 2 + single.min(7u8.saturating_sub(pairs))).cast_signed() - usable)
+                .max(-1)
         }
         HandPattern::ThirteenOrphans if locked.is_empty() => {
-            let distinct = ORPHANS.iter().filter(|&&i| b.n[i] != 0).count() as i8;
+            let distinct = hand_count(ORPHANS.iter().filter(|&&i| b.n[i] != 0).count());
             let pair = ORPHANS.iter().any(|&i| b.n[i] > 1);
             (13 - distinct - i8::from(pair) - wild).max(-1)
         }
@@ -589,18 +608,33 @@ fn distance(
                 .iter()
                 .filter(|w| (27..34).any(|i| w.permits(i, false)))
                 .count();
-            (table.start as i8
-                - b.n[27..].iter().sum::<u8>() as i8
-                - usable as i8
-                - 3 * locked.len() as i8)
-                .max(-1)
+            (table.start.cast_signed()
+                - b.n[27..].iter().sum::<u8>().cast_signed()
+                - hand_count(usable)
+                - 3 * hand_count(locked.len()))
+            .max(-1)
         }
-        HandPattern::Custom(id) if id.as_str() == "zi_shun" => {
-            honor_distance(b, locked, 4, 0, wilds, table)
-        }
-        HandPattern::Custom(id) if id.as_str() == "san_jin_dao" => (2 - wild).max(-1),
-        HandPattern::Custom(id) if id.as_str() == "si_hong_zhong" => (3 - wild).max(-1),
-        HandPattern::Custom(id) if id.as_str() == "gen" => {
+        HandPattern::Custom(id) => return custom_distance(id.as_str(), b, locked, wilds, table),
+        HandPattern::Not(inner) => return negated_distance(inner, b, locked, wilds, table),
+        HandPattern::SevenPairs { .. }
+        | HandPattern::ThirteenOrphans
+        | HandPattern::FlowerHand { .. } => 99,
+    })
+}
+
+fn custom_distance(
+    name: &str,
+    b: &Bag,
+    locked: &[SetGroup],
+    wilds: &WildSupply,
+    table: &TableStock,
+) -> Option<i8> {
+    let wild = hand_count(b.wild.len());
+    Some(match name {
+        "zi_shun" => honor_distance(b, locked, 4, 0, wilds, table),
+        "san_jin_dao" => (2 - wild).max(-1),
+        "si_hong_zhong" => (3 - wild).max(-1),
+        "gen" => {
             let slots = table.slots(locked);
             (0..34)
                 .filter_map(|i| {
@@ -610,7 +644,7 @@ fn distance(
                     } else if usize::from(table.declared[i]) + slots >= 4
                         && table.stock[i].saturating_add(table.wild_supply[i]) >= 4
                     {
-                        Some(3 - held as i8)
+                        Some(3 - i8::try_from(held).ok()?)
                     } else {
                         None
                     }
@@ -618,7 +652,7 @@ fn distance(
                 .min()
                 .map_or(99, |root| root.max(table.deficit(b, locked)))
         }
-        HandPattern::Custom(id) if id.as_str() == "yao_jiu" => {
+        "yao_jiu" => {
             let terminal_or_honor = if ORPHANS.iter().any(|&i| table.held(b, i) > 0) {
                 -1
             } else if table.slots(locked) > 0 && ORPHANS.iter().any(|&i| table.available(i)) {
@@ -628,18 +662,13 @@ fn distance(
             };
             terminal_or_honor.max(table.deficit(b, locked))
         }
-        HandPattern::Custom(id)
-            if matches!(
-                id.as_str(),
-                "qi_xing_bu_kao"
-                    | "quan_bu_kao"
-                    | "zu_he_long"
-                    | "greater_honors_and_knitted_tiles"
-                    | "lesser_honors_and_knitted_tiles"
-                    | "knitted_straight"
-            ) =>
-        {
-            let honors = b.n[27..].iter().filter(|&&n| n > 0).count() as i8;
+        "qi_xing_bu_kao"
+        | "quan_bu_kao"
+        | "zu_he_long"
+        | "greater_honors_and_knitted_tiles"
+        | "lesser_honors_and_knitted_tiles"
+        | "knitted_straight" => {
+            let honors = hand_count(b.n[27..].iter().filter(|&&n| n > 0).count());
             KNITTED
                 .iter()
                 .map(|perm| {
@@ -651,7 +680,7 @@ fn distance(
                             rest.n[i] -= 1;
                         }
                     }
-                    match id.as_str() {
+                    match name {
                         "qi_xing_bu_kao" | "greater_honors_and_knitted_tiles"
                             if locked.is_empty() =>
                         {
@@ -662,8 +691,14 @@ fn distance(
                         }
                         "zu_he_long" | "knitted_straight" if locked.len() <= 1 => {
                             9 - used
-                                + distance(&standard(1), &rest, locked, wilds, table)
-                                    .expect("standard distance")
+                                + standard_distance(
+                                    &rest,
+                                    locked,
+                                    1,
+                                    SetOptions::ANY,
+                                    wilds,
+                                    table.has_wildcards,
+                                )
                         }
                         _ => 99,
                     }
@@ -671,7 +706,7 @@ fn distance(
                 .min()
                 .unwrap_or(99)
         }
-        HandPattern::Custom(id) if id.as_str() == "shi_san_lan" && locked.is_empty() => {
+        "shi_san_lan" if locked.is_empty() => {
             let mut count = 0;
             for suit in b.n[..27].as_chunks::<9>().0 {
                 let mut start = 0;
@@ -682,13 +717,13 @@ fn distance(
                     }
                 }
             }
-            (13 - wild - count - b.n[27..].iter().filter(|&&n| n > 0).count() as i8).max(-1)
+            (13 - wild - count - hand_count(b.n[27..].iter().filter(|&&n| n > 0).count())).max(-1)
         }
-        HandPattern::Custom(id) if id.as_str() == "shi_san_lan" => 99,
-        HandPattern::Custom(id) => {
+        "shi_san_lan" => 99,
+        _ => {
             // Extra requirements such as a quad or four calls can only
             // increase the distance to the underlying structural shape.
-            let shape = match id.as_str() {
+            let shape = match name {
                 "shi_san_yao" | "kokushi" => HandPattern::ThirteenOrphans,
                 "qi_dui" | "long_qi_dui" | "qing_qi_dui" | "qing_long_qi_dui" => {
                     HandPattern::SevenPairs {
@@ -707,7 +742,7 @@ fn distance(
                 // mo_bao, which is awarded only at scoring time.
                 _ => return Some(99),
             };
-            if matches!(id.as_str(), "qing_qi_dui" | "qing_long_qi_dui" | "qing_dui") {
+            if matches!(name, "qing_qi_dui" | "qing_long_qi_dui" | "qing_dui") {
                 return conjunction_distance(
                     &[shape, HandPattern::Custom("qing_yi_se".into())],
                     b,
@@ -718,8 +753,6 @@ fn distance(
             }
             return distance(&shape, b, locked, wilds, table);
         }
-        HandPattern::Not(inner) => return negated_distance(inner, b, locked, wilds, table),
-        _ => 99,
     })
 }
 
@@ -766,8 +799,8 @@ impl QuadSearch<'_> {
                 .zip(self.limits)
                 .map(|((&h, &d), &limit)| h.saturating_add(d).saturating_sub(limit))
                 .sum();
-            let removals = (self.total_quads - extended + evictions) as i8;
-            let draw_bound = ext_draws as i8 - 1;
+            let removals = hand_count(self.total_quads - extended + evictions);
+            let draw_bound = hand_count(ext_draws) - 1;
             self.best = self
                 .best
                 .min((self.deficit + removals).max(draw_bound).max(-1));
@@ -882,7 +915,7 @@ fn negated_distance(
                 }
             }
             if !table.in_conjunction {
-                capped_quads += table.capped_joker_quads as usize;
+                capped_quads += isize::from(table.capped_joker_quads).cast_unsigned();
                 uncapped.extend(std::iter::repeat_n(
                     QuadFace {
                         face: None,
@@ -932,13 +965,13 @@ fn negated_distance(
             let allowed_simples = if table.in_conjunction {
                 (0..27)
                     .filter(|&i| !face(i).is_terminal_or_honor())
-                    .map(|i| b.n[i] as i8)
+                    .map(|i| b.n[i].cast_signed())
                     .sum::<i8>()
-                    + b.wild.len() as i8
+                    + hand_count(b.wild.len())
             } else {
                 table.printed_simples
             };
-            let needed = table.start as i8 - 3 * locked.len() as i8 - allowed_simples;
+            let needed = table.start.cast_signed() - 3 * hand_count(locked.len()) - allowed_simples;
             if needed >= 0
                 && !table.has_wildcards
                 && !(0..27).any(|i| !face(i).is_terminal_or_honor() && table.available(i))
@@ -947,7 +980,15 @@ fn negated_distance(
             }
             Some(needed.max(-1))
         }
-        _ => None,
+        HandPattern::SetsAndPair { .. }
+        | HandPattern::SevenPairs { .. }
+        | HandPattern::ThirteenOrphans
+        | HandPattern::AllHonors
+        | HandPattern::FlowerHand { .. }
+        | HandPattern::AllOf(_)
+        | HandPattern::AnyOf(_)
+        | HandPattern::Not(_)
+        | HandPattern::Custom(_) => None,
     }
 }
 
@@ -1017,7 +1058,15 @@ fn conjunction_distance(
                 {
                     Some(table.deficit(&filtered, locked).max(-1))
                 }
-                _ => distance(q, &filtered, locked, &filtered_wilds, &table),
+                HandPattern::SetsAndPair { .. }
+                | HandPattern::SevenPairs { .. }
+                | HandPattern::ThirteenOrphans
+                | HandPattern::AllHonors
+                | HandPattern::FlowerHand { .. }
+                | HandPattern::AllOf(_)
+                | HandPattern::AnyOf(_)
+                | HandPattern::Not(_)
+                | HandPattern::Custom(_) => distance(q, &filtered, locked, &filtered_wilds, &table),
             })
             .max()
     };
@@ -1068,16 +1117,30 @@ fn honor_distance_with_wall(
                 missing.push(t);
             }
         }
-        let mut score = |rest: &Bag, wilds: &WildSupply, natural, cost| {
-            let standard_cost = distance(&standard(sets - 1), rest, locked, wilds, table)
-                .expect("standard distance");
-            best = best.min(cost + standard_cost);
-            if missing.len() < 3 && cost <= best {
-                let more =
-                    honor_distance_with_wall(rest, locked, sets - 1, i, wilds, table, natural);
-                best = best.min(cost + more);
-            }
-        };
+        let mut score =
+            |remaining_rest: &Bag, remaining_wilds: &WildSupply, remaining_natural, cost| {
+                let standard_cost = standard_distance(
+                    remaining_rest,
+                    locked,
+                    sets - 1,
+                    SetOptions::ANY,
+                    remaining_wilds,
+                    table.has_wildcards,
+                );
+                best = best.min(cost + standard_cost);
+                if missing.len() < 3 && cost <= best {
+                    let more = honor_distance_with_wall(
+                        remaining_rest,
+                        locked,
+                        sets - 1,
+                        i,
+                        remaining_wilds,
+                        table,
+                        remaining_natural,
+                    );
+                    best = best.min(cost + more);
+                }
+            };
         assign_honor_missing(&missing, &rest, wilds, natural, 0, &mut score);
     }
     best
@@ -1151,15 +1214,48 @@ fn assign_honor_missing(
     }
 }
 
-fn standard_distance(
-    b: &Bag,
-    left: u8,
+struct SetOptions<'a> {
     run: bool,
     pung: bool,
-    pair_ranks: Option<&[u8]>,
+    pair_ranks: Option<&'a [u8]>,
+}
+
+impl SetOptions<'_> {
+    const ANY: Self = Self {
+        run: true,
+        pung: true,
+        pair_ranks: None,
+    };
+}
+
+fn standard_distance(
+    b: &Bag,
+    locked: &[SetGroup],
+    sets: u8,
+    options: SetOptions<'_>,
     wilds: &WildSupply,
     has_wildcards: bool,
 ) -> i8 {
+    let SetOptions {
+        run,
+        pung,
+        pair_ranks,
+    } = options;
+    let Ok(called) = u8::try_from(locked.len()) else {
+        return 99;
+    };
+    let Some(left) = sets.checked_sub(called) else {
+        return 99;
+    };
+    if locked.iter().any(|g| {
+        if matches!(g, SetGroup::Sequence(_)) {
+            !run
+        } else {
+            !pung
+        }
+    }) {
+        return 99;
+    }
     let score = |quad_usable, held: &[Wild]| {
         Distance {
             run,
@@ -1323,7 +1419,7 @@ impl Distance<'_> {
         wild: &[Wild],
         domain: std::ops::Range<usize>,
     ) -> i8 {
-        let slots = 3 * sets as i8 + 2 * i8::from(head);
+        let slots = 3 * sets.cast_signed() + 2 * i8::from(head);
         if slots == 0 {
             return 0;
         }
@@ -1342,7 +1438,7 @@ impl Distance<'_> {
         else {
             self.best = 0;
             self.walk(&mut n, domain.start, sets, head, 0, 0);
-            return (slots - self.best as i8 - wild.len() as i8).max(0);
+            return (slots - self.best.cast_signed() - hand_count(wild.len())).max(0);
         };
         let mut inside = [0; 34];
         inside[split.clone()].copy_from_slice(&n[split.clone()]);
@@ -1453,7 +1549,13 @@ impl Distance<'_> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{standard, winning_tiles};
     use super::*;
+    use mahjong_types::{
+        BonusConfig, BonusRole, ChangePolicy, Clause, Dragon, EditionStatus, Effect, Hook,
+        JokerSlot, MeldId, MeldKind, Predicate, Rule, Ruleset, SeatCount, SeatId, WildcardConfig,
+        Wind,
+    };
 
     fn rules() -> ResolvedRuleset {
         use crate::RulesetExt;

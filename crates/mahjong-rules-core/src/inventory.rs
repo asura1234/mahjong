@@ -11,7 +11,7 @@ use mahjong_types::{
 /// If the inventory exceeds the wall cursor capacity. Resolution rejects such inventories.
 pub fn expand_inventory(spec: &TileInventorySpec) -> Vec<(PhysicalTileId, TileKind)> {
     assert!(
-        inventory_len(spec) <= u16::MAX as usize,
+        u16::try_from(inventory_len(spec)).is_ok(),
         "inventory exceeds wall capacity"
     );
     let mut kinds: Vec<TileKind> = Vec::new();
@@ -87,15 +87,9 @@ pub fn expand_inventory(spec: &TileInventorySpec) -> Vec<(PhysicalTileId, TileKi
         }
     }
 
-    kinds
-        .into_iter()
-        .enumerate()
-        .map(|(idx, kind)| {
-            (
-                PhysicalTileId(u16::try_from(idx).expect("checked inventory size")),
-                kind,
-            )
-        })
+    (0..=u16::MAX)
+        .zip(kinds)
+        .map(|(idx, kind)| (PhysicalTileId(idx), kind))
         .collect()
 }
 
