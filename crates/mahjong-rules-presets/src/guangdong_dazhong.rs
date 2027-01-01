@@ -613,11 +613,7 @@ pub(crate) mod practice {
     }
 
     fn actions(preset: &mut Ruleset, seats: SeatCount, chi: bool, win_response: Predicate) {
-        use ActionKind::{
-            Arrange, Chi, ChooseKongReplacement, ChooseMissingSuit, Declare, Discard, Draw,
-            EndTurn, Exchange, ExposeFlower, ExtractBonus, FlowerWin, Kong, OpeningWin, Pass, Pong,
-            Riichi, SpecialKong, Win, WinKongCandidate,
-        };
+        use ActionKind::{Chi, Discard, Draw, EndTurn, Kong, Pass, Pong, Win};
         use Fact::{
             CanSelfDrawWin, CanWinOnOffered, DiscardResponse, HasAddedKong, HasConcealedKong,
             HasPairForOffered, HasSequenceForOffered, HasTripletForOffered, MayClaim,
@@ -648,37 +644,43 @@ pub(crate) mod practice {
             ],
         );
 
-        for (action, id, code, requirement) in [
-            (Pong, "pong", "wrong_pong", HasPairForOffered),
-            (Chi, "chi", "wrong_chi", HasSequenceForOffered),
-            (Kong, "kong", "wrong_kong", HasTripletForOffered),
-            (Win, "win", "false_win", CanWinOnOffered),
+        for (action, id, code, requirement, response, own) in [
+            (
+                Pong,
+                "pong",
+                "wrong_pong",
+                HasPairForOffered,
+                Is(DiscardResponse),
+                None,
+            ),
+            (
+                Chi,
+                "chi",
+                "wrong_chi",
+                HasSequenceForOffered,
+                Is(DiscardResponse),
+                None,
+            ),
+            (
+                Kong,
+                "kong",
+                "wrong_kong",
+                HasTripletForOffered,
+                Is(DiscardResponse),
+                Some(Any(vec![Is(HasConcealedKong), Is(HasAddedKong)])),
+            ),
+            (
+                Win,
+                "win",
+                "false_win",
+                CanWinOnOffered,
+                win_response,
+                Some(Is(CanSelfDrawWin)),
+            ),
         ] {
             if action == Chi && !chi {
                 continue;
             }
-            let response = match action {
-                Win => win_response.clone(),
-                Exchange
-                | ChooseMissingSuit
-                | Draw
-                | ExposeFlower
-                | ExtractBonus
-                | Discard
-                | Chi
-                | Pong
-                | Kong
-                | SpecialKong
-                | ChooseKongReplacement
-                | WinKongCandidate
-                | FlowerWin
-                | OpeningWin
-                | Pass
-                | Riichi
-                | Declare
-                | Arrange
-                | EndTurn => Is(DiscardResponse),
-            };
             let eligible = All(vec![Is(requirement), Is(MayClaim)]);
             let mut clauses = vec![
                 clause(
@@ -692,28 +694,6 @@ pub(crate) mod practice {
                     fine(seats, id, code, true),
                 ),
             ];
-            let own = match action {
-                Kong => Some(Any(vec![Is(HasConcealedKong), Is(HasAddedKong)])),
-                Win => Some(Is(CanSelfDrawWin)),
-                Exchange
-                | ChooseMissingSuit
-                | Draw
-                | ExposeFlower
-                | ExtractBonus
-                | Discard
-                | Chi
-                | Pong
-                | SpecialKong
-                | ChooseKongReplacement
-                | WinKongCandidate
-                | FlowerWin
-                | OpeningWin
-                | Pass
-                | Riichi
-                | Declare
-                | Arrange
-                | EndTurn => None,
-            };
             let mut invalid = Is(OwnDiscardTurn);
             if let Some(condition) = own {
                 clauses.push(clause(

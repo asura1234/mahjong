@@ -50,7 +50,7 @@ pub struct CompletedHand {
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
-    reason = "Independent serializable rule flags must retain their public JSON fields."
+    reason = "Independent per-hand and event-chain scoring flags must serialize as separate JSON fields."
 )]
 pub struct ScoringContext {
     pub winner: SeatId,

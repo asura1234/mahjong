@@ -317,11 +317,7 @@ impl Practice {
     }
 
     fn actions(&mut self) {
-        use ActionKind::{
-            Arrange, Chi, ChooseKongReplacement, ChooseMissingSuit, Declare, Discard, Draw,
-            EndTurn, Exchange, ExposeFlower, ExtractBonus, FlowerWin, Kong, OpeningWin, Pass, Pong,
-            Riichi, SpecialKong, Win, WinKongCandidate,
-        };
+        use ActionKind::{Chi, Discard, Draw, EndTurn, ExposeFlower, Kong, Pass, Pong, Win};
         use Predicate::{All, Any, Not};
         use Recovery::{ForfeitClaim, RetrySameObligation};
         if self.wall.opening_flower_policy != OpeningFlowerPolicy::None {
@@ -363,26 +359,59 @@ impl Practice {
                 clause(Hook::ObligationExpired, fact(Fact::OwnDiscardTurn), missed),
             ],
         );
-        for (id, action, code, offer) in [
-            ("chi", Chi, "wrong_chi", Fact::HasSequenceForOffered),
-            ("pong", Pong, "wrong_pong", Fact::HasPairForOffered),
-            ("kong", Kong, "wrong_kong", Fact::HasTripletForOffered),
-            ("win", Win, "false_win", Fact::CanWinOnOffered),
+        let win_response = if self.priority.forbid_ordinary_discard_win {
+            None
+        } else if self.priority.allow_rob_added_kong {
+            Some(Any(vec![
+                fact(Fact::DiscardResponse),
+                fact(Fact::RobKongResponse),
+            ]))
+        } else {
+            Some(fact(Fact::DiscardResponse))
+        };
+        for (id, action, code, offer, response, own) in [
+            (
+                "chi",
+                Chi,
+                "wrong_chi",
+                Fact::HasSequenceForOffered,
+                Some(fact(Fact::DiscardResponse)),
+                None,
+            ),
+            (
+                "pong",
+                Pong,
+                "wrong_pong",
+                Fact::HasPairForOffered,
+                Some(fact(Fact::DiscardResponse)),
+                None,
+            ),
+            (
+                "kong",
+                Kong,
+                "wrong_kong",
+                Fact::HasTripletForOffered,
+                Some(fact(Fact::DiscardResponse)),
+                Some(Any(vec![
+                    fact(Fact::HasConcealedKong),
+                    fact(Fact::HasAddedKong),
+                ])),
+            ),
+            (
+                "win",
+                Win,
+                "false_win",
+                Fact::CanWinOnOffered,
+                win_response,
+                Some(fact(Fact::CanSelfDrawWin)),
+            ),
         ] {
             if action == Chi && !self.chi {
                 continue;
             }
             let hook = Hook::Attempt(action);
             let mut clauses = vec![];
-            if action != Win || !self.priority.forbid_ordinary_discard_win {
-                let response = if action == Win && self.priority.allow_rob_added_kong {
-                    Any(vec![
-                        fact(Fact::DiscardResponse),
-                        fact(Fact::RobKongResponse),
-                    ])
-                } else {
-                    fact(Fact::DiscardResponse)
-                };
+            if let Some(response) = response {
                 let valid = All(vec![fact(offer), fact(Fact::MayClaim)]);
                 clauses.push(clause(
                     hook,
@@ -396,38 +425,15 @@ impl Practice {
                 ));
             }
             let turn = fact(Fact::OwnDiscardTurn);
-            let invalid = match action {
-                Kong | Win => {
-                    let valid = if action == Kong {
-                        Any(vec![fact(Fact::HasConcealedKong), fact(Fact::HasAddedKong)])
-                    } else {
-                        fact(Fact::CanSelfDrawWin)
-                    };
-                    clauses.push(clause(
-                        hook,
-                        All(vec![turn.clone(), valid.clone()]),
-                        Effect::Legal,
-                    ));
-                    All(vec![turn, Not(Box::new(valid))])
-                }
-                Exchange
-                | ChooseMissingSuit
-                | Draw
-                | ExposeFlower
-                | ExtractBonus
-                | Discard
-                | Chi
-                | Pong
-                | SpecialKong
-                | ChooseKongReplacement
-                | WinKongCandidate
-                | FlowerWin
-                | OpeningWin
-                | Pass
-                | Riichi
-                | Declare
-                | Arrange
-                | EndTurn => turn,
+            let invalid = if let Some(valid) = own {
+                clauses.push(clause(
+                    hook,
+                    All(vec![turn.clone(), valid.clone()]),
+                    Effect::Legal,
+                ));
+                All(vec![turn, Not(Box::new(valid))])
+            } else {
+                turn
             };
             clauses.push(clause(
                 hook,
