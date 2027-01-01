@@ -153,7 +153,8 @@ class BuildOutputTests(unittest.TestCase):
             return subprocess.CompletedProcess(cmd, 0, json.dumps(artifact))
 
         with (tempfile.TemporaryDirectory() as scratch, patch.object(run_build, "ROOT", Path(scratch)),
-              patch.dict(os.environ, CARGO_BUILD_TARGET="aarch64-apple-darwin"),
+              patch.dict(os.environ, CARGO_BUILD_TARGET="aarch64-apple-darwin",
+                         CARGO_TARGET_DIR=str(Path(scratch) / "target")),
               patch.object(run_build.subprocess, "run", side_effect=build),
               redirect_stdout(StringIO()) as stdout):
             self.assertEqual(run_build.main(["engine"]), 0)

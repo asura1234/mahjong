@@ -31,6 +31,7 @@ exit "$STUB_STATUS"
         env = dict(os.environ, PATH=f"{self.cwd}{os.pathsep}{os.environ['PATH']}",
                    CARGO_TARGET_DIR=str(self.cwd / "custom target"),
                    STUB_ARTIFACT="yes" if artifact else "no", STUB_STATUS=str(status))
+        env.pop("CARGO_BUILD_TARGET", None)
         return subprocess.run([ROOT / "run", *args], cwd=self.cwd, env=env,
                               text=True, capture_output=True)
 
