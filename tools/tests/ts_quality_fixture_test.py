@@ -40,6 +40,12 @@ def _create_isolated_workspace(tmp_root: Path) -> Path:
     ):
         shutil.copy2(ROOT / filename, tmp_root / filename)
 
+    (tmp_root / ".mahjong").mkdir(exist_ok=True)
+    shutil.copy2(
+        ROOT / ".mahjong/coverage-policy.json",
+        tmp_root / ".mahjong/coverage-policy.json",
+    )
+
     repo_nm = ROOT / "node_modules"
     tmp_nm = tmp_root / "node_modules"
     tmp_nm.mkdir()

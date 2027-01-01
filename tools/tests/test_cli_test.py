@@ -689,3 +689,19 @@ class ChangeAwareAndTsPolicyTests(unittest.TestCase):
         cli.coverage(args)
         coverage_rust.assert_not_called()
         coverage_ts.assert_called_once()
+
+    @patch("test_cli.coverage_ts")
+    @patch("test_cli.coverage_rust")
+    def test_coverage_all_announces_python_skipped(self, coverage_rust, coverage_ts):
+        import io
+        from contextlib import redirect_stdout
+
+        args = argparse.Namespace(all=True, rust_only=False, ts_only=False, python_only=False, base="origin/main")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            cli.coverage(args)
+        output = buf.getvalue()
+        self.assertIn("[SKIP] Python", output)
+        self.assertNotIn("[RUN ] Python", output)
+        coverage_rust.assert_called_once()
+        coverage_ts.assert_called_once()
