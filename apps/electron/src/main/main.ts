@@ -35,8 +35,8 @@ let nextRpcId = 0;
 const pendingCalls = new Map<number, PendingUtilityCall>();
 
 function startUtilityWorker(): Electron.UtilityProcess {
-  const utilityScript = path.resolve(currentDir, '..', 'utility', 'utility.js');
-  const workspaceRoot = path.resolve(currentDir, '..', '..', '..', '..', '..', '..');
+  const utilityScript = path.resolve(currentDir, 'utility.mjs');
+  const workspaceRoot = path.resolve(currentDir, '..', '..', '..');
   const wasmPath = path.join(
     workspaceRoot,
     'packages',
@@ -111,12 +111,16 @@ async function bootElectronApp(): Promise<void> {
     logSink.emit(record);
   });
 
-  const preloadPath = path.resolve(currentDir, '..', 'preload', 'preload.js');
+  if (launch.background && process.platform === 'darwin') {
+    app.dock?.hide();
+  }
+
+  const preloadPath = path.resolve(currentDir, 'preload.cjs');
   const win = new BrowserWindow({
     width: launch.viewportWidth,
     height: launch.viewportHeight,
     useContentSize: true,
-    show: true,
+    show: !launch.background,
     backgroundColor: '#14634b',
     webPreferences: {
       preload: preloadPath,
@@ -126,15 +130,22 @@ async function bootElectronApp(): Promise<void> {
     },
   });
 
+  if (launch.background) {
+    win.once('ready-to-show', () => {
+      win.showInactive();
+    });
+  }
+
   logger.info('electron-main', 'BrowserWindow initialized', {
     viewportWidth: launch.viewportWidth,
     viewportHeight: launch.viewportHeight,
+    background: launch.background,
   });
 
   if (launch.rendererUrl !== null) {
     await win.loadURL(launch.rendererUrl);
   } else {
-    const rendererIndex = path.resolve(currentDir, '..', '..', '..', '..', '..', 'renderer', 'index.html');
+    const rendererIndex = path.resolve(currentDir, 'renderer', 'index.html');
     await win.loadFile(rendererIndex);
   }
 

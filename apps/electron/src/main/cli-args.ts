@@ -8,6 +8,7 @@ export interface ElectronLaunchOptions {
   readonly seed: number | null;
   readonly rendererUrl: string | null;
   readonly sessionId: string;
+  readonly background: boolean;
 }
 
 function readFlag(argv: readonly string[], name: string): string | null {
@@ -45,5 +46,6 @@ export function parseElectronCliArgs(argv: readonly string[]): ElectronLaunchOpt
     seed,
     rendererUrl: readFlag(argv, '--url'),
     sessionId: readFlag(argv, '--session-id') ?? `electron-${String(process.pid)}`,
+    background: argv.includes('--background'),
   };
 }
