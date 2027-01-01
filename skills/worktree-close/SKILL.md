@@ -130,7 +130,9 @@ ELSE
 IF nonzero
   STOP; return a launch-directory refusal verbatim and hand closeout to the orchestrator.
   For a Git unsaved-work rejection, go back to CHECK FOR UNSAVED WORK; never retry with force automatically.
--- This also removes .git/worktrees/<name>/ and the ignored target/ inside the worktree.
+-- This also stops any live `./run` QA sessions inside `<worktree_path>/temp/sessions/`
+-- and removes .git/worktrees/<name>/ along with ignored Rust (`target/`), TypeScript
+-- (`node_modules/`, `apps/*/dist/`, `packages/engine-bridge/wasm/`), and `temp/sessions/` artifacts.
 
 `git -C <main_worktree> worktree prune`
 

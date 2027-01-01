@@ -91,6 +91,51 @@ def live_holders(repo: Path, target: Path) -> list[tuple[int, str, Path]]:
     return sorted(holders)
 
 
+def _live_run_sessions(target: Path) -> list[tuple[str, int]]:
+    sessions_dir = target / "temp" / "sessions"
+    if not sessions_dir.is_dir():
+        return []
+    live: list[tuple[str, int]] = []
+    for meta_file in sorted(sessions_dir.glob("*/session.json")):
+        try:
+            data = json.loads(meta_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            continue
+        session_id = data.get("session_id")
+        pid = data.get("pid")
+        if not isinstance(session_id, str) or type(pid) is not int or pid <= 0:
+            continue
+        try:
+            import os
+            os.kill(pid, 0)
+        except OSError:
+            continue
+        live.append((session_id, pid))
+    return live
+
+
+def _cleanup_worktree_sessions(target: Path) -> None:
+    import os
+    import shutil
+    import signal
+
+    run_script = target / "run"
+    for session_id, pid in _live_run_sessions(target):
+        if run_script.is_file():
+            subprocess.run([str(run_script), "stop", session_id], cwd=target, check=False)
+        try:
+            os.kill(pid, 0)
+        except OSError:
+            continue
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+    sessions_dir = target / "temp" / "sessions"
+    if sessions_dir.is_dir():
+        shutil.rmtree(sessions_dir, ignore_errors=True)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="absolute main checkout path")
@@ -114,8 +159,17 @@ def main() -> int:
             raise ValueError(f"Refusing to remove {target}: it contains this agent session's launch "
                              f"directory ({session}). {NEXT}")
         if args.check:
+            live_sessions = _live_run_sessions(target)
+            if live_sessions:
+                desc = ", ".join(f"{sid} (pid {pid})" for sid, pid in live_sessions)
+                print(
+                    f"NOTE: {len(live_sessions)} active ./run session(s) inside {target} "
+                    f"will be stopped before removal: {desc}",
+                    file=sys.stderr,
+                )
             print(f"Launch-directory guard passed: {target}")
             return 0
+        _cleanup_worktree_sessions(target)
         command = ["git", "-C", str(repo), "worktree", "remove"]
         if args.force:
             command.append("--force")
