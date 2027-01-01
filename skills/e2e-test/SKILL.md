@@ -60,9 +60,10 @@ All gameplay interactions drive real timed Playwright pointer/keyboard events ag
 ./test draw-gesture cancel --session qa-web --json
 ./test skip-animation click --session qa-web --json
 
-# HUD actions (including disambiguation modal options), navigation, timers, offline, settings, viewport, locale, god view
+# HUD actions (including disambiguation modal options & cancel), navigation, timers, offline, settings, viewport, locale, god view
 ./test action pong --session qa-web --json
 ./test action disambiguation-option-0 --session qa-web --json
+./test action disambiguation-cancel-btn --session qa-web --json
 ./test undo --session qa-web --json
 ./test view-mode god --session qa-web --json
 ./test view-mode seat --session qa-web --json

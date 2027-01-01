@@ -5,7 +5,7 @@ import {
   WAIT_SHORT_MS,
   WAIT_VIEWPORT_MS,
 } from './constants.js';
-import { applyCdpDeviceMetrics } from './daemon-helpers.js';
+import { applyCdpDeviceMetrics, getActiveCdpDeviceMetrics } from './daemon-helpers.js';
 import { buildLogArtifacts, inspectPage } from './driver-inspect.js';
 import { parseViewport } from './session-store.js';
 import type { QaCommandResponse, SessionRecord } from './types.js';
@@ -116,9 +116,19 @@ export async function runViewportCommand(
 ): Promise<QaCommandResponse> {
   const before = await inspectPage(page, session);
   const size = parseViewport(viewportRaw);
-  await page.setViewportSize(size);
-  if (dpr !== undefined && Number.isFinite(dpr) && dpr > 0) {
-    await applyCdpDeviceMetrics(page, size, dpr);
+  const hasExplicitDpr = dpr !== undefined && Number.isFinite(dpr) && dpr > 0;
+  const sameDimensions =
+    before.viewport.width === size.width && before.viewport.height === size.height;
+  if (!sameDimensions) {
+    await page.setViewportSize(size);
+  }
+  if (hasExplicitDpr) {
+    await applyCdpDeviceMetrics(page, size, dpr, true);
+  } else {
+    const active = getActiveCdpDeviceMetrics(page);
+    if (active !== undefined) {
+      await applyCdpDeviceMetrics(page, size, active.dpr, true);
+    }
   }
   await page.waitForTimeout(WAIT_VIEWPORT_MS);
   const after = await inspectPage(page, session);

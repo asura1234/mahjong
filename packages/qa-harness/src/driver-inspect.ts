@@ -4,6 +4,7 @@ import path from 'node:path';
 import type { Page } from 'playwright';
 
 import { RECENT_LOG_TAIL_COUNT } from './constants.js';
+import { getActiveCdpDeviceMetrics, reapplyCdpDeviceMetrics } from './daemon-helpers.js';
 import { readLogRecords } from './logs.js';
 import type {
   HitGapInfo,
@@ -232,6 +233,9 @@ export async function captureScreenshot(
   const resolved = path.resolve(outPath);
   fs.mkdirSync(path.dirname(resolved), { recursive: true });
   await page.screenshot({ path: resolved, type: 'png' });
+  if (session.target === 'electron' || getActiveCdpDeviceMetrics(page) !== undefined) {
+    await reapplyCdpDeviceMetrics(page, session.viewport, session.dpr);
+  }
   return {
     ...buildLogArtifacts(session),
     screenshot: resolved,

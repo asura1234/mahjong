@@ -7,7 +7,11 @@ import path from 'node:path';
 import type { Page } from 'playwright';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { applyCdpDeviceMetrics, startWebServerWithProfilePort } from '../src/daemon-helpers.js';
+import {
+  applyCdpDeviceMetrics,
+  reapplyCdpDeviceMetrics,
+  startWebServerWithProfilePort,
+} from '../src/daemon-helpers.js';
 import { buildElectronLaunchOptions, resolveElectronExecutable } from '../src/daemon.js';
 import { runDaemonEntry } from '../src/daemon-entry.js';
 import { appendLogHealthCheck, summarizeRegressionOutcome } from '../src/regression.js';
@@ -1150,5 +1154,65 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
     const noBtnPage = createMockPage({ buttonCount: 0 });
     const setRej = await runSettingCommand(noBtnPage, session, 'promptsEnabled', 'true', 'table');
     expect(setRej.status).toBe('rejected');
+
+    // Wave 4A P2: CDP DPR preserved after screenshot and on same-dimension viewport --dpr.
+    const cdpSend = vi.fn(() => Promise.resolve({}));
+    const dprPage = {
+      ...createMockPage(),
+      context: () => ({
+        setOffline: vi.fn(() => Promise.resolve()),
+        newCDPSession: () => Promise.resolve({ send: cdpSend }),
+      }),
+    } as unknown as Page;
+    const electronSession: SessionRecord = { ...session, target: 'electron', dpr: 2 };
+
+    // 1) Screenshot on electron session reapplies CDP device metrics even before viewport call.
+    await captureScreenshot(dprPage, electronSession, path.join(dir, 'shots', 'el-dpr.png'));
+    expect(cdpSend).toHaveBeenCalledWith('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+
+    // 2) Same-dimension viewport --dpr 1 -> --dpr 2 skips setViewportSize and forces CDP refresh.
+    cdpSend.mockClear();
+    await runViewportCommand(dprPage, electronSession, '1440x900', 1);
+    await runViewportCommand(dprPage, electronSession, '1440x900', 2);
+    expect(cdpSend).toHaveBeenCalledWith('Emulation.clearDeviceMetricsOverride');
+    expect(cdpSend).toHaveBeenCalledWith('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 1,
+      mobile: false,
+    });
+    expect(cdpSend).toHaveBeenCalledWith('Emulation.setDeviceMetricsOverride', {
+      width: 1440,
+      height: 900,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+
+    // 3) Viewport change without explicit --dpr preserves active CDP DPR; screenshot reapplies active metrics.
+    cdpSend.mockClear();
+    await runViewportCommand(dprPage, electronSession, '1280x720');
+    expect(cdpSend).toHaveBeenCalledWith('Emulation.setDeviceMetricsOverride', {
+      width: 1280,
+      height: 720,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+    cdpSend.mockClear();
+    await captureScreenshot(dprPage, session, path.join(dir, 'shots', 'web-active-dpr.png'));
+    expect(cdpSend).toHaveBeenCalledWith('Emulation.setDeviceMetricsOverride', {
+      width: 1280,
+      height: 720,
+      deviceScaleFactor: 2,
+      mobile: false,
+    });
+
+    // 4) Direct reapplyCdpDeviceMetrics with no stored metrics and no fallback is a safe no-op.
+    const freshPage = createMockPage();
+    await reapplyCdpDeviceMetrics(freshPage);
   });
 });

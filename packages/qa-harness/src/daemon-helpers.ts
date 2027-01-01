@@ -50,16 +50,28 @@ export async function startWebServerWithProfilePort(
 }
 
 interface CdpSessionLike {
-  send(method: string, params: Record<string, unknown>): Promise<unknown>;
+  send(method: string, params?: Record<string, unknown>): Promise<unknown>;
+}
+
+export interface ActiveDeviceMetrics {
+  readonly viewport: ViewportSize;
+  readonly dpr: number;
 }
 
 const pageCdpSessions = new WeakMap<Page, CdpSessionLike>();
+const pageActiveMetrics = new WeakMap<Page, ActiveDeviceMetrics>();
+
+export function getActiveCdpDeviceMetrics(page: Page): ActiveDeviceMetrics | undefined {
+  return pageActiveMetrics.get(page);
+}
 
 export async function applyCdpDeviceMetrics(
   page: Page,
   viewport: ViewportSize,
   dpr: number,
+  forceRefresh = false,
 ): Promise<void> {
+  pageActiveMetrics.set(page, { viewport, dpr });
   const ctx = page.context() as { newCDPSession?: (p: Page) => Promise<CdpSessionLike> };
   if (typeof ctx.newCDPSession !== 'function') {
     return;
@@ -70,6 +82,9 @@ export async function applyCdpDeviceMetrics(
       cdp = await ctx.newCDPSession(page);
       pageCdpSessions.set(page, cdp);
     }
+    if (forceRefresh) {
+      await cdp.send('Emulation.clearDeviceMetricsOverride');
+    }
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: viewport.width,
       height: viewport.height,
@@ -78,5 +93,20 @@ export async function applyCdpDeviceMetrics(
     });
   } catch {
     // Best-effort DPR override for environments supporting CDP emulation.
+  }
+}
+
+export async function reapplyCdpDeviceMetrics(
+  page: Page,
+  fallbackViewport?: ViewportSize,
+  fallbackDpr?: number,
+): Promise<void> {
+  const active = pageActiveMetrics.get(page);
+  if (active !== undefined) {
+    await applyCdpDeviceMetrics(page, active.viewport, active.dpr, true);
+    return;
+  }
+  if (fallbackViewport !== undefined && fallbackDpr !== undefined) {
+    await applyCdpDeviceMetrics(page, fallbackViewport, fallbackDpr, true);
   }
 }
