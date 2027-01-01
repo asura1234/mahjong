@@ -30,6 +30,9 @@ node_modules/
 .pnpm-store/
 *.tsbuildinfo
 /dist/
+apps/*/dist/
+packages/*/dist/
+coverage/
 /out/
 /release/
 /coverage/
@@ -37,6 +40,7 @@ node_modules/
 # Rust / Cargo
 /target/
 *.profraw
+packages/engine-bridge/wasm/
 
 # C / C++ / CMake / Skia builds
 /build/
