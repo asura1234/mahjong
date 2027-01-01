@@ -7,9 +7,10 @@ import type {
 } from '@mahjong/ui-contract';
 import { useTranslation } from 'react-i18next';
 
+import { DISCARD_OPTIONS } from './constants.js';
+
 const FELT_SWATCHES = ['#14634b', '#1b4f5c', '#4a3040', '#2b4734'] as const;
 const BACK_SWATCHES = ['#1d806d', '#245885', '#8c3b32', '#6a5232'] as const;
-const DISCARD_OPTIONS = [0, 15, 30, 45, 60, 90, 120] as const;
 
 export interface SettingsModalProps {
   readonly scope: 'game' | 'table';
@@ -42,7 +43,7 @@ export function SettingsModal({ scope, preferences, onUpdate, onClose }: Setting
             <select
               data-testid="setting-discard-timer"
               value={preferences.discardTimerSeconds}
-              onChange={(event) => onUpdate({ discardTimerSeconds: Number(event.target.value) })}
+              onChange={(event) => { onUpdate({ discardTimerSeconds: Number(event.target.value) }); }}
             >
               {DISCARD_OPTIONS.map((sec) => (
                 <option key={sec} value={sec}>
@@ -64,7 +65,7 @@ export function SettingsModal({ scope, preferences, onUpdate, onClose }: Setting
               step={1}
               data-testid="setting-response-timer"
               value={preferences.responseTimerSeconds}
-              onChange={(event) => onUpdate({ responseTimerSeconds: Number(event.target.value) })}
+              onChange={(event) => { onUpdate({ responseTimerSeconds: Number(event.target.value) }); }}
             />
           </label>
 
@@ -77,7 +78,7 @@ export function SettingsModal({ scope, preferences, onUpdate, onClose }: Setting
               type="checkbox"
               data-testid="setting-prompts"
               checked={preferences.promptsEnabled}
-              onChange={(event) => onUpdate({ promptsEnabled: event.target.checked })}
+              onChange={(event) => { onUpdate({ promptsEnabled: event.target.checked }); }}
             />
           </label>
 
@@ -86,8 +87,7 @@ export function SettingsModal({ scope, preferences, onUpdate, onClose }: Setting
             <select
               data-testid="setting-tile-face-style"
               value={preferences.tileFaceStyle}
-              onChange={(event) =>
-                onUpdate({ tileFaceStyle: event.target.value as TileFaceStyle })
+              onChange={(event) => { onUpdate({ tileFaceStyle: event.target.value as TileFaceStyle }); }
               }
             >
               <option value="traditional">{t('settings.styleTraditional')}</option>
@@ -106,7 +106,7 @@ export function SettingsModal({ scope, preferences, onUpdate, onClose }: Setting
                   className={`mj-swatch${preferences.feltColor === color ? ' active' : ''}`}
                   style={{ backgroundColor: color }}
                   aria-label={color}
-                  onClick={() => onUpdate({ feltColor: color })}
+                  onClick={() => { onUpdate({ feltColor: color }); }}
                 />
               ))}
             </div>
@@ -122,7 +122,7 @@ export function SettingsModal({ scope, preferences, onUpdate, onClose }: Setting
                   className={`mj-swatch${preferences.tileBackColor === color ? ' active' : ''}`}
                   style={{ backgroundColor: color }}
                   aria-label={color}
-                  onClick={() => onUpdate({ tileBackColor: color })}
+                  onClick={() => { onUpdate({ tileBackColor: color }); }}
                 />
               ))}
             </div>
@@ -133,7 +133,7 @@ export function SettingsModal({ scope, preferences, onUpdate, onClose }: Setting
             <select
               data-testid="setting-language"
               value={preferences.locale}
-              onChange={(event) => onUpdate({ locale: event.target.value as LocaleCode })}
+              onChange={(event) => { onUpdate({ locale: event.target.value as LocaleCode }); }}
             >
               {SUPPORTED_LOCALES.map((code) => (
                 <option key={code} value={code}>

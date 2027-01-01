@@ -11,16 +11,44 @@ import {
   type TileKind,
 } from '@mahjong/ui-contract';
 
-export const HAND_TILE_WIDTH = 62;
-export const HAND_TILE_HEIGHT = 94;
-export const HAND_TILE_GAP = 2;
-export const DRAWN_TILE_GAP = 22;
-export const LOWER_ROW_Y = 766;
-export const UPPER_ROW_Y = 656;
-export const SELECTED_RAISE_PX = 16;
+import {
+  DRAWN_TILE_GAP,
+  GAP_HIT_END_WIDTH,
+  GAP_HIT_EXTRA_HEIGHT,
+  GAP_HIT_LEFT_OFFSET,
+  GAP_HIT_WIDTH,
+  HAND_TILE_GAP,
+  HAND_TILE_HEIGHT,
+  HAND_TILE_WIDTH,
+  LOWER_ROW_Y,
+  MELD_BOX_H,
+  MELD_BOX_PAD_W,
+  MELD_GAP_X,
+  MELD_RIGHT_EDGE_X,
+  MELD_ROW_Y,
+  MELD_TILE_STEP_X,
+  MERGE_BBOX,
+  PROMOTE_BBOX,
+  SEAM_HEIGHT,
+  SEAM_OFFSET_X,
+  SEAM_OFFSET_Y,
+  SEAM_WIDTH,
+  SELECTED_RAISE_PX,
+  UPPER_ROW_Y,
+} from './constants.js';
+
+export {
+  DRAWN_TILE_GAP,
+  HAND_TILE_GAP,
+  HAND_TILE_HEIGHT,
+  HAND_TILE_WIDTH,
+  LOWER_ROW_Y,
+  SELECTED_RAISE_PX,
+  UPPER_ROW_Y,
+} from './constants.js';
 
 function findTileKind(
-  hand: ReadonlyArray<{ readonly handle: number; readonly kind: TileKind }>,
+  hand: readonly { readonly handle: number; readonly kind: TileKind }[],
   handle: number,
 ): TileKind {
   const found = hand.find((t) => t.handle === handle);
@@ -70,10 +98,10 @@ function buildRowTargets(
       cursorX += DRAWN_TILE_GAP;
     }
     const gapBbox: Rect = {
-      x: cursorX - 10,
+      x: cursorX - GAP_HIT_LEFT_OFFSET,
       y: yBase,
-      width: 20,
-      height: HAND_TILE_HEIGHT + 8,
+      width: GAP_HIT_WIDTH,
+      height: HAND_TILE_HEIGHT + GAP_HIT_EXTRA_HEIGHT,
     };
     gaps.push({
       row: visualRow,
@@ -108,10 +136,10 @@ function buildRowTargets(
   }
 
   const endGapBbox: Rect = {
-    x: cursorX - 10,
+    x: cursorX - GAP_HIT_LEFT_OFFSET,
     y: yBase,
-    width: 24,
-    height: HAND_TILE_HEIGHT + 8,
+    width: GAP_HIT_END_WIDTH,
+    height: HAND_TILE_HEIGHT + GAP_HIT_EXTRA_HEIGHT,
   };
   gaps.push({
     row: visualRow,
@@ -131,13 +159,13 @@ function buildMeldTargets(scene: TableRenderScene): readonly HitMeldTarget[] {
     return targets;
   }
   humanTable.melds.forEach((meld, idx) => {
-    const width = meld.tiles.length * 44 + 12;
-    const x = 1380 - (idx + 1) * (width + 14);
+    const width = meld.tiles.length * MELD_TILE_STEP_X + MELD_BOX_PAD_W;
+    const x = MELD_RIGHT_EDGE_X - (idx + 1) * (width + MELD_GAP_X);
     targets.push({
       seat: scene.projection.human_seat,
       meld_id: meld.id,
       label: meld.kind,
-      bbox: { x, y: 785, width, height: 68 },
+      bbox: { x, y: MELD_ROW_Y, width, height: MELD_BOX_H },
     });
   });
   return targets;
@@ -150,14 +178,13 @@ function buildOneRowSplitTargets(
   if (tiles.length < 2) {
     return [];
   }
-  const promoteBbox: Rect = { x: 240, y: UPPER_ROW_Y, width: 960, height: HAND_TILE_HEIGHT };
   const targets: HitGapTarget[] = [
     {
       row: 1,
       gap: 0,
       kind: 'promote_upper',
-      bbox: promoteBbox,
-      viewport_bbox: tableRectToViewport(promoteBbox, canvasBounds),
+      bbox: PROMOTE_BBOX,
+      viewport_bbox: tableRectToViewport(PROMOTE_BBOX, canvasBounds),
     },
   ];
   for (let i = 0; i < tiles.length - 1; i += 1) {
@@ -166,10 +193,10 @@ function buildOneRowSplitTargets(
       continue;
     }
     const seamBbox: Rect = {
-      x: tile.bbox.x + HAND_TILE_WIDTH - 4,
-      y: LOWER_ROW_Y - 16,
-      width: 12,
-      height: 14,
+      x: tile.bbox.x + HAND_TILE_WIDTH - SEAM_OFFSET_X,
+      y: LOWER_ROW_Y - SEAM_OFFSET_Y,
+      width: SEAM_WIDTH,
+      height: SEAM_HEIGHT,
     };
     targets.push({
       row: 0,
@@ -183,7 +210,7 @@ function buildOneRowSplitTargets(
   return targets;
 }
 
-function findDrawnTarget(handRows: ReadonlyArray<readonly HitTileTarget[]>): HitTileTarget | null {
+function findDrawnTarget(handRows: readonly (readonly HitTileTarget[])[]): HitTileTarget | null {
   for (const row of handRows) {
     for (const tile of row) {
       if (tile.is_drawn) {
@@ -207,7 +234,7 @@ export function computeTableHitLayout(
   const lowerHandles = isTwoRow ? (engineRows[1] ?? []) : (engineRows[0] ?? []);
   const upperHandles = isTwoRow ? (engineRows[0] ?? []) : [];
 
-  const handRows: Array<readonly HitTileTarget[]> = [];
+  const handRows: (readonly HitTileTarget[])[] = [];
   const gapTargets: HitGapTarget[] = [];
 
   const lowerBuilt = buildRowTargets(
@@ -236,20 +263,18 @@ export function computeTableHitLayout(
     );
     handRows.push(upperBuilt.tiles);
     gapTargets.push(...upperBuilt.gaps);
-    const mergeBbox: Rect = { x: 520, y: 748, width: 400, height: 18 };
     gapTargets.push({
       row: 0,
       gap: 0,
       kind: 'merge',
-      bbox: mergeBbox,
-      viewport_bbox: tableRectToViewport(mergeBbox, canvasBounds),
+      bbox: MERGE_BBOX,
+      viewport_bbox: tableRectToViewport(MERGE_BBOX, canvasBounds),
     });
   } else {
     gapTargets.push(...buildOneRowSplitTargets(lowerBuilt.tiles, canvasBounds));
   }
 
   const drawnTile = findDrawnTarget(handRows);
-
   const visibleTexts: string[] = [
     scene.projection.preset_name,
     String(scene.projection.seat_view.remaining),

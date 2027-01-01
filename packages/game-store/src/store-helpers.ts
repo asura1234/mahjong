@@ -4,6 +4,7 @@ import type {
   UserPreferences,
 } from '@mahjong/ui-contract';
 
+import { EXCHANGE_TILE_COUNT } from './constants.js';
 import { clampResponseTimerSeconds, createEmptyTimers } from './timers.js';
 import {
   DEFAULT_PREFERENCES,
@@ -14,7 +15,7 @@ import {
 
 export const DEFAULT_PRESET_ID = 'sichuan-xuezhan';
 
-export function createInitialDraft(): SetupDraft {
+function createInitialDraft(): SetupDraft {
   return {
     presetId: DEFAULT_PRESET_ID,
     searchQuery: '',
@@ -124,5 +125,5 @@ export function toggleSameSuitSelection(
       return [handle];
     }
   }
-  return existing.length < 3 ? [...existing, handle] : existing;
+  return existing.length < EXCHANGE_TILE_COUNT ? [...existing, handle] : existing;
 }

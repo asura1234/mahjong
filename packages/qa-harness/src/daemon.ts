@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 
@@ -10,6 +11,7 @@ import {
   type Page,
 } from 'playwright';
 
+import { STOP_EXIT_DELAY_MS } from './constants.js';
 import { DAEMON_COMMAND_HANDLERS, dispatchDaemonCommand } from './daemon-dispatch.js';
 import {
   createNdjsonFileAdapter,
@@ -35,6 +37,19 @@ export interface DaemonLaunchConfig {
   readonly viewport: ViewportSize;
   readonly dpr: number;
   readonly headless: boolean;
+  readonly onExit?: () => void;
+}
+
+export function resolveElectronExecutable(repoRoot: string): string | undefined {
+  const appElectronBin = path.join(repoRoot, 'apps', 'electron', 'node_modules', '.bin', 'electron');
+  if (fs.existsSync(appElectronBin)) {
+    return appElectronBin;
+  }
+  const rootElectronBin = path.join(repoRoot, 'node_modules', '.bin', 'electron');
+  if (fs.existsSync(rootElectronBin)) {
+    return rootElectronBin;
+  }
+  return undefined;
 }
 
 export interface CommandRpcRequest {
@@ -85,18 +100,55 @@ export function wirePageLogging(page: Page, target: QaTarget, logWriter: Session
 }
 
 async function waitForQaBridge(page: Page): Promise<void> {
-  await page.waitForFunction(
-    () => typeof (window as unknown as { __MAHJONG_QA__?: unknown }).__MAHJONG_QA__ === 'object',
-    undefined,
-    { timeout: 15_000 },
-  );
+  await page.waitForFunction('typeof window.__MAHJONG_QA__ === "object"', undefined, {
+    timeout: 15_000,
+  });
+}
+
+function buildElectronLaunchArgs(
+  config: DaemonLaunchConfig,
+  profileDir: string,
+  logPath: string,
+): string[] {
+  const electronMain = path.join(config.repoRoot, 'apps', 'electron', 'dist', 'main.mjs');
+  const args = [
+    electronMain,
+    '--profile',
+    profileDir,
+    '--viewport',
+    `${String(config.viewport.width)}x${String(config.viewport.height)}`,
+    '--dpr',
+    String(config.dpr),
+    '--log-file',
+    logPath,
+    '--session-id',
+    config.sessionId,
+  ];
+  if (config.headless) {
+    args.push('--background');
+  }
+  return args;
+}
+
+export function buildElectronLaunchOptions(
+  config: DaemonLaunchConfig,
+  profileDir: string,
+  logPath: string,
+): { readonly executablePath?: string; readonly args: string[]; readonly cwd: string } {
+  const args = buildElectronLaunchArgs(config, profileDir, logPath);
+  const executablePath = resolveElectronExecutable(config.repoRoot);
+  return {
+    ...(executablePath !== undefined ? { executablePath } : {}),
+    args,
+    cwd: config.repoRoot,
+  };
 }
 
 function readBody(req: http.IncomingMessage): Promise<string> {
   return new Promise((resolve, reject) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk: Buffer) => chunks.push(chunk));
-    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('end', () => { resolve(Buffer.concat(chunks).toString('utf8')); });
     req.on('error', reject);
   });
 }
@@ -136,27 +188,9 @@ async function launchTargetPage(
     };
   }
 
-  const electronMain = path.join(config.repoRoot, 'apps', 'electron', 'dist', 'main.mjs');
-  const electronArgs = [
-    electronMain,
-    '--profile',
-    profileDir,
-    '--viewport',
-    `${String(config.viewport.width)}x${String(config.viewport.height)}`,
-    '--dpr',
-    String(config.dpr),
-    '--log-file',
-    logPath,
-    '--session-id',
-    config.sessionId,
-  ];
-  if (config.headless) {
-    electronArgs.push('--background');
-  }
-  const electronApp: ElectronApplication = await electronLauncher.launch({
-    args: electronArgs,
-    cwd: config.repoRoot,
-  });
+  const electronApp: ElectronApplication = await electronLauncher.launch(
+    buildElectronLaunchOptions(config, profileDir, logPath),
+  );
   const page = await electronApp.firstWindow();
   await page.setViewportSize(config.viewport);
   wirePageLogging(page, 'electron', logWriter);
@@ -207,20 +241,8 @@ export async function startSessionDaemon(config: DaemonLaunchConfig): Promise<{
   };
 
   let stopping = false;
-  let server: http.Server;
 
-  const stop = async (): Promise<void> => {
-    if (stopping) {
-      return;
-    }
-    stopping = true;
-    logWriter.write('cli', 'info', 'session', 'Stopping session');
-    await new Promise<void>((res) => server.close(() => res()));
-    await targetHandle.close().catch(() => undefined);
-    cleanupSessionMetadata(config.repoRoot, record);
-  };
-
-  server = http.createServer((req, res) => {
+  const server = http.createServer((req, res) => {
     void (async () => {
       res.setHeader('Content-Type', 'application/json; charset=utf-8');
       if (req.method === 'GET' && req.url === '/health') {
@@ -230,8 +252,14 @@ export async function startSessionDaemon(config: DaemonLaunchConfig): Promise<{
       if (req.method === 'POST' && req.url === '/stop') {
         res.end(JSON.stringify({ ok: true, stopped: record.session_id }));
         setTimeout(() => {
-          void stop().finally(() => process.exit(0));
-        }, 25);
+          void stop().finally(() => {
+            if (config.onExit !== undefined) {
+              config.onExit();
+            } else {
+              process.exit(0);
+            }
+          });
+        }, STOP_EXIT_DELAY_MS);
         return;
       }
       if (req.method === 'POST' && req.url === '/cmd') {
@@ -257,9 +285,24 @@ export async function startSessionDaemon(config: DaemonLaunchConfig): Promise<{
     })();
   });
 
+  const stop = async (): Promise<void> => {
+    if (stopping) {
+      return;
+    }
+    stopping = true;
+    logWriter.write('cli', 'info', 'session', 'Stopping session');
+    await new Promise<void>((res) => server.close(() => { res(); }));
+    try {
+      await targetHandle.close();
+    } catch {
+      // Target window already closed.
+    }
+    cleanupSessionMetadata(config.repoRoot, record);
+  };
+
   await new Promise<void>((resolve, reject) => {
     server.on('error', reject);
-    server.listen(controlPort, '127.0.0.1', () => resolve());
+    server.listen(controlPort, '127.0.0.1', () => { resolve(); });
   });
   writeSessionRecord(config.repoRoot, record);
   logWriter.write('cli', 'info', 'session', 'Session ready', {

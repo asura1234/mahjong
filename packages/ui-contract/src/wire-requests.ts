@@ -52,7 +52,7 @@ export interface Transfer {
 export interface Settlement {
   readonly reason: string;
   readonly transfers: readonly Transfer[];
-  readonly final_hand_scores: ReadonlyArray<readonly [number, number]>;
+  readonly final_hand_scores: readonly (readonly [number, number])[];
 }
 
 export interface PunishableAttempt {
@@ -78,7 +78,7 @@ export interface SeatView {
   readonly drawn: number | null;
   readonly own: SeatRestrictions;
   readonly layout: HandLayout;
-  readonly others: ReadonlyArray<readonly [number, unknown]>;
+  readonly others: readonly (readonly [number, unknown])[];
   readonly table: readonly PublicSeat[];
   readonly remaining: number;
   readonly public_indicator_faces: readonly TileKind[];
@@ -86,8 +86,8 @@ export interface SeatView {
 }
 
 export interface GameResult {
-  readonly final_scores: ReadonlyArray<readonly [number, number]>;
-  readonly net_beans: ReadonlyArray<readonly [number, ExactRatio]>;
+  readonly final_scores: readonly (readonly [number, number])[];
+  readonly net_beans: readonly (readonly [number, ExactRatio])[];
   readonly hands_played: number;
   readonly abandoned: boolean;
 }
@@ -120,7 +120,7 @@ export interface SeatProjectionResponse {
   readonly pending_bot_seats: readonly number[];
   readonly status: GameStatus;
   readonly result: GameResult | null;
-  readonly seat_controllers: ReadonlyArray<readonly [number, Controller]>;
+  readonly seat_controllers: readonly (readonly [number, Controller])[];
 }
 
 export interface GodSeatState {
@@ -265,7 +265,7 @@ export interface LoadPositionRequest {
 }
 
 export interface LoadFixtureRequest {
-  readonly fixture_id: FixtureId | string;
+  readonly fixture_id: string;
   readonly seed?: number;
   readonly preset_id?: string;
 }

@@ -95,7 +95,7 @@ export function createWebWorkerEngineBridge(
     const id = nextRequestId;
     return new Promise<R>((resolve, reject) => {
       pending.set(id, {
-        resolve: (value) => resolve(value as R),
+        resolve: (value) => { resolve(value as R); },
         reject: (err) => {
           logger.warn('engine-worker-client', `RPC failed: ${method}`, {
             code: err.code,

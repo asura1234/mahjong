@@ -48,7 +48,7 @@ export function createMahjongI18n(initialLocale: LocaleCode = 'zh-Hans'): I18nIn
     fallbackLng: 'zh-Hans',
     resources: RESOURCES,
     interpolation: { escapeValue: false },
-    initImmediate: false,
+    initAsync: false,
   });
   return instance;
 }
@@ -79,15 +79,25 @@ const DRAGON_LABELS: Readonly<Record<LocaleCode, Readonly<Record<string, string>
   ko: { Red: '중', Green: '발', White: '백' },
 };
 
+function formatSuitedTile(
+  suited: { readonly suit: Suit; readonly rank: number; readonly red?: boolean },
+  locale: LocaleCode,
+): string {
+  const suitLabel = SUIT_LABELS[locale][suited.suit];
+  let redPrefix = '';
+  if (suited.red === true) {
+    redPrefix = locale === 'en' ? 'Red ' : '赤';
+  }
+  if (locale === 'en' || locale === 'ko') {
+    return `${redPrefix}${String(suited.rank)}${suitLabel}`;
+  }
+  const numeral = ZH_NUMERALS[suited.rank - 1] ?? String(suited.rank);
+  return `${redPrefix}${numeral}${suitLabel}`;
+}
+
 export function getTileDisplayName(kind: TileKind, locale: LocaleCode = 'zh-Hans'): string {
   if ('Suited' in kind) {
-    const suitLabel = SUIT_LABELS[locale][kind.Suited.suit];
-    const redPrefix = kind.Suited.red === true ? (locale === 'en' ? 'Red ' : '赤') : '';
-    if (locale === 'en' || locale === 'ko') {
-      return `${redPrefix}${String(kind.Suited.rank)}${suitLabel}`;
-    }
-    const numeral = ZH_NUMERALS[kind.Suited.rank - 1] ?? String(kind.Suited.rank);
-    return `${redPrefix}${numeral}${suitLabel}`;
+    return formatSuitedTile(kind.Suited, locale);
   }
   if ('Wind' in kind) {
     return WIND_LABELS[locale][kind.Wind] ?? kind.Wind;

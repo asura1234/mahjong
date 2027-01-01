@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import path from 'node:path';
 
+import { VIEWPORT_MAX_H, VIEWPORT_MAX_W, VIEWPORT_MIN_H, VIEWPORT_MIN_W } from './constants.js';
 import type { QaTarget, SessionRecord, ViewportSize } from './types.js';
 
 export function normalizeTarget(raw: string): QaTarget {
@@ -26,7 +27,12 @@ export function parseViewport(raw: string | undefined): ViewportSize {
   }
   const width = Number(match[1]);
   const height = Number(match[2]);
-  if (width < 320 || height < 240 || width > 7680 || height > 4320) {
+  if (
+    width < VIEWPORT_MIN_W ||
+    height < VIEWPORT_MIN_H ||
+    width > VIEWPORT_MAX_W ||
+    height > VIEWPORT_MAX_H
+  ) {
     throw new Error(`Viewport out of supported bounds: ${raw}`);
   }
   return { width, height };
@@ -40,11 +46,11 @@ export function allocateFreePort(host = '127.0.0.1'): Promise<number> {
     server.listen(0, host, () => {
       const addr = server.address();
       if (addr === null || typeof addr === 'string') {
-        server.close(() => reject(new Error('Failed to allocate free TCP port')));
+        server.close(() => { reject(new Error('Failed to allocate free TCP port')); });
         return;
       }
       const { port } = addr;
-      server.close(() => resolve(port));
+      server.close(() => { resolve(port); });
     });
   });
 }

@@ -1,13 +1,27 @@
 import type { Page } from 'playwright';
 
 import {
+  DRAG_ABOVE_HAND_MIN_Y,
+  DRAG_ABOVE_HAND_OFFSET_Y,
+  DRAG_INTERRUPT_DX,
+  DRAG_INTERRUPT_DY,
+  DRAG_STEPS_CANCEL,
+  DRAG_STEPS_DEFAULT,
+  DRAG_STEPS_INTERRUPT,
+  DRAG_STEPS_REORDER,
+  EXPIRY_ADVANCE_MS,
+  WAIT_DISCARD_MS,
+  WAIT_SETTLE_MS,
+  WAIT_SHORT_MS,
+  WAIT_STEP_MS,
+} from './constants.js';
+import {
   buildLogArtifacts,
   findInsertGap,
   findTileBySelector,
   inspectPage,
 } from './driver-inspect.js';
 import type {
-  HitTileInfo,
   QaCommandResponse,
   QaInspectResult,
   RectBox,
@@ -22,7 +36,7 @@ async function timedDrag(
   page: Page,
   from: { readonly x: number; readonly y: number },
   to: { readonly x: number; readonly y: number },
-  steps = 12,
+  steps = DRAG_STEPS_DEFAULT,
   release = true,
 ): Promise<void> {
   await page.mouse.move(from.x, from.y);
@@ -30,11 +44,11 @@ async function timedDrag(
   for (let i = 1; i <= steps; i += 1) {
     const t = i / steps;
     await page.mouse.move(from.x + (to.x - from.x) * t, from.y + (to.y - from.y) * t);
-    await page.waitForTimeout(12);
+    await page.waitForTimeout(WAIT_STEP_MS);
   }
   if (release) {
     await page.mouse.up();
-    await page.waitForTimeout(40);
+    await page.waitForTimeout(WAIT_SETTLE_MS);
   }
 }
 
@@ -80,7 +94,7 @@ export async function runSwapGesture(
   }
   const targetGap = findInsertGap(before, dst.row, dst.slot);
   const destPoint = targetGap !== null ? centerOf(targetGap.viewport_bbox) : centerOf(dst.viewport_bbox);
-  await timedDrag(page, centerOf(src.viewport_bbox), destPoint, 14, true);
+  await timedDrag(page, centerOf(src.viewport_bbox), destPoint, DRAG_STEPS_REORDER, true);
   const after = await inspectPage(page, session);
   return {
     status: 'ok',
@@ -108,7 +122,7 @@ export async function runMoveGesture(
   if (gap === null) {
     return rejectResponse(cmd, `No insert/promote gap found for ${rowSlotRaw}`, before, session);
   }
-  await timedDrag(page, centerOf(src.viewport_bbox), centerOf(gap.viewport_bbox), 14, true);
+  await timedDrag(page, centerOf(src.viewport_bbox), centerOf(gap.viewport_bbox), DRAG_STEPS_REORDER, true);
   const after = await inspectPage(page, session);
   return {
     status: 'ok',
@@ -137,7 +151,7 @@ export async function runSplitGesture(
   }
   const pt = centerOf(chosen.viewport_bbox);
   await page.mouse.click(pt.x, pt.y);
-  await page.waitForTimeout(40);
+  await page.waitForTimeout(WAIT_SETTLE_MS);
   const after = await inspectPage(page, session);
   return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
 }
@@ -151,7 +165,7 @@ export async function runMergeGesture(page: Page, session: SessionRecord): Promi
   }
   const pt = centerOf(mergeGap.viewport_bbox);
   await page.mouse.click(pt.x, pt.y);
-  await page.waitForTimeout(40);
+  await page.waitForTimeout(WAIT_SETTLE_MS);
   const after = await inspectPage(page, session);
   return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
 }
@@ -170,9 +184,9 @@ export async function runDiscardGesture(
   const pt = centerOf(tile.viewport_bbox);
   // Tap to raise, then tap once more to discard. NEVER auto-retry a potentially committed discard.
   await page.mouse.click(pt.x, pt.y);
-  await page.waitForTimeout(40);
+  await page.waitForTimeout(WAIT_SETTLE_MS);
   const mid = await inspectPage(page, session);
-  const midTile = mid.hand_rows.flat().find((t: HitTileInfo) => t.handle === tile.handle);
+  const midTile = mid.hand_rows.flat().find((t) => t.handle === tile.handle);
   if (midTile === undefined) {
     return {
       status: 'target_changed',
@@ -185,7 +199,7 @@ export async function runDiscardGesture(
   }
   const midPt = centerOf(midTile.viewport_bbox);
   await page.mouse.click(midPt.x, midPt.y);
-  await page.waitForTimeout(80);
+  await page.waitForTimeout(WAIT_DISCARD_MS);
   const after = await inspectPage(page, session);
   return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
 }
@@ -203,7 +217,7 @@ export async function runDragCancelGesture(
     return rejectResponse(cmd, `Tile "${tileSel}" not found`, before, session);
   }
   const start = centerOf(tile.viewport_bbox);
-  let target = { x: start.x, y: Math.max(40, start.y - 160) };
+  let target = { x: start.x, y: Math.max(DRAG_ABOVE_HAND_MIN_Y, start.y - DRAG_ABOVE_HAND_OFFSET_Y) };
   if (destination === 'outside') {
     target = { x: 8, y: 8 };
   } else {
@@ -213,11 +227,11 @@ export async function runDragCancelGesture(
       target = centerOf(gap.viewport_bbox);
     }
   }
-  await timedDrag(page, start, target, 10, false);
+  await timedDrag(page, start, target, DRAG_STEPS_CANCEL, false);
   await page.keyboard.press('Escape');
-  await page.waitForTimeout(30);
+  await page.waitForTimeout(WAIT_SHORT_MS);
   await page.mouse.up();
-  await page.waitForTimeout(40);
+  await page.waitForTimeout(WAIT_SETTLE_MS);
   const after = await inspectPage(page, session);
   return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
 }
@@ -235,7 +249,13 @@ export async function runDragInterruptGesture(
     return rejectResponse(cmd, `Tile "${tileSel}" not found`, before, session);
   }
   const start = centerOf(tile.viewport_bbox);
-  await timedDrag(page, start, { x: start.x + 24, y: start.y - 50 }, 8, false);
+  await timedDrag(
+    page,
+    start,
+    { x: start.x + DRAG_INTERRUPT_DX, y: start.y - DRAG_INTERRUPT_DY },
+    DRAG_STEPS_INTERRUPT,
+    false,
+  );
   if (by === 'menu' || by === 'settings') {
     await page.locator('[data-testid="hud-settings-btn"]').click({ force: true });
   } else if (by === 'blur') {
@@ -243,16 +263,16 @@ export async function runDragInterruptGesture(
   } else if (by === 'undo') {
     await page.keyboard.press('Control+z');
   } else if (by === 'expiry') {
-    await page.evaluate(async () => {
+    await page.evaluate(async (advanceMs: number) => {
       const qa = (window as unknown as { __MAHJONG_QA__?: { advanceClock: (ms: number) => Promise<void> } }).__MAHJONG_QA__;
-      await qa?.advanceClock(65_000);
-    });
+      await qa?.advanceClock(advanceMs);
+    }, EXPIRY_ADVANCE_MS);
   } else {
     await page.keyboard.press('Escape');
   }
-  await page.waitForTimeout(40);
+  await page.waitForTimeout(WAIT_SETTLE_MS);
   await page.mouse.up();
-  await page.waitForTimeout(40);
+  await page.waitForTimeout(WAIT_SETTLE_MS);
   const after = await inspectPage(page, session);
   return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
 }
@@ -271,7 +291,7 @@ export async function runPressOverOverlay(
   if (tile === null || box === null) {
     return rejectResponse(cmd, 'Overlay control or tile target not visible', before, session);
   }
-  await timedDrag(page, centerOf(box), centerOf(tile.viewport_bbox), 10, true);
+  await timedDrag(page, centerOf(box), centerOf(tile.viewport_bbox), DRAG_STEPS_CANCEL, true);
   const after = await inspectPage(page, session);
   return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
 }
@@ -310,7 +330,7 @@ export async function runDrawOrSkipGesture(
       await drawBtn.click();
     }
   }
-  await page.waitForTimeout(40);
+  await page.waitForTimeout(WAIT_SETTLE_MS);
   const after = await inspectPage(page, session);
   return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
 }

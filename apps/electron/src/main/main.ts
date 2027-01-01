@@ -13,28 +13,12 @@ interface PendingUtilityCall {
 }
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
-const launch = parseElectronCliArgs(process.argv);
 
-if (launch.profileDir !== null) {
-  app.setPath('userData', launch.profileDir);
-}
-if (launch.dpr !== null) {
-  app.commandLine.appendSwitch('force-device-scale-factor', String(launch.dpr));
-}
-
-const logSink = createNdjsonFileLogSink(launch.logFilePath);
-const logger = createStructuredLogger({
-  sessionId: launch.sessionId,
-  platform: 'electron',
-  source: 'main',
-  nowIso: () => new Date().toISOString(),
-  adapter: logSink,
-});
-
-let nextRpcId = 0;
-const pendingCalls = new Map<number, PendingUtilityCall>();
-
-function startUtilityWorker(): Electron.UtilityProcess {
+function startUtilityWorker(
+  launch: ReturnType<typeof parseElectronCliArgs>,
+  logSink: ReturnType<typeof createNdjsonFileLogSink>,
+  pendingCalls: Map<number, PendingUtilityCall>,
+): Electron.UtilityProcess {
   const utilityScript = path.resolve(currentDir, 'utility.mjs');
   const workspaceRoot = path.resolve(currentDir, '..', '..', '..');
   const wasmPath = path.join(
@@ -78,23 +62,42 @@ function startUtilityWorker(): Electron.UtilityProcess {
   return child;
 }
 
-function invokeUtility(
-  worker: Electron.UtilityProcess,
-  channel: 'engine' | 'storage',
-  method: string,
-  payload: unknown,
-): Promise<unknown> {
-  nextRpcId += 1;
-  const id = nextRpcId;
-  return new Promise((resolve, reject) => {
-    pendingCalls.set(id, { resolve, reject });
-    worker.postMessage({ id, channel, method, payload });
-  });
-}
+export async function bootElectronApp(argv: readonly string[] = process.argv): Promise<void> {
+  const launch = parseElectronCliArgs(argv);
+  if (launch.profileDir !== null) {
+    app.setPath('userData', launch.profileDir);
+  }
+  if (launch.dpr !== null) {
+    app.commandLine.appendSwitch('force-device-scale-factor', String(launch.dpr));
+  }
 
-async function bootElectronApp(): Promise<void> {
+  const logSink = createNdjsonFileLogSink(launch.logFilePath);
+  const logger = createStructuredLogger({
+    sessionId: launch.sessionId,
+    platform: 'electron',
+    source: 'main',
+    nowIso: () => new Date().toISOString(),
+    adapter: logSink,
+  });
+
+  let nextRpcId = 0;
+  const pendingCalls = new Map<number, PendingUtilityCall>();
+  const invokeUtility = (
+    worker: Electron.UtilityProcess,
+    channel: 'engine' | 'storage',
+    method: string,
+    payload: unknown,
+  ): Promise<unknown> => {
+    nextRpcId += 1;
+    const id = nextRpcId;
+    return new Promise((resolve, reject) => {
+      pendingCalls.set(id, { resolve, reject });
+      worker.postMessage({ id, channel, method, payload });
+    });
+  };
+
   await app.whenReady();
-  const worker = startUtilityWorker();
+  const worker = startUtilityWorker(launch, logSink, pendingCalls);
 
   ipcMain.handle('mahjong:engine', (_event, method: string, payload: unknown) =>
     invokeUtility(worker, 'engine', method, payload),
@@ -155,4 +158,8 @@ async function bootElectronApp(): Promise<void> {
   });
 }
 
-void bootElectronApp();
+/* v8 ignore start -- Electron main runtime bootstrap */
+if (Object.hasOwn(process.versions, 'electron')) {
+  void bootElectronApp();
+}
+/* v8 ignore stop */

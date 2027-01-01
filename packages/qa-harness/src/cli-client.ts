@@ -16,6 +16,15 @@ import {
   readSessionRecord,
   sessionDirPath,
 } from './session-store.js';
+import {
+  DAEMON_POLL_INTERVAL_MS,
+  DAEMON_READY_TIMEOUT_MS,
+  DAEMON_STDERR_TAIL_CHARS,
+  HTTP_ERROR_STATUS,
+  LOG_FOLLOW_POLL_MS,
+  STOP_POLL_INTERVAL_MS,
+  STOP_TIMEOUT_MS,
+} from './constants.js';
 import type { DaemonLaunchConfig } from './daemon.js';
 import type { LogFilterOptions, SessionRecord } from './types.js';
 
@@ -52,7 +61,7 @@ export function httpJsonRequest<T>(
               readonly result?: T;
               readonly error?: string;
             };
-            if (res.statusCode !== undefined && res.statusCode >= 400) {
+            if (res.statusCode !== undefined && res.statusCode >= HTTP_ERROR_STATUS) {
               reject(new Error(parsed.error ?? `HTTP ${String(res.statusCode)}`));
               return;
             }
@@ -69,6 +78,33 @@ export function httpJsonRequest<T>(
     }
     req.end();
   });
+}
+
+async function waitForDaemonReady(
+  config: DaemonLaunchConfig,
+  childPid: number | undefined,
+  stderrLog: string,
+): Promise<SessionRecord> {
+  const deadline = Date.now() + DAEMON_READY_TIMEOUT_MS;
+  while (Date.now() < deadline) {
+    const rec = readSessionRecord(config.repoRoot, config.sessionId);
+    if (rec !== null && rec.pid === childPid) {
+      try {
+        await httpJsonRequest(rec.control_port, 'GET', '/health');
+        return rec;
+      } catch {
+        // Wait for control HTTP server to finish listening.
+      }
+    }
+    if (childPid !== undefined && !isProcessAlive(childPid)) {
+      const detail = fs.existsSync(stderrLog)
+        ? fs.readFileSync(stderrLog, 'utf8').slice(DAEMON_STDERR_TAIL_CHARS)
+        : '';
+      throw new Error(`Session daemon exited early.\n${detail}`);
+    }
+    await new Promise((r) => setTimeout(r, DAEMON_POLL_INTERVAL_MS));
+  }
+  throw new Error(`Timed out waiting for session "${config.sessionId}" to become ready`);
 }
 
 export async function spawnDetachedSession(config: DaemonLaunchConfig): Promise<SessionRecord> {
@@ -97,24 +133,7 @@ export async function spawnDetachedSession(config: DaemonLaunchConfig): Promise<
   child.unref();
   fs.closeSync(outFd);
 
-  const deadline = Date.now() + 25_000;
-  while (Date.now() < deadline) {
-    const rec = readSessionRecord(config.repoRoot, config.sessionId);
-    if (rec !== null && rec.pid === child.pid) {
-      try {
-        await httpJsonRequest(rec.control_port, 'GET', '/health');
-        return rec;
-      } catch {
-        // Wait for control HTTP server to finish listening.
-      }
-    }
-    if (child.pid !== undefined && !isProcessAlive(child.pid)) {
-      const detail = fs.existsSync(stderrLog) ? fs.readFileSync(stderrLog, 'utf8').slice(-800) : '';
-      throw new Error(`Session daemon exited early.\n${detail}`);
-    }
-    await new Promise((r) => setTimeout(r, 120));
-  }
-  throw new Error(`Timed out waiting for session "${config.sessionId}" to become ready`);
+  return waitForDaemonReady(config, child.pid, stderrLog);
 }
 
 export async function stopSessionById(
@@ -135,9 +154,9 @@ export async function stopSessionById(
         // Process already exited.
       }
     }
-    const deadline = Date.now() + 5000;
+    const deadline = Date.now() + STOP_TIMEOUT_MS;
     while (Date.now() < deadline && isProcessAlive(rec.pid)) {
-      await new Promise((r) => setTimeout(r, 80));
+      await new Promise((r) => setTimeout(r, STOP_POLL_INTERVAL_MS));
     }
     if (isProcessAlive(rec.pid)) {
       try {
@@ -176,7 +195,7 @@ export async function streamOrPrintLogs(
         seenCount = all.length;
         emit(fresh);
       }
-    }, 250);
+    }, LOG_FOLLOW_POLL_MS);
     const finish = (): void => {
       clearInterval(timer);
       resolve();

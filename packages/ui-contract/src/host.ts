@@ -149,7 +149,7 @@ export interface QaInspectSnapshot {
 
 export interface QaBridge {
   inspect(options?: QaInspectOptions): QaInspectSnapshot;
-  loadFixture(fixtureId: FixtureId | string, seed?: number, presetId?: string): Promise<QaInspectSnapshot>;
+  loadFixture(fixtureId: string, seed?: number, presetId?: string): Promise<QaInspectSnapshot>;
   loadPosition(positionJsonl: string): Promise<QaInspectSnapshot>;
   advanceClock(deltaMs: number): Promise<QaInspectSnapshot>;
   setOffline(offline: boolean): void;

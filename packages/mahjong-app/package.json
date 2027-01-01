@@ -20,5 +20,10 @@
     "@mahjong/ui-contract": "workspace:*",
     "react": "^19.1.0",
     "react-i18next": "^15.5.1"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.2",
+    "@types/react-dom": "^19.1.2",
+    "react-dom": "^19.1.0"
   }
 }

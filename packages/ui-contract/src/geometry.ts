@@ -55,7 +55,7 @@ export interface HitLayoutSnapshot {
   readonly canvas_bounds: Rect;
   readonly dpr: number;
   /** Ordered visual rows: lower row (`row: 0`) and optional upper row (`row: 1`). */
-  readonly hand_rows: ReadonlyArray<readonly HitTileTarget[]>;
+  readonly hand_rows: readonly (readonly HitTileTarget[])[];
   readonly drawn_tile: HitTileTarget | null;
   readonly gap_targets: readonly HitGapTarget[];
   readonly meld_targets: readonly HitMeldTarget[];

@@ -12,7 +12,6 @@ import {
   SettlementModal,
   TableHud,
 } from '@mahjong/ui';
-import '@mahjong/ui/styles.css';
 import type {
   HitLayoutSnapshot,
   LogRecord,
@@ -24,6 +23,14 @@ import type {
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { I18nextProvider } from 'react-i18next';
 
+import {
+  DISCARD_TIMER_BASE_MS,
+  DISCARD_URGENT_SECONDS,
+  LIVE_TICKER_INTERVAL_MS,
+  MS_PER_SECOND,
+  RESPONSE_TIMER_BASE_MS,
+  RESPONSE_URGENT_SECONDS,
+} from './constants.js';
 import { createReadOnlyQaBridge } from './qa-bridge.js';
 import { TableStage } from './TableStage.js';
 
@@ -44,12 +51,20 @@ function formatTimerLabel(
   responseRemainingMs: number | null,
 ): { readonly label: string | null; readonly fraction: number | null; readonly urgent: boolean } {
   if (responseRemainingMs !== null) {
-    const sec = Math.ceil(responseRemainingMs / 1000);
-    return { label: `${String(sec)}s`, fraction: Math.min(1, responseRemainingMs / 3000), urgent: sec <= 2 };
+    const sec = Math.ceil(responseRemainingMs / MS_PER_SECOND);
+    return {
+      label: `${String(sec)}s`,
+      fraction: Math.min(1, responseRemainingMs / RESPONSE_TIMER_BASE_MS),
+      urgent: sec <= RESPONSE_URGENT_SECONDS,
+    };
   }
   if (discardRemainingMs !== null) {
-    const sec = Math.ceil(discardRemainingMs / 1000);
-    return { label: `${String(sec)}s`, fraction: Math.min(1, discardRemainingMs / 60000), urgent: sec <= 5 };
+    const sec = Math.ceil(discardRemainingMs / MS_PER_SECOND);
+    return {
+      label: `${String(sec)}s`,
+      fraction: Math.min(1, discardRemainingMs / DISCARD_TIMER_BASE_MS),
+      urgent: sec <= DISCARD_URGENT_SECONDS,
+    };
   }
   return { label: null, fraction: null, urgent: false };
 }
@@ -102,34 +117,22 @@ function useAppHostEffects(
           .map((line) => line.trim())
           .filter((line) => line.length > 0),
     });
-    if (typeof window !== 'undefined') {
-      window.__MAHJONG_QA__ = qaBridge;
-    }
+    window.__MAHJONG_QA__ = qaBridge;
 
     const onVisibility = (): void => {
-      if (typeof document !== 'undefined') {
-        store.setBackgroundPaused(document.hidden);
-      }
+      store.setBackgroundPaused(document.hidden);
     };
-    const onOffline = (): void => store.setOffline(true);
-    const onOnline = (): void => store.setOffline(false);
+    const onOffline = (): void => { store.setOffline(true); };
+    const onOnline = (): void => { store.setOffline(false); };
 
-    if (typeof document !== 'undefined') {
-      document.addEventListener('visibilitychange', onVisibility);
-    }
-    if (typeof window !== 'undefined') {
-      window.addEventListener('offline', onOffline);
-      window.addEventListener('online', onOnline);
-    }
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('offline', onOffline);
+    window.addEventListener('online', onOnline);
 
     return () => {
-      if (typeof document !== 'undefined') {
-        document.removeEventListener('visibilitychange', onVisibility);
-      }
-      if (typeof window !== 'undefined') {
-        window.removeEventListener('offline', onOffline);
-        window.removeEventListener('online', onOnline);
-      }
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('offline', onOffline);
+      window.removeEventListener('online', onOnline);
     };
   }, [host, store, getRecordedLogs, latestLayoutRef, rootRef]);
 
@@ -145,7 +148,7 @@ function useAppHostEffects(
       if (delta > 0) {
         void store.advanceClock(delta);
       }
-    }, 250);
+    }, LIVE_TICKER_INTERVAL_MS);
     return () => {
       clearInterval(timer);
     };
@@ -218,15 +221,13 @@ export function MahjongApp({
   disableLiveTicker = false,
 }: MahjongAppProps) {
   const storeRef = useRef<GameStore | null>(null);
-  if (storeRef.current === null) {
-    storeRef.current = createGameStore({
-      engine: host.engine,
-      storage: host.storage,
-      clock: host.clock,
-      idGen: host.idGen,
-      logger: host.logger,
-    });
-  }
+  storeRef.current ??= createGameStore({
+    engine: host.engine,
+    storage: host.storage,
+    clock: host.clock,
+    idGen: host.idGen,
+    logger: host.logger,
+  });
   const store = storeRef.current;
   const i18n = useMemo(() => createMahjongI18n('zh-Hans'), []);
   const latestLayoutRef = useRef<HitLayoutSnapshot | null>(null);
@@ -268,8 +269,8 @@ export function MahjongApp({
             offline={state.offline}
             onStartMatch={store.openSetup}
             onOpenReplay={() => void store.openReplayHistory()}
-            onOpenSettings={() => store.openModal({ kind: 'settings', scope: 'game' })}
-            onOpenRules={() => store.openModal({ kind: 'rules' })}
+            onOpenSettings={() => { store.openModal({ kind: 'settings', scope: 'game' }); }}
+            onOpenRules={() => { store.openModal({ kind: 'rules' }); }}
           />
         ) : null}
 
@@ -281,12 +282,11 @@ export function MahjongApp({
             expandedPresetId={state.setupDraft.expandedPresetId}
             seatDifficulties={state.setupDraft.seatDifficulties}
             loading={state.loading}
-            onSelectPreset={(presetId) => store.updateSetupDraft({ presetId })}
-            onSearchChange={(searchQuery) => store.updateSetupDraft({ searchQuery })}
-            onToggleExpand={(presetId) =>
-              store.updateSetupDraft({
+            onSelectPreset={(presetId) => { store.updateSetupDraft({ presetId }); }}
+            onSearchChange={(searchQuery) => { store.updateSetupDraft({ searchQuery }); }}
+            onToggleExpand={(presetId) => { store.updateSetupDraft({
                 expandedPresetId: state.setupDraft.expandedPresetId === presetId ? null : presetId,
-              })
+              }); }
             }
             onSetDifficulty={store.setSeatDifficulty}
             onBack={store.cancelSetup}
@@ -323,8 +323,8 @@ export function MahjongApp({
               onChooseMissingSuit={(suit) => void store.chooseMissingSuit(suit)}
               onUndo={() => void store.undo(1)}
               onToggleGodView={() => void store.toggleGodView()}
-              onOpenTableSettings={() => store.openModal({ kind: 'settings', scope: 'table' })}
-              onOpenRules={() => store.openModal({ kind: 'rules' })}
+              onOpenTableSettings={() => { store.openModal({ kind: 'settings', scope: 'table' }); }}
+              onOpenRules={() => { store.openModal({ kind: 'rules' }); }}
               onReturnHome={store.returnHome}
               onSkipAnimation={store.skipAnimation}
             />

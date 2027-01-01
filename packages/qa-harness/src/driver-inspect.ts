@@ -3,6 +3,7 @@ import path from 'node:path';
 
 import type { Page } from 'playwright';
 
+import { RECENT_LOG_TAIL_COUNT } from './constants.js';
 import { readLogRecords } from './logs.js';
 import type {
   HitGapInfo,
@@ -49,7 +50,7 @@ interface RawQaInspect {
   };
   readonly seat_view: {
     readonly seat_view?: {
-      readonly table?: ReadonlyArray<{
+      readonly table?: readonly {
         readonly seat: number;
         readonly active: boolean;
         readonly score: number;
@@ -57,16 +58,16 @@ interface RawQaInspect {
         readonly missing_suit: string | null;
         readonly discards: readonly unknown[];
         readonly melds: readonly unknown[];
-      }>;
+      }[];
     };
     readonly human_decision?: { readonly legal_actions?: readonly unknown[] } | null;
     readonly result?: unknown;
   } | null;
   readonly god_view?: {
-    readonly seats?: ReadonlyArray<{
+    readonly seats?: readonly {
       readonly seat: number;
       readonly hand: readonly unknown[];
-    }>;
+    }[];
   } | null;
   readonly visible_text?: readonly string[];
 }
@@ -77,6 +78,79 @@ export interface PageInspectBundle {
   readonly viewportWidth: number;
   readonly viewportHeight: number;
   readonly dpr: number;
+}
+
+function mapInspectSeats(raw: RawQaInspect): SeatPublicInspect[] {
+  const godSeats = raw.god_view_open ? (raw.god_view?.seats ?? []) : [];
+  const tableSeats = raw.seat_view?.seat_view?.table ?? [];
+  return tableSeats.map((pub) => {
+    const godMatch = raw.god_view_open ? godSeats.find((s) => s.seat === pub.seat) : undefined;
+    return {
+      seat: pub.seat,
+      active: pub.active,
+      score: pub.score,
+      concealed_count: pub.concealed_count,
+      concealed_tiles: godMatch !== undefined ? godMatch.hand : null,
+      missing_suit: pub.missing_suit,
+      discards_count: pub.discards.length,
+      melds_count: pub.melds.length,
+    };
+  });
+}
+
+function extractLayoutFields(layout: HitLayoutInfo | null) {
+  if (layout === null) {
+    return { hand_rows: [], drawn_tile: null, gap_targets: [] };
+  }
+  return {
+    hand_rows: layout.hand_rows,
+    drawn_tile: layout.drawn_tile,
+    gap_targets: layout.gap_targets,
+  };
+}
+
+function extractSeatViewFields(seatView: RawQaInspect['seat_view']) {
+  if (seatView === null) {
+    return { pending_claim_choices: [], settlement: null };
+  }
+  return {
+    pending_claim_choices: seatView.human_decision?.legal_actions ?? [],
+    settlement: seatView.result ?? null,
+  };
+}
+
+function assembleInspectResult(
+  session: SessionRecord,
+  bundle: PageInspectBundle,
+  includeText: boolean,
+): QaInspectResult {
+  const { raw } = bundle;
+  return {
+    session_id: session.session_id,
+    target: session.target,
+    commit_sha: session.commit_sha,
+    screen: raw.screen,
+    phase: raw.phase,
+    game_id: raw.game_id,
+    preset_id: raw.preset_id,
+    branch: raw.branch,
+    locale: raw.locale ?? 'zh-Hans',
+    offline: raw.offline,
+    modal_kind: raw.modal_kind ?? null,
+    viewport: { width: bundle.viewportWidth, height: bundle.viewportHeight },
+    dpr: bundle.dpr,
+    canvas_frame_seq: raw.canvas_frame_seq,
+    practice_god_view_used: raw.practice_god_view_used,
+    god_view_open: raw.god_view_open,
+    timers: raw.timers,
+    ...extractLayoutFields(raw.layout),
+    seats: mapInspectSeats(raw),
+    action_buttons: bundle.actionButtons,
+    ...extractSeatViewFields(raw.seat_view),
+    last_notice: raw.last_notice ?? null,
+    gesture_diagnostics: raw.gesture_diagnostics,
+    ...(includeText && raw.visible_text !== undefined ? { visible_text: raw.visible_text } : {}),
+  };
 }
 
 export async function inspectPage(
@@ -101,57 +175,11 @@ export async function inspectPage(
       actionButtons: buttons,
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
-      dpr: window.devicePixelRatio || 1,
+      dpr: window.devicePixelRatio > 0 ? window.devicePixelRatio : 1,
     };
   }, includeText);
 
-  const raw = bundle.raw;
-  const godSeats = raw.god_view_open ? (raw.god_view?.seats ?? []) : [];
-  const tableSeats = raw.seat_view?.seat_view?.table ?? [];
-  const seats: SeatPublicInspect[] = tableSeats.map((pub) => {
-    const godMatch = raw.god_view_open ? godSeats.find((s) => s.seat === pub.seat) : undefined;
-    return {
-      seat: pub.seat,
-      active: pub.active,
-      score: pub.score,
-      concealed_count: pub.concealed_count,
-      concealed_tiles: godMatch !== undefined ? godMatch.hand : null,
-      missing_suit: pub.missing_suit,
-      discards_count: pub.discards.length,
-      melds_count: pub.melds.length,
-    };
-  });
-
-  const base: QaInspectResult = {
-    session_id: session.session_id,
-    target: session.target,
-    commit_sha: session.commit_sha,
-    screen: raw.screen,
-    phase: raw.phase,
-    game_id: raw.game_id,
-    preset_id: raw.preset_id,
-    branch: raw.branch,
-    locale: raw.locale ?? 'zh-Hans',
-    offline: raw.offline,
-    modal_kind: raw.modal_kind ?? null,
-    viewport: { width: bundle.viewportWidth, height: bundle.viewportHeight },
-    dpr: bundle.dpr,
-    canvas_frame_seq: raw.canvas_frame_seq,
-    practice_god_view_used: raw.practice_god_view_used,
-    god_view_open: raw.god_view_open,
-    timers: raw.timers,
-    hand_rows: raw.layout?.hand_rows ?? [],
-    drawn_tile: raw.layout?.drawn_tile ?? null,
-    gap_targets: raw.layout?.gap_targets ?? [],
-    seats,
-    action_buttons: bundle.actionButtons,
-    pending_claim_choices: raw.seat_view?.human_decision?.legal_actions ?? [],
-    last_notice: raw.last_notice ?? null,
-    settlement: raw.seat_view?.result ?? null,
-    gesture_diagnostics: raw.gesture_diagnostics,
-    ...(includeText && raw.visible_text !== undefined ? { visible_text: raw.visible_text } : {}),
-  };
-  return base;
+  return assembleInspectResult(session, bundle, includeText);
 }
 
 export interface TextAuditResult {
@@ -184,7 +212,7 @@ export function buildLogArtifacts(session: SessionRecord): QaCommandArtifacts {
   const records = readLogRecords(session.log_path);
   const recent = records
     .filter((r) => r.level === 'warn' || r.level === 'error')
-    .slice(-10);
+    .slice(RECENT_LOG_TAIL_COUNT);
   return {
     log_path: session.log_path,
     log_line_offset: records.length,

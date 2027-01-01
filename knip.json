@@ -1,5 +1,29 @@
 {
   "$schema": "https://unpkg.com/knip@6/schema.json",
+  "ignoreBinaries": ["wasm-pack"],
+  "workspaces": {
+    "apps/electron": {
+      "entry": [
+        "src/main/main.ts",
+        "src/preload/preload.ts",
+        "src/utility/utility.ts",
+        "src/renderer/main.tsx"
+      ]
+    },
+    "apps/web": {
+      "entry": [
+        "src/host/boot.ts",
+        "src/host/engine.worker.ts",
+        "src/renderer/main.tsx"
+      ]
+    },
+    "packages/qa-harness": {
+      "entry": [
+        "src/cli.ts",
+        "src/daemon-entry.ts"
+      ]
+    }
+  },
   "rules": {
     "files": "error",
     "dependencies": "error",

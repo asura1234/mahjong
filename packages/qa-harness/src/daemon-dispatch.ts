@@ -33,11 +33,21 @@ export type DaemonCommandHandler = (
   args: Readonly<Record<string, unknown>>,
 ) => Promise<unknown>;
 
+function asStr(value: unknown, fallback = ''): string {
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  return fallback;
+}
+
 export const DAEMON_COMMAND_HANDLERS: Readonly<Record<string, DaemonCommandHandler>> = {
   inspect: (page, session, args) => inspectPage(page, session, args['includeText'] === true),
   'audit-text': (page, session) => auditPageText(page, session),
   screenshot: (page, session, args) =>
-    captureScreenshot(page, session, String(args['out'] ?? 'temp/qa/screenshot.png')),
+    captureScreenshot(page, session, asStr(args['out'], 'temp/qa/screenshot.png')),
   load: (page, session, args) => {
     const req: { fixture?: string; seed?: number; positionPath?: string } = {};
     if (typeof args['fixture'] === 'string') {
@@ -51,40 +61,28 @@ export const DAEMON_COMMAND_HANDLERS: Readonly<Record<string, DaemonCommandHandl
     }
     return runLoadCommand(page, session, req);
   },
-  swap: (page, session, args) =>
-    runSwapGesture(page, session, String(args['from'] ?? ''), String(args['to'] ?? '')),
-  move: (page, session, args) =>
-    runMoveGesture(page, session, String(args['tile'] ?? ''), String(args['target'] ?? '')),
-  split: (page, session, args) => runSplitGesture(page, session, String(args['gap'] ?? '')),
+  swap: (page, session, args) => runSwapGesture(page, session, asStr(args['from']), asStr(args['to'])),
+  move: (page, session, args) => runMoveGesture(page, session, asStr(args['tile']), asStr(args['target'])),
+  split: (page, session, args) => runSplitGesture(page, session, asStr(args['gap'])),
   merge: (page, session) => runMergeGesture(page, session),
-  discard: (page, session, args) => runDiscardGesture(page, session, String(args['tile'] ?? '')),
+  discard: (page, session, args) => runDiscardGesture(page, session, asStr(args['tile'])),
   'drag-cancel': (page, session, args) =>
     runDragCancelGesture(
       page,
       session,
-      String(args['tile'] ?? ''),
+      asStr(args['tile']),
       typeof args['to'] === 'string' ? args['to'] : 'above-hand',
     ),
   'drag-interrupt': (page, session, args) =>
-    runDragInterruptGesture(
-      page,
-      session,
-      String(args['tile'] ?? ''),
-      String(args['by'] ?? 'escape'),
-    ),
+    runDragInterruptGesture(page, session, asStr(args['tile']), asStr(args['by'], 'escape')),
   'press-over-overlay': (page, session, args) =>
-    runPressOverOverlay(
-      page,
-      session,
-      String(args['control'] ?? ''),
-      String(args['tile'] ?? '1'),
-    ),
+    runPressOverOverlay(page, session, asStr(args['control']), asStr(args['tile'], '1')),
   'draw-gesture': (page, session, args) =>
-    runDrawOrSkipGesture(page, session, 'draw-gesture', String(args['mode'] ?? 'drag')),
+    runDrawOrSkipGesture(page, session, 'draw-gesture', asStr(args['mode'], 'drag')),
   'skip-animation': (page, session, args) =>
-    runDrawOrSkipGesture(page, session, 'skip-animation', String(args['mode'] ?? 'click')),
-  action: (page, session, args) => runActionCommand(page, session, String(args['id'] ?? '')),
-  navigate: (page, session, args) => runNavigateCommand(page, session, String(args['route'] ?? '')),
+    runDrawOrSkipGesture(page, session, 'skip-animation', asStr(args['mode'], 'click')),
+  action: (page, session, args) => runActionCommand(page, session, asStr(args['id'])),
+  navigate: (page, session, args) => runNavigateCommand(page, session, asStr(args['route'])),
   setup: (page, session, args) => {
     const opts: { preset?: string; search?: string; start?: boolean } = {};
     if (typeof args['preset'] === 'string') {
@@ -103,13 +101,12 @@ export const DAEMON_COMMAND_HANDLERS: Readonly<Record<string, DaemonCommandHandl
     runSettingCommand(
       page,
       session,
-      String(args['key'] ?? ''),
-      String(args['value'] ?? ''),
+      asStr(args['key']),
+      asStr(args['value']),
       args['panel'] === 'table' ? 'table' : 'game',
     ),
-  locale: (page, session, args) => runLocaleCommand(page, session, String(args['code'] ?? '')),
-  viewport: (page, session, args) =>
-    runViewportCommand(page, session, String(args['size'] ?? '1440x900')),
+  locale: (page, session, args) => runLocaleCommand(page, session, asStr(args['code'])),
+  viewport: (page, session, args) => runViewportCommand(page, session, asStr(args['size'], '1440x900')),
   'view-mode': (page, session, args) =>
     runViewModeCommand(page, session, args['mode'] === 'god' ? 'god' : 'seat'),
   clock: (page, session, args) =>

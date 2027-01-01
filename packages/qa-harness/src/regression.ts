@@ -28,7 +28,7 @@ export interface RegressionSummary {
   readonly fail_count: number;
 }
 
-function appendLogHealthCheck(
+export function appendLogHealthCheck(
   logPath: string,
   sessionId: string,
   steps: ShardStepRecord[],
@@ -55,6 +55,23 @@ function appendLogHealthCheck(
     status: leaks.length === 0 && pageErrors.length === 0 ? 'PASS' : 'FAIL',
     log_ref: logPath,
   });
+}
+
+export function summarizeRegressionOutcome(
+  steps: readonly ShardStepRecord[],
+  findings: readonly ShardFinding[],
+  shardPath: string,
+  reportPath: string,
+): RegressionSummary {
+  const failCount = steps.filter((s) => s.status === 'FAIL').length;
+  const errorFindings = findings.filter((f) => f.severity === 'error').length;
+  return {
+    ok: failCount === 0 && errorFindings === 0,
+    shard_path: shardPath,
+    report_path: reportPath,
+    pass_count: steps.filter((s) => s.status === 'PASS').length,
+    fail_count: failCount,
+  };
 }
 
 export async function runRegressionSuite(options: RegressionOptions): Promise<RegressionSummary> {
@@ -134,12 +151,5 @@ export async function runRegressionSuite(options: RegressionOptions): Promise<Re
   const reportPath = path.join(outDir, 'report.html');
   generateReportFromFiles([shardPath], reportPath);
 
-  const failCount = steps.filter((s) => s.status === 'FAIL').length;
-  return {
-    ok: failCount === 0 && findings.filter((f) => f.severity === 'error').length === 0,
-    shard_path: shardPath,
-    report_path: reportPath,
-    pass_count: steps.filter((s) => s.status === 'PASS').length,
-    fail_count: failCount,
-  };
+  return summarizeRegressionOutcome(steps, findings, shardPath, reportPath);
 }

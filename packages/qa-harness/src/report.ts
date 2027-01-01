@@ -66,7 +66,7 @@ function renderStepRow(step: ShardStepRecord, outDir: string): string {
     `<td><code>${escapeHtml(step.command)}</code></td>`,
     `<td>${escapeHtml(step.expected)}</td>`,
     `<td>${escapeHtml(step.observed)}</td>`,
-    `<td>${links.join(' · ') || '—'}</td>`,
+    `<td>${links.length > 0 ? links.join(' · ') : '—'}</td>`,
     '</tr>',
   ].join('');
 }
@@ -102,7 +102,8 @@ export function renderMergedHtmlReport(
 ): string {
   const outDir = path.dirname(path.resolve(outPath));
   const counts = summarizeCountsByTarget(shards);
-  const commits = [...new Set(shards.map((s) => s.commit_sha))].join(', ') || 'unknown';
+  const commitList = [...new Set(shards.map((s) => s.commit_sha))].join(', ');
+  const commits = commitList.length > 0 ? commitList : 'unknown';
 
   const summaryRows = (['web', 'electron'] as const)
     .map((target) => {

@@ -60,8 +60,7 @@ export function createWebHostBindings(): WebHostBundle {
   const logAdapter: LogAdapter = {
     emit: (record: LogRecord) => {
       records.push(record);
-      // Single justified console sink for Playwright NDJSON capture into temp/sessions/<id>/logs/events.ndjson.
-      // eslint-disable-next-line no-console
+      // eslint-disable-next-line no-console -- single justified sink for Playwright NDJSON capture
       console.info(`[MAHJONG_NDJSON]${formatNdjsonLine(record).trimEnd()}`);
     },
   };
@@ -74,7 +73,7 @@ export function createWebHostBindings(): WebHostBundle {
     adapter: logAdapter,
   });
 
-  const worker = new Worker(new URL('../worker/engine.worker.ts', import.meta.url), {
+  const worker = new Worker(new URL('./engine.worker.ts', import.meta.url), {
     type: 'module',
   });
   worker.addEventListener('message', (event: MessageEvent<unknown>) => {
@@ -85,18 +84,18 @@ export function createWebHostBindings(): WebHostBundle {
 
   const engine = createWebWorkerEngineBridge(worker, logger);
   const storage = createOpfsGameStorage(async () => {
-    if (typeof navigator === 'undefined' || navigator.storage === undefined) {
+    if (typeof navigator === 'undefined') {
       return null;
     }
-    const maybeGetDir = (
-      navigator.storage as StorageManager & {
-        getDirectory?: () => Promise<OpfsDirectoryHandleLike>;
-      }
-    ).getDirectory;
-    if (typeof maybeGetDir !== 'function') {
+    const navStorage = navigator.storage as
+      | (StorageManager & {
+          getDirectory?: () => Promise<OpfsDirectoryHandleLike>;
+        })
+      | undefined;
+    if (navStorage === undefined || typeof navStorage.getDirectory !== 'function') {
       return null;
     }
-    return maybeGetDir.call(navigator.storage);
+    return (await navStorage.getDirectory()) as unknown as OpfsDirectoryHandleLike;
   }, logger);
 
   const parsedSeed = seedParam !== null ? Number(seedParam) : undefined;

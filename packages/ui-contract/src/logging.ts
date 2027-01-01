@@ -62,8 +62,24 @@ const FORBIDDEN_LOG_KEYS: ReadonlySet<string> = new Set([
   'rng',
 ]);
 
+const MAX_SANITIZE_DEPTH = 5;
+const MAX_SANITIZE_ARRAY_LEN = 64;
+
+function sanitizeRecord(
+  record: Readonly<Record<string, unknown>>,
+  depth: number,
+): Readonly<Record<string, unknown>> {
+  const out: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(record)) {
+    out[key] = FORBIDDEN_LOG_KEYS.has(key.toLowerCase())
+      ? '[redacted]'
+      : sanitizeValue(entry, depth + 1);
+  }
+  return out;
+}
+
 function sanitizeValue(value: unknown, depth: number): unknown {
-  if (depth > 5) {
+  if (depth > MAX_SANITIZE_DEPTH) {
     return '[truncated]';
   }
   if (value === null || value === undefined) {
@@ -73,20 +89,15 @@ function sanitizeValue(value: unknown, depth: number): unknown {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.slice(0, 64).map((item) => sanitizeValue(item, depth + 1));
+    return value.slice(0, MAX_SANITIZE_ARRAY_LEN).map((item) => sanitizeValue(item, depth + 1));
   }
   if (typeof value === 'object') {
-    const out: Record<string, unknown> = {};
-    for (const [key, entry] of Object.entries(value)) {
-      if (FORBIDDEN_LOG_KEYS.has(key.toLowerCase())) {
-        out[key] = '[redacted]';
-      } else {
-        out[key] = sanitizeValue(entry, depth + 1);
-      }
-    }
-    return out;
+    return sanitizeRecord(value as Readonly<Record<string, unknown>>, depth);
   }
-  return String(value);
+  if (typeof value === 'symbol' || typeof value === 'bigint') {
+    return value.toString();
+  }
+  return '[unserializable]';
 }
 
 /**
@@ -96,11 +107,7 @@ function sanitizeValue(value: unknown, depth: number): unknown {
 export function sanitizeLogData(
   data: Readonly<Record<string, unknown>>,
 ): Readonly<Record<string, unknown>> {
-  const sanitized = sanitizeValue(data, 0);
-  if (sanitized !== null && typeof sanitized === 'object' && !Array.isArray(sanitized)) {
-    return sanitized as Readonly<Record<string, unknown>>;
-  }
-  return {};
+  return sanitizeRecord(data, 0);
 }
 
 export function formatNdjsonLine(record: LogRecord): string {
@@ -133,15 +140,15 @@ export function createStructuredLogger(options: StructuredLoggerOptions): Logger
   };
 
   return {
-    debug: (category, msg, data) => log('debug', category, msg, data),
-    info: (category, msg, data) => log('info', category, msg, data),
-    warn: (category, msg, data) => log('warn', category, msg, data),
-    error: (category, msg, data) => log('error', category, msg, data),
+    debug: (category, msg, data) => { log('debug', category, msg, data); },
+    info: (category, msg, data) => { log('info', category, msg, data); },
+    warn: (category, msg, data) => { log('warn', category, msg, data); },
+    error: (category, msg, data) => { log('error', category, msg, data); },
   };
 }
 
 export function createNoopLogger(): LoggerPort {
-  const noop = (): void => {};
+  const noop = (): void => undefined;
   return {
     debug: noop,
     info: noop,

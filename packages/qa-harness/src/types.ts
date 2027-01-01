@@ -96,7 +96,7 @@ export interface HitLayoutInfo {
   readonly canvas_frame_seq: number;
   readonly canvas_bounds: RectBox;
   readonly dpr: number;
-  readonly hand_rows: ReadonlyArray<readonly HitTileInfo[]>;
+  readonly hand_rows: readonly (readonly HitTileInfo[])[];
   readonly drawn_tile: HitTileInfo | null;
   readonly gap_targets: readonly HitGapInfo[];
   readonly visible_texts: readonly string[];
@@ -135,7 +135,7 @@ export interface QaInspectResult {
     readonly response_remaining_ms: number | null;
     readonly paused: boolean;
   };
-  readonly hand_rows: ReadonlyArray<readonly HitTileInfo[]>;
+  readonly hand_rows: readonly (readonly HitTileInfo[])[];
   readonly drawn_tile: HitTileInfo | null;
   readonly gap_targets: readonly HitGapInfo[];
   readonly seats: readonly SeatPublicInspect[];

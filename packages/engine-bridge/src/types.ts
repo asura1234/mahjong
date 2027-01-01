@@ -100,8 +100,8 @@ export function parseBridgeError(error: unknown): EngineBridgeError {
   return new EngineBridgeError({ code: 'engine_error', message: raw });
 }
 
-function parseJson<T>(raw: string): T {
-  return JSON.parse(raw) as T;
+function parseRawJson(raw: string): unknown {
+  return JSON.parse(raw) as unknown;
 }
 
 export function createWasmEngineBridge(
@@ -144,18 +144,16 @@ export function createWasmEngineBridge(
   return {
     engineVersion: () => run('engineVersion', () => wasm.engine_version()),
     listPresets: () =>
-      run('listPresets', () => parseJson<readonly PresetCatalogEntry[]>(wasm.list_presets_json())),
+      run('listPresets', () => parseRawJson(wasm.list_presets_json()) as readonly PresetCatalogEntry[]),
     presetSummary: (presetId: string) =>
-      run('presetSummary', () =>
-        parseJson<PresetCatalogEntry>(wasm.preset_summary_json(presetId)),
-      ),
+      run('presetSummary', () => parseRawJson(wasm.preset_summary_json(presetId)) as PresetCatalogEntry),
     listFixtures: () =>
-      run('listFixtures', () => parseJson<readonly FixtureSummary[]>(wasm.list_fixtures_json())),
+      run('listFixtures', () => parseRawJson(wasm.list_fixtures_json()) as readonly FixtureSummary[]),
     newGame: (request: NewGameRequest) =>
       run('newGame', () => {
         const session = new wasm.WasmSession(JSON.stringify(request));
         replaceSession(session);
-        const view = parseJson<SeatProjectionResponse>(session.seat_view_json());
+        const view = parseRawJson(session.seat_view_json()) as SeatProjectionResponse;
         logger.info('engine-bridge', 'started new game', {
           game_id: view.game_id,
           preset_id: view.preset_id,
@@ -166,19 +164,19 @@ export function createWasmEngineBridge(
       run('loadReplay', () => {
         const session = wasm.WasmSession.load_replay(JSON.stringify(request));
         replaceSession(session);
-        return parseJson<SeatProjectionResponse>(session.seat_view_json());
+        return parseRawJson(session.seat_view_json()) as SeatProjectionResponse;
       }),
     loadPosition: (request: LoadPositionRequest) =>
       run('loadPosition', () => {
         const session = wasm.WasmSession.load_position(JSON.stringify(request));
         replaceSession(session);
-        return parseJson<SeatProjectionResponse>(session.seat_view_json());
+        return parseRawJson(session.seat_view_json()) as SeatProjectionResponse;
       }),
     loadFixture: (request: LoadFixtureRequest) =>
       run('loadFixture', () => {
         const session = wasm.WasmSession.load_fixture(JSON.stringify(request));
         replaceSession(session);
-        const view = parseJson<SeatProjectionResponse>(session.seat_view_json());
+        const view = parseRawJson(session.seat_view_json()) as SeatProjectionResponse;
         logger.info('engine-bridge', 'loaded fixture', {
           fixture_id: request.fixture_id,
           game_id: view.game_id,
@@ -186,38 +184,45 @@ export function createWasmEngineBridge(
         return view;
       }),
     seatView: () =>
-      run('seatView', () => parseJson<SeatProjectionResponse>(requireSession().seat_view_json())),
+      run('seatView', () => parseRawJson(requireSession().seat_view_json()) as SeatProjectionResponse),
     godView: () =>
-      run('godView', () => parseJson<GodViewResponse>(requireSession().god_view_json())),
+      run('godView', () => parseRawJson(requireSession().god_view_json()) as GodViewResponse),
     visibleSince: (resetCursor: boolean) =>
-      run('visibleSince', () =>
-        parseJson<VisibleDeltaResponse>(requireSession().visible_since_json(resetCursor)),
+      run(
+        'visibleSince',
+        () => parseRawJson(requireSession().visible_since_json(resetCursor)) as VisibleDeltaResponse,
       ),
     classifyAction: (action: Action) =>
-      run('classifyAction', () =>
-        parseJson<Ruling>(requireSession().classify_action_json(JSON.stringify(action))),
+      run(
+        'classifyAction',
+        () => parseRawJson(requireSession().classify_action_json(JSON.stringify(action))) as Ruling,
       ),
     submitAction: (request: SubmitActionRequest) =>
-      run('submitAction', () =>
-        parseJson<StepResult>(requireSession().submit_action_json(JSON.stringify(request))),
+      run(
+        'submitAction',
+        () => parseRawJson(requireSession().submit_action_json(JSON.stringify(request))) as StepResult,
       ),
     rearrange: (request: RearrangeRequest) =>
-      run('rearrange', () =>
-        parseJson<StepResult>(requireSession().rearrange_json(JSON.stringify(request))),
+      run(
+        'rearrange',
+        () => parseRawJson(requireSession().rearrange_json(JSON.stringify(request))) as StepResult,
       ),
     expireHuman: (request: ExpireHumanRequest) =>
-      run('expireHuman', () =>
-        parseJson<StepResult>(requireSession().expire_human_json(JSON.stringify(request))),
+      run(
+        'expireHuman',
+        () => parseRawJson(requireSession().expire_human_json(JSON.stringify(request))) as StepResult,
       ),
     stepBots: (request: StepBotsRequest) =>
-      run('stepBots', () =>
-        parseJson<StepResult>(requireSession().step_bots_json(JSON.stringify(request))),
+      run(
+        'stepBots',
+        () => parseRawJson(requireSession().step_bots_json(JSON.stringify(request))) as StepResult,
       ),
     undo: (request: UndoRequest) =>
-      run('undo', () => parseJson<StepResult>(requireSession().undo_json(JSON.stringify(request)))),
+      run('undo', () => parseRawJson(requireSession().undo_json(JSON.stringify(request))) as StepResult),
     exportReplay: () =>
-      run('exportReplay', () =>
-        parseJson<ExportReplayResponse>(requireSession().export_replay_json()),
+      run(
+        'exportReplay',
+        () => parseRawJson(requireSession().export_replay_json()) as ExportReplayResponse,
       ),
     dispose: () =>
       run('dispose', () => {

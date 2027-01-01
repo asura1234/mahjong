@@ -8,7 +8,7 @@ import {
   createWasmEngineBridge,
   type EngineBridge,
   type WasmBindingsModuleLike,
-} from '../types.js';
+} from '../index.js';
 
 const currentDir = path.dirname(fileURLToPath(import.meta.url));
 const defaultNodeWasmPath = path.resolve(

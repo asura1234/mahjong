@@ -50,7 +50,7 @@ export type MeldKind =
 export interface VisibleMeld {
   readonly id: number;
   readonly kind: MeldKind;
-  readonly tiles: ReadonlyArray<TileKind | null>;
+  readonly tiles: readonly (TileKind | null)[];
   readonly from: number | null;
 }
 
@@ -97,7 +97,7 @@ export interface SeatRestrictions {
 }
 
 export interface HandLayout {
-  readonly rows: ReadonlyArray<readonly number[]>;
+  readonly rows: readonly (readonly number[])[];
 }
 
 export type LayoutEdit =

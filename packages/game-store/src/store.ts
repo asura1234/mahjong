@@ -10,6 +10,13 @@ import type {
 } from '@mahjong/ui-contract';
 
 import {
+  BOT_STEP_BATCH_DEFAULT,
+  BOT_STEP_BATCH_FOLLOWUP,
+  EXCHANGE_TILE_COUNT,
+  INITIAL_SEED,
+  MAX_BOT_STEP_LOOPS,
+} from './constants.js';
+import {
   bareCallAction,
   buildInitialState,
   isTimerPaused,
@@ -35,7 +42,7 @@ function createStoreRuntime(
   listeners: Set<() => void>,
 ): StoreRuntime {
   let state = buildInitialState(options.initialPreferences);
-  let seedCounter = 1000;
+  let seedCounter = INITIAL_SEED;
 
   const emit = (next: GameStoreState): void => {
     state = next;
@@ -111,11 +118,11 @@ function buildGameplayMethods(rt: StoreRuntime) {
       const result = await engine.submitAction({
         action,
         step_bots_after: stepBotsAfter,
-        max_bot_steps: 64,
+        max_bot_steps: BOT_STEP_BATCH_DEFAULT,
       });
       let latestView = result.view;
       if (stepBotsAfter) {
-        for (let i = 0; i < 6; i += 1) {
+        for (let i = 0; i < MAX_BOT_STEP_LOOPS; i += 1) {
           if (
             latestView.result !== null ||
             latestView.human_decision !== null ||
@@ -123,7 +130,9 @@ function buildGameplayMethods(rt: StoreRuntime) {
           ) {
             break;
           }
-          latestView = (await engine.stepBots({ max_steps: 128, auto_draw_human: false })).view;
+          latestView = (
+            await engine.stepBots({ max_steps: BOT_STEP_BATCH_FOLLOWUP, auto_draw_human: false })
+          ).view;
         }
       }
       const cur = rt.getState();
@@ -138,7 +147,7 @@ function buildGameplayMethods(rt: StoreRuntime) {
     }
   };
 
-  const closeGodView = (): void => rt.emit({ ...rt.getState(), godView: null });
+  const closeGodView = (): void => { rt.emit({ ...rt.getState(), godView: null }); };
 
   return {
     submitAction,
@@ -157,7 +166,7 @@ function buildGameplayMethods(rt: StoreRuntime) {
     },
     toggleExchangeTile: (handle: number) => {
       const cur = rt.getState();
-      if (cur.projection === null || cur.projection.phase !== 'exchange') {
+      if (cur.projection?.phase !== 'exchange') {
         return;
       }
       rt.emit({
@@ -168,7 +177,7 @@ function buildGameplayMethods(rt: StoreRuntime) {
     confirmExchange: async () => {
       const [h0, h1, h2] = rt.getState().exchangeSelected;
       if (
-        rt.getState().exchangeSelected.length !== 3 ||
+        rt.getState().exchangeSelected.length !== EXCHANGE_TILE_COUNT ||
         h0 === undefined ||
         h1 === undefined ||
         h2 === undefined
@@ -243,10 +252,10 @@ export function createGameStore(options: CreateGameStoreOptions): GameStore {
         listeners.delete(listener);
       };
     },
-    getSnapshot: rt.getState,
+    getSnapshot: () => rt.getState(),
     ...buildLifecycleMethods(rt),
     ...buildGameplayMethods(rt),
-    skipAnimation: () => rt.emit({ ...rt.getState(), animation: null }),
+    skipAnimation: () => { rt.emit({ ...rt.getState(), animation: null }); },
     updatePreferences: (patch: Partial<UserPreferences>) => {
       const cur = rt.getState();
       rt.emit({
@@ -260,20 +269,18 @@ export function createGameStore(options: CreateGameStoreOptions): GameStore {
         },
       });
     },
-    openModal: (modal: ActiveModal) => rt.emit({ ...rt.getState(), modal }),
-    closeModal: () => rt.emit({ ...rt.getState(), modal: null }),
-    setOffline: (offline: boolean) => rt.emit({ ...rt.getState(), offline }),
-    setBackgroundPaused: (paused: boolean) => rt.emit({ ...rt.getState(), backgroundPaused: paused }),
-    recordGestureDiagnostics: (diagnostics: GestureDiagnosticsSnapshot) =>
-      rt.emit({ ...rt.getState(), gestureDiagnostics: diagnostics }),
-    returnHome: () =>
-      rt.emit({
+    openModal: (modal: ActiveModal) => { rt.emit({ ...rt.getState(), modal }); },
+    closeModal: () => { rt.emit({ ...rt.getState(), modal: null }); },
+    setOffline: (offline: boolean) => { rt.emit({ ...rt.getState(), offline }); },
+    setBackgroundPaused: (paused: boolean) => { rt.emit({ ...rt.getState(), backgroundPaused: paused }); },
+    recordGestureDiagnostics: (diagnostics: GestureDiagnosticsSnapshot) => { rt.emit({ ...rt.getState(), gestureDiagnostics: diagnostics }); },
+    returnHome: () => { rt.emit({
         ...rt.getState(),
         screen: 'home',
         godView: null,
         modal: null,
         animation: null,
         toastMessage: null,
-      }),
+      }); },
   };
 }

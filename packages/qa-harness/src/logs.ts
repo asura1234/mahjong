@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 
+import { MAX_LOG_ARRAY_LEN, MAX_LOG_SANITIZE_DEPTH, MS_PER_SECOND } from './constants.js';
 import type {
   LogAdapter,
   LogFilterOptions,
@@ -30,11 +31,11 @@ const REDACTED_KEYS = new Set([
 ]);
 
 function sanitizeValue(value: unknown, depth: number): unknown {
-  if (depth > 5 || value === null || value === undefined) {
+  if (depth > MAX_LOG_SANITIZE_DEPTH || value === null || value === undefined) {
     return value;
   }
   if (Array.isArray(value)) {
-    return value.slice(0, 32).map((item) => sanitizeValue(item, depth + 1));
+    return value.slice(0, MAX_LOG_ARRAY_LEN).map((item) => sanitizeValue(item, depth + 1));
   }
   if (typeof value === 'object') {
     const out: Record<string, unknown> = {};
@@ -144,7 +145,8 @@ export function createSessionLogWriter(
     appendRaw: (record) => {
       seq = Math.max(seq + 1, record.seq);
       lines += 1;
-      adapter.emit(sanitizeLogRecord({ ...record, sessionId: record.sessionId || sessionId }));
+      const sid = record.sessionId.length > 0 ? record.sessionId : sessionId;
+      adapter.emit(sanitizeLogRecord({ ...record, sessionId: sid }));
     },
     getLineCount: () => lines,
   };
@@ -193,7 +195,7 @@ function parseSincePredicate(
       h: 3_600_000,
     };
     const amount = Number(dur[1]);
-    const mult = unitMs[dur[2] ?? 's'] ?? 1000;
+    const mult = unitMs[dur[2] ?? 's'] ?? MS_PER_SECOND;
     const cutoff = nowMs - amount * mult;
     return (r) => Date.parse(r.ts) >= cutoff;
   }
@@ -269,7 +271,7 @@ export function formatConciseLogLine(record: NdjsonLogRecord): string {
 
 export function detectLogLeaks(records: readonly NdjsonLogRecord[]): string[] {
   const leaks: string[] = [];
-  const leakPatterns: ReadonlyArray<readonly [string, RegExp]> = [
+  const leakPatterns: readonly (readonly [string, RegExp])[] = [
     ['wall_remaining', /"wall_remaining"\s*:\s*\[/],
     ['wall_order', /"wall_order"\s*:\s*\[/],
     ['shuffle_seed', /"shuffle_seed"\s*:\s*\d+/],

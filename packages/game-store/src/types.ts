@@ -5,7 +5,6 @@ import type {
   ClockPort,
   DifficultyId,
   EngineHostPort,
-  FixtureId,
   GestureDiagnosticsSnapshot,
   GodViewResponse,
   IdGeneratorPort,
@@ -18,6 +17,8 @@ import type {
   Suit,
   UserPreferences,
 } from '@mahjong/ui-contract';
+
+import type { OpponentSeat } from './constants.js';
 
 export const DEFAULT_DISCARD_TIMER_SECONDS = 60;
 export const DEFAULT_RESPONSE_TIMER_SECONDS = 3;
@@ -43,7 +44,7 @@ export interface SetupDraft {
   readonly searchQuery: string;
   readonly expandedPresetId: string | null;
   /** Per-opponent difficulty keyed by seat (1=下家, 2=对家, 3=上家). Seat 2 persists across 4->3->4. */
-  readonly seatDifficulties: Readonly<Record<1 | 2 | 3, DifficultyId>>;
+  readonly seatDifficulties: Readonly<Record<OpponentSeat, DifficultyId>>;
 }
 
 export interface ActiveTimers {
@@ -94,34 +95,34 @@ export interface CreateGameStoreOptions {
 export type CallButtonKind = 'chi' | 'pong' | 'kong' | 'win' | 'pass';
 
 export interface GameStore {
-  subscribe(listener: () => void): () => void;
-  getSnapshot(): GameStoreState;
-  initialize(): Promise<void>;
-  openSetup(): void;
-  updateSetupDraft(patch: Partial<SetupDraft>): void;
-  setSeatDifficulty(seat: 1 | 2 | 3, difficulty: DifficultyId): void;
-  cancelSetup(): void;
-  startMatch(seedOverride?: number): Promise<void>;
-  loadFixture(fixtureId: FixtureId | string, seed?: number, presetId?: string): Promise<void>;
-  loadPosition(positionJsonl: string): Promise<void>;
-  openReplayHistory(): Promise<void>;
-  resumeSavedGame(gameId: string): Promise<void>;
-  submitAction(action: Action, stepBotsAfter?: boolean): Promise<void>;
-  triggerCallButton(kind: CallButtonKind): Promise<void>;
-  toggleExchangeTile(handle: number): void;
-  confirmExchange(): Promise<void>;
-  chooseMissingSuit(suit: Suit): Promise<void>;
-  rearrange(request: RearrangeRequest): Promise<void>;
-  undo(steps?: number): Promise<void>;
-  toggleGodView(): Promise<void>;
-  closeGodView(): void;
-  advanceClock(deltaMs: number): Promise<void>;
-  skipAnimation(): void;
-  updatePreferences(patch: Partial<UserPreferences>): void;
-  openModal(modal: ActiveModal): void;
-  closeModal(): void;
-  setOffline(offline: boolean): void;
-  setBackgroundPaused(paused: boolean): void;
-  recordGestureDiagnostics(diagnostics: GestureDiagnosticsSnapshot): void;
-  returnHome(): void;
+  readonly subscribe: (listener: () => void) => () => void;
+  readonly getSnapshot: () => GameStoreState;
+  readonly initialize: () => Promise<void>;
+  readonly openSetup: () => void;
+  readonly updateSetupDraft: (patch: Partial<SetupDraft>) => void;
+  readonly setSeatDifficulty: (seat: OpponentSeat, difficulty: DifficultyId) => void;
+  readonly cancelSetup: () => void;
+  readonly startMatch: (seedOverride?: number) => Promise<void>;
+  readonly loadFixture: (fixtureId: string, seed?: number, presetId?: string) => Promise<void>;
+  readonly loadPosition: (positionJsonl: string) => Promise<void>;
+  readonly openReplayHistory: () => Promise<void>;
+  readonly resumeSavedGame: (gameId: string) => Promise<void>;
+  readonly submitAction: (action: Action, stepBotsAfter?: boolean) => Promise<void>;
+  readonly triggerCallButton: (kind: CallButtonKind) => Promise<void>;
+  readonly toggleExchangeTile: (handle: number) => void;
+  readonly confirmExchange: () => Promise<void>;
+  readonly chooseMissingSuit: (suit: Suit) => Promise<void>;
+  readonly rearrange: (request: RearrangeRequest) => Promise<void>;
+  readonly undo: (steps?: number) => Promise<void>;
+  readonly toggleGodView: () => Promise<void>;
+  readonly closeGodView: () => void;
+  readonly advanceClock: (deltaMs: number) => Promise<void>;
+  readonly skipAnimation: () => void;
+  readonly updatePreferences: (patch: Partial<UserPreferences>) => void;
+  readonly openModal: (modal: ActiveModal) => void;
+  readonly closeModal: () => void;
+  readonly setOffline: (offline: boolean) => void;
+  readonly setBackgroundPaused: (paused: boolean) => void;
+  readonly recordGestureDiagnostics: (diagnostics: GestureDiagnosticsSnapshot) => void;
+  readonly returnHome: () => void;
 }

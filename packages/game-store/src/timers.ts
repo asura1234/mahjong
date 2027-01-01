@@ -1,5 +1,6 @@
 import type { SeatProjectionResponse, UserPreferences } from '@mahjong/ui-contract';
 
+import { MS_PER_SECOND } from './constants.js';
 import {
   MAX_RESPONSE_TIMER_SECONDS,
   MIN_RESPONSE_TIMER_SECONDS,
@@ -48,7 +49,7 @@ export function syncTimersForProjection(
   }
   if (projection.phase === 'discard') {
     const discardMs =
-      preferences.discardTimerSeconds > 0 ? preferences.discardTimerSeconds * 1000 : null;
+      preferences.discardTimerSeconds > 0 ? preferences.discardTimerSeconds * MS_PER_SECOND : null;
     return {
       keyId,
       discardRemainingMs: discardMs,
@@ -57,7 +58,7 @@ export function syncTimersForProjection(
     };
   }
   if (projection.phase === 'response' || projection.phase === 'rob_kong') {
-    const responseMs = clampResponseTimerSeconds(preferences.responseTimerSeconds) * 1000;
+    const responseMs = clampResponseTimerSeconds(preferences.responseTimerSeconds) * MS_PER_SECOND;
     return {
       keyId,
       discardRemainingMs: null,

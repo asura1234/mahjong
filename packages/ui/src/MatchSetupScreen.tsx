@@ -1,6 +1,14 @@
 import type { DifficultyId, PresetCatalogEntry } from '@mahjong/ui-contract';
 import { useTranslation } from 'react-i18next';
 
+import {
+  OPPONENT_SEATS_3,
+  OPPONENT_SEATS_4,
+  SEAT_COUNT_3,
+  SEAT_COUNT_4,
+  type OpponentSeat,
+} from './constants.js';
+
 const DIFFICULTIES: readonly DifficultyId[] = [
   'beginner',
   'zhuji',
@@ -14,12 +22,12 @@ export interface MatchSetupScreenProps {
   readonly selectedPresetId: string;
   readonly searchQuery: string;
   readonly expandedPresetId: string | null;
-  readonly seatDifficulties: Readonly<Record<1 | 2 | 3, DifficultyId>>;
+  readonly seatDifficulties: Readonly<Record<OpponentSeat, DifficultyId>>;
   readonly loading: boolean;
   readonly onSelectPreset: (presetId: string) => void;
   readonly onSearchChange: (query: string) => void;
   readonly onToggleExpand: (presetId: string) => void;
-  readonly onSetDifficulty: (seat: 1 | 2 | 3, difficulty: DifficultyId) => void;
+  readonly onSetDifficulty: (seat: OpponentSeat, difficulty: DifficultyId) => void;
   readonly onBack: () => void;
   readonly onStart: () => void;
 }
@@ -51,11 +59,11 @@ function PresetCardItem({
           className="mj-preset-select"
           data-testid={`preset-card-${preset.id}`}
           aria-pressed={isSelected}
-          onClick={() => onSelect(preset.id)}
+          onClick={() => { onSelect(preset.id); }}
         >
           <strong>{preset.name}</strong>
           <span className="mj-preset-meta">
-            {preset.seat_count === 3 ? t('setup.seatCount3') : t('setup.seatCount4')} ·{' '}
+            {preset.seat_count === SEAT_COUNT_3 ? t('setup.seatCount3') : t('setup.seatCount4')} ·{' '}
             {t('setup.tilesCount', { count: preset.rules_summary.total_tiles })}
           </span>
         </button>
@@ -64,7 +72,7 @@ function PresetCardItem({
           className="mj-preset-expand"
           data-testid={`preset-expand-${preset.id}`}
           aria-expanded={isExpanded}
-          onClick={() => onToggleExpand(preset.id)}
+          onClick={() => { onToggleExpand(preset.id); }}
         >
           {isExpanded ? '▲' : '▼'}
         </button>
@@ -97,9 +105,9 @@ function PresetCardItem({
 }
 
 interface OpponentCardProps {
-  readonly seat: 1 | 2 | 3;
+  readonly seat: OpponentSeat;
   readonly activeDifficulty: DifficultyId;
-  readonly onSetDifficulty: (seat: 1 | 2 | 3, difficulty: DifficultyId) => void;
+  readonly onSetDifficulty: (seat: OpponentSeat, difficulty: DifficultyId) => void;
 }
 
 function OpponentCardItem({ seat, activeDifficulty, onSetDifficulty }: OpponentCardProps) {
@@ -127,7 +135,7 @@ function OpponentCardItem({ seat, activeDifficulty, onSetDifficulty }: OpponentC
               disabled={!isTrained}
               aria-disabled={!isTrained}
               data-testid={`seat-${String(seat)}-diff-${diff}`}
-              onClick={() => onSetDifficulty(seat, diff)}
+              onClick={() => { onSetDifficulty(seat, diff); }}
             >
               {t(`setup.difficulty.${diff}`)}
             </button>
@@ -165,8 +173,8 @@ export function MatchSetupScreen({
         );
 
   const selectedPreset = presets.find((p) => p.id === selectedPresetId) ?? presets[0] ?? null;
-  const seatCount = selectedPreset?.seat_count ?? 4;
-  const opponentSeats: readonly (1 | 2 | 3)[] = seatCount === 3 ? [1, 3] : [1, 2, 3];
+  const seatCount = selectedPreset?.seat_count ?? SEAT_COUNT_4;
+  const opponentSeats = seatCount === SEAT_COUNT_3 ? OPPONENT_SEATS_3 : OPPONENT_SEATS_4;
 
   return (
     <main className="mj-setup" data-screen="setup">
@@ -192,7 +200,7 @@ export function MatchSetupScreen({
               data-testid="preset-search-input"
               placeholder={t('setup.searchPlaceholder')}
               value={searchQuery}
-              onChange={(event) => onSearchChange(event.target.value)}
+              onChange={(event) => { onSearchChange(event.target.value); }}
             />
           </div>
           <div className="mj-preset-list" data-testid="preset-list">

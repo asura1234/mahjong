@@ -1,3 +1,5 @@
+import './styles.css';
+
 export { HomeScreen, type HomeScreenProps } from './HomeScreen.js';
 export { MatchSetupScreen, type MatchSetupScreenProps } from './MatchSetupScreen.js';
 export {

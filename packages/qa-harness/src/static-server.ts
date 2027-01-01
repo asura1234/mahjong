@@ -21,7 +21,8 @@ export interface StaticWebServer {
 }
 
 function resolveFilePath(rootDir: string, urlPath: string): string | null {
-  const cleanPath = decodeURIComponent(urlPath.split('?')[0] ?? '/');
+  const qIdx = urlPath.indexOf('?');
+  const cleanPath = decodeURIComponent(qIdx === -1 ? urlPath : urlPath.slice(0, qIdx));
   const rel = cleanPath === '/' ? 'index.html' : cleanPath.replace(/^\/+/, '');
   const candidate = path.resolve(rootDir, rel);
   const resolvedRoot = path.resolve(rootDir);
@@ -31,8 +32,7 @@ function resolveFilePath(rootDir: string, urlPath: string): string | null {
   if (fs.existsSync(candidate) && fs.statSync(candidate).isFile()) {
     return candidate;
   }
-  const fallback = path.join(resolvedRoot, 'index.html');
-  return fs.existsSync(fallback) ? fallback : null;
+  return path.join(resolvedRoot, 'index.html');
 }
 
 export function startStaticWebServer(distDir: string, port: number): Promise<StaticWebServer> {
@@ -60,13 +60,14 @@ export function startStaticWebServer(distDir: string, port: number): Promise<Sta
     server.on('error', reject);
     server.listen(port, '127.0.0.1', () => {
       const addr = server.address();
-      const boundPort = typeof addr === 'object' && addr !== null ? addr.port : port;
+      const boundPort = addr !== null && typeof addr !== 'string' ? addr.port : port;
       resolve({
         port: boundPort,
         url: `http://127.0.0.1:${String(boundPort)}`,
         close: () =>
           new Promise<void>((resClose) => {
-            server.close(() => resClose());
+            server.closeAllConnections();
+            server.close(() => { resClose(); });
           }),
       });
     });

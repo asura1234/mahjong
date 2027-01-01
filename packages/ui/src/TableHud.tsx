@@ -8,6 +8,8 @@ import type {
 } from '@mahjong/ui-contract';
 import { useTranslation } from 'react-i18next';
 
+import { EXCHANGE_REQUIRED_COUNT } from './constants.js';
+
 export type HudCallKind = 'chi' | 'pong' | 'kong' | 'win' | 'pass';
 
 export interface TableHudProps {
@@ -130,7 +132,7 @@ function HudPhaseBanner(props: Pick<
           type="button"
           className="mj-primary-btn"
           data-testid="exchange-confirm-btn"
-          disabled={props.exchangeSelectedCount !== 3}
+          disabled={props.exchangeSelectedCount !== EXCHANGE_REQUIRED_COUNT}
           onClick={props.onConfirmExchange}
         >
           {t('table.exchangeConfirm')}
@@ -149,7 +151,7 @@ function HudPhaseBanner(props: Pick<
               type="button"
               className="mj-primary-btn"
               data-testid={`missing-suit-${suit}`}
-              onClick={() => props.onChooseMissingSuit(suit)}
+              onClick={() => { props.onChooseMissingSuit(suit); }}
             >
               {t(suitLabelKey(suit))}
             </button>
@@ -214,7 +216,7 @@ function HudCallBar(props: {
             className={`mj-call-btn${highlight ? ' available' : ''}`}
             data-testid={`call-btn-${kind}`}
             data-call-kind={kind}
-            onClick={() => props.onCall(kind)}
+            onClick={() => { props.onCall(kind); }}
           >
             {t(`table.actions.${kind}`)}
           </button>

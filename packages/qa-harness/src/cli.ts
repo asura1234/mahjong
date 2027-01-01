@@ -32,12 +32,27 @@ const BOOLEAN_FLAGS = new Set([
   'start',
 ]);
 
+function readInputList(argv: readonly string[], startIndex: number): { readonly vals: string[]; readonly nextIndex: number } {
+  const vals: string[] = [];
+  let idx = startIndex;
+  let peek = argv[idx + 1];
+  while (peek !== undefined && !peek.startsWith('--')) {
+    idx += 1;
+    vals.push(peek);
+    peek = argv[idx + 1];
+  }
+  return { vals, nextIndex: idx };
+}
+
 export function parseCliArgv(argv: readonly string[]): ParsedCliArgs {
   const command = argv[0] ?? 'help';
   const positionals: string[] = [];
   const flags: Record<string, string | boolean | string[]> = {};
   for (let i = 1; i < argv.length; i += 1) {
-    const token = argv[i] ?? '';
+    const token = argv[i];
+    if (token === undefined) {
+      continue;
+    }
     if (!token.startsWith('--')) {
       positionals.push(token);
       continue;
@@ -52,12 +67,9 @@ export function parseCliArgv(argv: readonly string[]): ParsedCliArgs {
     if (BOOLEAN_FLAGS.has(key)) {
       flags[key] = true;
     } else if (key === 'inputs') {
-      const vals: string[] = [];
-      while (i + 1 < argv.length && !(argv[i + 1] ?? '').startsWith('--')) {
-        i += 1;
-        vals.push(argv[i] ?? '');
-      }
+      const { vals, nextIndex } = readInputList(argv, i);
       flags[key] = vals;
+      i = nextIndex;
     } else if (next !== undefined && !next.startsWith('--')) {
       flags[key] = next;
       i += 1;
@@ -171,7 +183,7 @@ function resolveLogFilePath(repoRoot: string, explicitId: string | undefined): s
 function collectReportInputs(parsed: ParsedCliArgs): readonly string[] {
   const raw = parsed.flags['inputs'];
   if (Array.isArray(raw)) {
-    return raw;
+    return raw.filter((item): item is string => typeof item === 'string');
   }
   if (typeof raw === 'string') {
     return raw.split(',');
@@ -204,8 +216,9 @@ const LIFECYCLE_HANDLERS: Readonly<Record<string, LifecycleHandler>> = {
     });
     write(`${JSON.stringify(record, null, 2)}\n`);
   },
-  list: async (repoRoot, _parsed, write) => {
+  list: (repoRoot, _parsed, write) => {
     write(`${JSON.stringify({ sessions: listSessions(repoRoot, true) }, null, 2)}\n`);
+    return Promise.resolve();
   },
   stop: async (repoRoot, parsed, write) => {
     const id = parsed.positionals[0] ?? strFlag(parsed.flags, 'session');
@@ -224,10 +237,11 @@ const LIFECYCLE_HANDLERS: Readonly<Record<string, LifecycleHandler>> = {
       write,
     });
   },
-  report: async (_repoRoot, parsed, write) => {
+  report: (_repoRoot, parsed, write) => {
     const outPath = strFlag(parsed.flags, 'out') ?? 'temp/qa/report.html';
     const summary = generateReportFromFiles(collectReportInputs(parsed), outPath);
     write(`${JSON.stringify(summary, null, 2)}\n`);
+    return Promise.resolve();
   },
   regression: async (repoRoot, parsed, write) => {
     const f = parsed.flags;
@@ -279,6 +293,7 @@ export async function runQaCli(
   write(`${JSON.stringify(result, null, 2)}\n`);
 }
 
+/* v8 ignore start -- CLI entrypoint bootstrap */
 if (import.meta.url === `file://${process.argv[1] ?? ''}`) {
   const repoRoot = process.env['MAHJONG_REPO_ROOT'] ?? process.cwd();
   void runQaCli(process.argv.slice(2), repoRoot).catch((error: unknown) => {
@@ -287,3 +302,4 @@ if (import.meta.url === `file://${process.argv[1] ?? ''}`) {
     process.exit(1);
   });
 }
+/* v8 ignore stop */

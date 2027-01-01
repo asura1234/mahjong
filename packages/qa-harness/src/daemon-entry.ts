@@ -1,23 +1,44 @@
 import { startSessionDaemon, type DaemonLaunchConfig } from './daemon.js';
 
-const encoded = process.argv[2];
-if (encoded === undefined) {
-  process.stderr.write('Missing daemon launch config payload\n');
-  process.exit(2);
+export interface DaemonEntryDeps {
+  readonly startDaemon: typeof startSessionDaemon;
+  readonly exit: (code: number) => void;
+  readonly writeErr: (text: string) => void;
+  readonly onSignal: (sig: 'SIGTERM' | 'SIGINT', fn: () => void) => void;
 }
 
-const config = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')) as DaemonLaunchConfig;
+export async function runDaemonEntry(
+  argv: readonly string[],
+  deps: DaemonEntryDeps,
+): Promise<void> {
+  const encoded = argv[2];
+  if (encoded === undefined) {
+    deps.writeErr('Missing daemon launch config payload\n');
+    deps.exit(2);
+    return;
+  }
 
-void startSessionDaemon(config)
-  .then(({ stop }) => {
-    const onSignal = (): void => {
-      void stop().finally(() => process.exit(0));
+  try {
+    const config = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8')) as DaemonLaunchConfig;
+    const { stop } = await deps.startDaemon(config);
+    const handleSignal = (): void => {
+      void stop().finally(() => { deps.exit(0); });
     };
-    process.on('SIGTERM', onSignal);
-    process.on('SIGINT', onSignal);
-  })
-  .catch((error: unknown) => {
-    const message = error instanceof Error ? error.stack ?? error.message : String(error);
-    process.stderr.write(`${message}\n`);
-    process.exit(1);
+    deps.onSignal('SIGTERM', handleSignal);
+    deps.onSignal('SIGINT', handleSignal);
+  } catch (error: unknown) {
+    deps.writeErr(`${String(error)}\n`);
+    deps.exit(1);
+  }
+}
+
+/* v8 ignore start -- CLI entrypoint bootstrap */
+if (process.argv[1]?.endsWith('daemon.mjs') === true) {
+  void runDaemonEntry(process.argv, {
+    startDaemon: startSessionDaemon,
+    exit: (code) => process.exit(code),
+    writeErr: (text) => { process.stderr.write(text); },
+    onSignal: (sig, fn) => { process.on(sig, fn); },
   });
+}
+/* v8 ignore stop */

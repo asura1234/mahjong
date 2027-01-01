@@ -1,9 +1,6 @@
-import type {
-  DifficultyId,
-  FixtureId,
-  SeatProjectionResponse,
-} from '@mahjong/ui-contract';
+import type { DifficultyId, SeatProjectionResponse } from '@mahjong/ui-contract';
 
+import type { OpponentSeat } from './constants.js';
 import { DEFAULT_PRESET_ID } from './store-helpers.js';
 import type { CreateGameStoreOptions, GameStoreState } from './types.js';
 
@@ -32,12 +29,12 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
         setupDraft: { ...cur.setupDraft, presetId: defaultPreset },
       });
     },
-    openSetup: () => rt.emit({ ...rt.getState(), screen: 'setup', modal: null, lastError: null }),
+    openSetup: () => { rt.emit({ ...rt.getState(), screen: 'setup', modal: null, lastError: null }); },
     updateSetupDraft: (patch: Partial<GameStoreState['setupDraft']>) => {
       const cur = rt.getState();
       rt.emit({ ...cur, setupDraft: { ...cur.setupDraft, ...patch } });
     },
-    setSeatDifficulty: (seat: 1 | 2 | 3, difficulty: DifficultyId) => {
+    setSeatDifficulty: (seat: OpponentSeat, difficulty: DifficultyId) => {
       if (difficulty !== 'beginner') {
         return;
       }
@@ -50,7 +47,7 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
         },
       });
     },
-    cancelSetup: () => rt.emit({ ...rt.getState(), screen: 'home', modal: null, lastError: null }),
+    cancelSetup: () => { rt.emit({ ...rt.getState(), screen: 'home', modal: null, lastError: null }); },
     startMatch: async (seedOverride?: number) => {
       rt.emit({ ...rt.getState(), loading: true, lastError: null });
       const cur = rt.getState();
@@ -70,7 +67,7 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
       rt.applyProjection(projection, false);
       await rt.persistCurrentGame(projection);
     },
-    loadFixture: async (fixtureId: FixtureId | string, seed?: number, presetId?: string) => {
+    loadFixture: async (fixtureId: string, seed?: number, presetId?: string) => {
       rt.emit({ ...rt.getState(), loading: true, modal: null, animation: null, lastError: null });
       const request = {
         fixture_id: fixtureId,

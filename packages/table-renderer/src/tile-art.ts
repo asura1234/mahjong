@@ -1,14 +1,19 @@
 import type { Suit, TileFaceStyle, TileKind } from '@mahjong/ui-contract';
 
 import {
-  drawTiaoFace,
-  drawTongFace,
-  drawWanFace,
+  HONOR_ART,
+  MAX_RENDER_DPR,
   TILE_BLUE,
+  TILE_CANVAS_H,
+  TILE_CANVAS_W,
+  TILE_CENTER_X,
+  TILE_CENTER_Y,
+  TILE_GOLD,
   TILE_GREEN,
   TILE_INK,
   TILE_RED,
-} from './tile-art-suited.js';
+} from './constants.js';
+import { drawTiaoFace, drawTongFace, drawWanFace } from './tile-art-suited.js';
 
 const SUIT_PREFIX: Readonly<Record<Suit, string>> = { Wan: 'w', Tong: 'p', Tiao: 's' };
 const SUIT_CHAR: Readonly<Record<Suit, string>> = { Wan: '万', Tong: '筒', Tiao: '条' };
@@ -56,24 +61,33 @@ function drawHonorOrBonusFace(ctx: CanvasRenderingContext2D, kind: TileKind): vo
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   if ('Wind' in kind) {
-    const char = WIND_CHAR[kind.Wind] ?? '北';
     ctx.font = '900 50px "Kaiti SC", "STKaiti", "Songti SC", serif';
     ctx.fillStyle = TILE_INK;
-    ctx.fillText(char, 36, 50);
+    ctx.fillText(WIND_CHAR[kind.Wind] ?? '北', TILE_CENTER_X, HONOR_ART.windY);
     return;
   }
   if ('Dragon' in kind) {
     if (kind.Dragon === 'White') {
       ctx.strokeStyle = TILE_BLUE;
-      ctx.lineWidth = 4;
-      ctx.strokeRect(14, 16, 44, 64);
-      ctx.lineWidth = 1.5;
-      ctx.strokeRect(19, 21, 34, 54);
+      ctx.lineWidth = HONOR_ART.whiteOuter.lw;
+      ctx.strokeRect(
+        HONOR_ART.whiteOuter.x,
+        HONOR_ART.whiteOuter.y,
+        HONOR_ART.whiteOuter.w,
+        HONOR_ART.whiteOuter.h,
+      );
+      ctx.lineWidth = HONOR_ART.whiteInner.lw;
+      ctx.strokeRect(
+        HONOR_ART.whiteInner.x,
+        HONOR_ART.whiteInner.y,
+        HONOR_ART.whiteInner.w,
+        HONOR_ART.whiteInner.h,
+      );
       return;
     }
     ctx.font = '900 52px "Kaiti SC", "STKaiti", "Songti SC", serif';
     ctx.fillStyle = kind.Dragon === 'Red' ? TILE_RED : TILE_GREEN;
-    ctx.fillText(kind.Dragon === 'Red' ? '中' : '發', 36, 50);
+    ctx.fillText(kind.Dragon === 'Red' ? '中' : '發', TILE_CENTER_X, HONOR_ART.windY);
     return;
   }
   if ('Flower' in kind) {
@@ -83,18 +97,18 @@ function drawHonorOrBonusFace(ctx: CanvasRenderingContext2D, kind: TileKind): vo
         : `花${String(kind.Flower.Extra + 1)}`;
     ctx.font = '700 26px "PingFang SC", sans-serif';
     ctx.fillStyle = TILE_RED;
-    ctx.fillText(label, 36, 48);
+    ctx.fillText(label, TILE_CENTER_X, TILE_CENTER_Y);
     return;
   }
   if ('Animal' in kind) {
     ctx.font = '700 24px "PingFang SC", sans-serif';
     ctx.fillStyle = TILE_GREEN;
-    ctx.fillText(kind.Animal.slice(0, 3), 36, 48);
+    ctx.fillText(kind.Animal.slice(0, HONOR_ART.animalPrefixLen), TILE_CENTER_X, TILE_CENTER_Y);
     return;
   }
   ctx.font = '900 32px "Kaiti SC", serif';
-  ctx.fillStyle = '#996515';
-  ctx.fillText('百搭', 36, 48);
+  ctx.fillStyle = TILE_GOLD;
+  ctx.fillText('百搭', TILE_CENTER_X, TILE_CENTER_Y);
 }
 
 function drawSuitBadge(ctx: CanvasRenderingContext2D, suit: Suit, rank: number, red: boolean): void {
@@ -102,7 +116,7 @@ function drawSuitBadge(ctx: CanvasRenderingContext2D, suit: Suit, rank: number, 
   ctx.textBaseline = 'top';
   ctx.font = '700 13px system-ui, sans-serif';
   ctx.fillStyle = red ? TILE_RED : SUIT_COLOR[suit];
-  ctx.fillText(`${String(rank)}${SUIT_CHAR[suit]}`, 5, 4);
+  ctx.fillText(`${String(rank)}${SUIT_CHAR[suit]}`, HONOR_ART.badgeX, HONOR_ART.badgeY);
 }
 
 function drawNumbersStyle(ctx: CanvasRenderingContext2D, kind: TileKind): void {
@@ -115,9 +129,9 @@ function drawNumbersStyle(ctx: CanvasRenderingContext2D, kind: TileKind): void {
   ctx.textBaseline = 'middle';
   ctx.font = '800 44px system-ui, sans-serif';
   ctx.fillStyle = red === true ? TILE_RED : SUIT_COLOR[suit];
-  ctx.fillText(String(rank), 36, 36);
+  ctx.fillText(String(rank), TILE_CENTER_X, HONOR_ART.numbersRankY);
   ctx.font = '700 26px "PingFang SC", sans-serif';
-  ctx.fillText(SUIT_CHAR[suit], 36, 74);
+  ctx.fillText(SUIT_CHAR[suit], TILE_CENTER_X, HONOR_ART.numbersSuitY);
 }
 
 export function drawTileFaceVector(
@@ -160,15 +174,15 @@ export function createTileArtCache(): TileArtCache {
       if (typeof document === 'undefined') {
         return null;
       }
-      const scale = Math.max(1, Math.min(3, Math.round(dpr * 2) / 2));
+      const scale = Math.max(1, Math.min(MAX_RENDER_DPR, Math.round(dpr * 2) / 2));
       const key = `${tileKindCacheKey(kind)}:${style}:${String(scale)}`;
       const cached = cache.get(key);
       if (cached !== undefined) {
         return cached;
       }
       const canvas = document.createElement('canvas');
-      canvas.width = Math.round(72 * scale);
-      canvas.height = Math.round(96 * scale);
+      canvas.width = Math.round(TILE_CANVAS_W * scale);
+      canvas.height = Math.round(TILE_CANVAS_H * scale);
       const ctx = canvas.getContext('2d');
       if (ctx === null) {
         return null;

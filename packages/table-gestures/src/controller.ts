@@ -220,7 +220,7 @@ export function createTableGestureController(
   const cancelledPointerIds = new Set<number>();
   let committedCount = 0;
   let cancelledCount = 0;
-  let preview: GesturePreviewState = IDLE_PREVIEW;
+  let preview = IDLE_PREVIEW;
 
   const getDiagnostics = (): GestureDiagnosticsSnapshot => ({
     committed_commands_count: committedCount,
@@ -294,8 +294,7 @@ export function createTableGestureController(
     pointerMove: (sample) => {
       if (
         cancelledPointerIds.has(sample.pointerId) ||
-        activeSession === null ||
-        activeSession.pointerId !== sample.pointerId ||
+        activeSession?.pointerId !== sample.pointerId ||
         activeSession.tile === null ||
         layout === null
       ) {
@@ -323,7 +322,7 @@ export function createTableGestureController(
       if (cancelledPointerIds.delete(sample.pointerId)) {
         return;
       }
-      if (activeSession === null || activeSession.pointerId !== sample.pointerId || layout === null) {
+      if (activeSession?.pointerId !== sample.pointerId || layout === null) {
         return;
       }
       const session = activeSession;
@@ -350,11 +349,11 @@ export function createTableGestureController(
       }
     },
     pointerCancel: (pointerId) => {
-      if (activeSession !== null && activeSession.pointerId === pointerId) {
+      if (activeSession?.pointerId === pointerId) {
         cancelActive(false);
       }
     },
-    cancelAll: () => cancelActive(true),
+    cancelAll: () => { cancelActive(true); },
     getPreview: () => preview,
     getDiagnostics,
   };

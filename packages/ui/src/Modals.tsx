@@ -8,6 +8,8 @@ import type {
 } from '@mahjong/ui-contract';
 import { useTranslation } from 'react-i18next';
 
+import { GOD_VIEW_WALL_PREVIEW_LIMIT } from './constants.js';
+
 export interface ReplayModalProps {
   readonly savedGames: readonly SavedGameSummary[];
   readonly onResume: (gameId: string) => void;
@@ -56,7 +58,7 @@ export function ReplayModal({ savedGames, onResume, onClose }: ReplayModalProps)
                     type="button"
                     className="mj-primary-btn"
                     data-testid={`resume-game-${entry.game_id}`}
-                    onClick={() => onResume(entry.game_id)}
+                    onClick={() => { onResume(entry.game_id); }}
                   >
                     {entry.status === 'in_progress'
                       ? t('replay.resumeGame')
@@ -177,7 +179,7 @@ export function DisambiguationModal({
               key={idx}
               type="button"
               className="mj-primary-btn"
-              onClick={() => onSelect(option)}
+              onClick={() => { onSelect(option); }}
             >
               {JSON.stringify(option)}
             </button>
@@ -230,7 +232,7 @@ export function GodViewOverlay({ godView, locale, onExit }: GodViewOverlayProps)
       <div className="mj-god-wall">
         <strong>{t('godView.wallRemaining', { count: godView.wall_remaining.length })}</strong>
         <div className="mj-god-tiles">
-          {godView.wall_remaining.slice(0, 24).map((kind, idx) => (
+          {godView.wall_remaining.slice(0, GOD_VIEW_WALL_PREVIEW_LIMIT).map((kind, idx) => (
             <span key={idx} className="mj-tile-pill">
               {getTileDisplayName(kind, locale)}
             </span>

@@ -10,7 +10,7 @@ import {
   serializeGameJson,
   sortSummariesDesc,
   type GameStoragePort,
-} from '../types.js';
+} from '../index.js';
 
 async function readFileIfExists(filePath: string): Promise<string | null> {
   try {

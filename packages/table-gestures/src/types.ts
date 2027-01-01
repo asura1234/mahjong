@@ -2,7 +2,6 @@ import type {
   GestureDiagnosticsSnapshot,
   GesturePreviewState,
   HitLayoutSnapshot,
-  Point,
   RearrangeOperation,
 } from '@mahjong/ui-contract';
 

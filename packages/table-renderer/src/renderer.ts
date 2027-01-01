@@ -7,9 +7,10 @@ import {
   type TableRenderScene,
 } from '@mahjong/ui-contract';
 
+import { MAX_RENDER_DPR } from './constants.js';
 import { drawTableFrame } from './draw-table.js';
 import { computeTableHitLayout } from './layout.js';
-import { createTileArtCache, type TileArtCache } from './tile-art.js';
+import { createTileArtCache } from './tile-art.js';
 
 export const EMPTY_PREVIEW: GesturePreviewState = {
   selected_handle: null,
@@ -35,12 +36,12 @@ export interface TableCanvasRenderer {
 }
 
 export function createTableCanvasRenderer(canvas: HTMLCanvasElement): TableCanvasRenderer {
-  const tileCache: TileArtCache = createTileArtCache();
+  const tileCache = createTileArtCache();
   let frameSeq = 0;
   let latestLayout: HitLayoutSnapshot | null = null;
 
   const ensureCanvasSize = (dpr: number): CanvasRenderingContext2D | null => {
-    const safeDpr = Math.max(1, Math.min(3, dpr));
+    const safeDpr = Math.max(1, Math.min(MAX_RENDER_DPR, dpr));
     const targetW = Math.round(LOGICAL_STAGE_WIDTH * safeDpr);
     const targetH = Math.round(LOGICAL_STAGE_HEIGHT * safeDpr);
     if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -52,7 +53,7 @@ export function createTableCanvasRenderer(canvas: HTMLCanvasElement): TableCanva
 
   return {
     render: (scene, preview = EMPTY_PREVIEW, canvasBounds, dpr = 1) => {
-      const safeDpr = Math.max(1, Math.min(3, dpr));
+      const safeDpr = Math.max(1, Math.min(MAX_RENDER_DPR, dpr));
       const rect: Rect = canvasBounds ?? {
         x: 0,
         y: 0,

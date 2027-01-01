@@ -62,7 +62,7 @@ export function TableStage({
       return;
     }
     const bounds = readCanvasBounds(canvas);
-    const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
+    const dpr = typeof window !== 'undefined' && window.devicePixelRatio > 0 ? window.devicePixelRatio : 1;
     const layout = renderer.render(sceneRef.current, previewRef.current, bounds, dpr);
     gesturesRef.current?.setLayout(layout);
     onLayoutPublished(layout);

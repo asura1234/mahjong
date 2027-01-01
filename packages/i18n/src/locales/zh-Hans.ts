@@ -157,5 +157,3 @@ export const zhHans = {
     handLabel: '手牌',
   },
 } as const;
-
-export type TranslationDictionary = typeof zhHans;
