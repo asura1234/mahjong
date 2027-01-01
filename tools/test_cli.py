@@ -226,7 +226,6 @@ def item_end(tokens, pairs, i, limit, *, type_fields=False, in_match=False):
     # These bindings end at a semicolon even with a block or closure initializer.
     const_block = head == "const" and i + 1 < limit and tokens[i + 1] == "{"
     binding = head in ("let", "static", "const") and not const_block
-    block = const_block or head in ("if", "while", "for", "match", "loop", "{")
     parameters = head == "|"
     if parameters:
         i += 1
@@ -248,16 +247,13 @@ def item_end(tokens, pairs, i, limit, *, type_fields=False, in_match=False):
         if token == ">" and angles:
             angles -= 1
         if i in pairs:
-            opening = i
             i = pairs[i]
             if token == "{" and not (binding or angles):
                 following = tokens[i + 1] if i + 1 < limit else None
-                # Only a match pattern can have a guard. A braced macro can
-                # end a statement without a semicolon before the next if.
-                guard = (following == "if" and not (block or declaration)
-                         and tokens[opening - 1] != "!")
-                if (following in ("=", ".") or (head == "if" and following == "else")
-                        or (in_match and (following == "=>" or guard))):
+                # Follow else even inside a field initializer. Outside a match
+                # pattern, an if after a braced macro starts a new statement.
+                if (following in ("else", "=", ".")
+                        or (in_match and following in ("=>", "if", "|"))):
                     i += 1
                     continue
                 return i + 1 if following in (";", ",") else i

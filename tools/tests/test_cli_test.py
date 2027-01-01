@@ -211,6 +211,38 @@ fn after() {}
 """)
         self.assertEqual(cli.inline_test_lines(path), set(range(2, 10)))
 
+    def test_conditional_test_field_excludes_all_branches(self):
+        path = self.source(self.old, """fn hand(n: u8) -> Hand {
+    Hand {
+        #[cfg(test)]
+        note: if n == 2 {
+            "double"
+        } else if n == 1 {
+            "single"
+        } else {
+            "other"
+        },
+        score: n,
+    }
+}
+""")
+        self.assertEqual(cli.inline_test_lines(path), set(range(3, 11)))
+
+    def test_braced_patterns_exclude_the_entire_test_arm(self):
+        for pattern in ("bonus! {} if doubles", "Event::Bonus {} | Event::Win {}"):
+            with self.subTest(pattern=pattern):
+                path = self.source(self.old, f"""fn score(event: Event, doubles: bool) -> u8 {{
+    match event {{
+        #[cfg(test)]
+        {pattern} => {{
+            8
+        }}
+        _ => 1,
+    }}
+}}
+""")
+                self.assertEqual(cli.inline_test_lines(path), {3, 4, 5, 6})
+
     def test_braced_test_statement_keeps_production_if_inside_arm(self):
         for statement in ("assert! { !doubles }", "const { check() }"):
             with self.subTest(statement=statement):
