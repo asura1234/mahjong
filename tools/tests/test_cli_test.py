@@ -180,6 +180,140 @@ fn after() {}
 """)
         self.assertEqual(cli.inline_test_lines(path), {2, 3, 5, 6})
 
+    def test_cfg_conditional_stops_before_production_if(self):
+        for condition in ("n < 3", "let Some(n) = value"):
+            with self.subTest(condition=condition):
+                path = self.source(self.old, f"""fn check(value: Option<u8>, n: u8) {{
+    #[cfg(test)]
+    if {condition} {{
+        assert_ne!(n, 0);
+    }}
+    if n == 4 {{
+        return;
+    }}
+    score(n);
+}}
+""")
+                self.assertEqual(cli.inline_test_lines(path), {2, 3, 4, 5})
+
+    def test_cfg_conditional_includes_all_else_branches(self):
+        path = self.source(self.old, """fn check(n: u8) {
+    #[cfg(test)]
+    if n == 0 {
+        zero();
+    } else if n < 3 {
+        small();
+    } else {
+        large();
+    };
+    score(n);
+}
+""")
+        self.assertEqual(cli.inline_test_lines(path), set(range(2, 10)))
+
+    def test_attributed_expression_boundaries(self):
+        for statement in (
+            "while n < 3 { break; }", "for x in 0..n { check(x); }", "loop { break; }",
+            "match n < 3 { true => small(), false => large() }", "{ check(n); }",
+            "'label: { break 'label; }", "unsafe { check(n); }", "async move { check(n); };",
+            "let smaller = a < b;", "assert!(a < b);", "check::<Foo, Bar>(n);",
+            "let check = |a, b| a < b;", "a < b;", "if let Foo { n } = value { check(n); }",
+            "if let Some(x) = value { check(x); } else { empty(); }",
+        ):
+            with self.subTest(statement=statement):
+                path = self.source(self.old, f"fn f() {{\n#[cfg(test)]\n{statement}\nscore(n);\n}}")
+                self.assertEqual(cli.inline_test_lines(path), {2, 3})
+
+    def test_attributed_match_arms_stop_before_production_arm(self):
+        path = self.source(self.old, """fn check(n: Event) {
+    match n {
+        #[cfg(test)]
+        Event::Value(x) if x < 3 => {
+            small();
+        }
+        Event::Value(3) => score(n),
+        #[cfg(test)]
+        Event::Value(4) => if ready() { start() } else { wait() },
+        #[cfg(test)]
+        Event::Bonus { x } if x < 6 => small(),
+        _ => score(n),
+    }
+}
+""")
+        self.assertEqual(cli.inline_test_lines(path), {3, 4, 5, 6, 8, 9, 10, 11})
+
+    def test_closure_arm_includes_body_after_parameter_comma(self):
+        path = self.source(self.old, """fn choose(n: u8) -> fn(u8, u8) -> bool {
+    match n {
+        #[cfg(test)]
+        0 => |a,
+              b| a < b,
+        _ => |a, b| a == b,
+    }
+}
+""")
+        self.assertEqual(cli.inline_test_lines(path), {3, 4, 5})
+
+    def test_generic_declarations_and_comparisons_in_fields(self):
+        path = self.source(self.old, """struct Flags {
+    #[cfg(test)]
+    value: Result<u8,
+                  u16>,
+    other: bool,
+}
+#[cfg(test)]
+pub(crate) unsafe fn call<A, B>(_: A, _: B)
+where A: Copy, B: Copy,
+{}
+fn flags(a: u8, b: u8) -> Flags {
+    Flags {
+        #[cfg(test)]
+        value: if a < b { Ok(a) } else { Err(0) },
+        other: a > b,
+    }
+}
+""")
+        self.assertEqual(cli.inline_test_lines(path), {2, 3, 4, 7, 8, 9, 10, 13, 14})
+
+    def test_shared_library_module_counts_despite_binary_test_import(self):
+        lib = self.source("crates/a/src/lib.rs", "pub mod scoring;\npub fn seats() -> u8 {\n4\n}\n")
+        self.source("crates/a/src/main.rs", "#[cfg(test)]\nmod scoring;\nfn main() {}\n")
+        scoring = self.source("crates/a/src/scoring.rs", "pub fn bonus() -> u8 {\n5\n}\n")
+        export = {"data": [{"files": [{"filename": str(lib)}, {"filename": str(scoring)}]}]}
+        hits = {lib: {2: True, 3: True, 4: True}, scoring: {1: False, 2: False, 3: False}}
+        summary = cli.production_summary(self.root, export, hits, cli.coverage_policy())
+        self.assertEqual(summary["total"], {"covered": 3, "count": 6, "percent": 50})
+
+    def test_fixture_tree_keeps_production_descendants(self):
+        src = "crates/a/src/"
+        lib = self.source(src + "lib.rs", "mod scoring;\n#[cfg(test)]\nmod fixtures;\n")
+        self.source(src + "fixtures.rs", '#[path = "scoring/shared.rs"]\nmod shared;\nmod helper;')
+        self.source(src + "fixtures/helper.rs", "fn helper() {}")
+        scoring = self.source(src + "scoring.rs", "mod shared;")
+        shared = self.source(src + "scoring/shared.rs", "fn score() {}")
+        self.assertEqual(set(cli.coverage_sources(self.root, cli.coverage_policy())),
+                         {lib, scoring, shared})
+
+    def test_inner_test_file_cannot_be_a_production_root(self):
+        src = "crates/a/src/"
+        self.source(src + "lib.rs", "#![cfg(all(test, unix))]\nmod helper;")
+        self.source(src + "helper.rs", "fn fixture() {}")
+        standalone = self.source(src + "other.rs", "fn other() {}")
+        self.assertEqual(set(cli.coverage_sources(self.root, cli.coverage_policy())), {standalone})
+
+    def test_binary_entry_points_remain_roots_when_imported_by_tests(self):
+        src = "crates/a/src/"
+        lib = self.source(src + "lib.rs", """#[cfg(test)]
+#[path = "bin/one.rs"]
+mod one;
+#[cfg(test)]
+#[path = "bin/two/main.rs"]
+mod two;
+""")
+        one = self.source(src + "bin/one.rs", "fn main() {}")
+        two = self.source(src + "bin/two/main.rs", "fn main() {}")
+        self.assertEqual(set(cli.coverage_sources(self.root, cli.coverage_policy())), {lib, one, two})
+
     def test_external_module_tree_with_inline_scope_and_path_override(self):
         self.source("crates/a/src/lib.rs", "mod outer;\n")
         self.source("crates/a/src/outer.rs", """mod inner {
