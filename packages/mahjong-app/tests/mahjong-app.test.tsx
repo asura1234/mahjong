@@ -465,4 +465,95 @@ describe('mahjong-app composition facade and read-only QA bridge', () => {
 
     await h.cleanup();
   });
+
+  it('handles unified Escape across modals, god-view, animations, active drags, and manual draw plus no-limit ∞ dial', async () => {
+    const h = createHarness();
+    await act(async () => {
+      h.root.render(<MahjongApp host={h.host} disableLiveTicker={true} />);
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    const qa = window.__MAHJONG_QA__;
+    if (qa === undefined) {
+      throw new Error('Expected QA bridge');
+    }
+
+    await act(async () => {
+      await qa.loadFixture('manual-sorting');
+    });
+    act(() => {
+      clickTestId(h.container, 'hud-settings-btn');
+    });
+    const discardSel = h.container.querySelector<HTMLSelectElement>('[data-testid="setting-discard-timer"]');
+    if (discardSel !== null) {
+      act(() => {
+        discardSel.value = '0';
+        discardSel.dispatchEvent(new Event('change', { bubbles: true }));
+      });
+    }
+    expect(qa.inspect({ includeText: true }).visible_text).toContain('∞');
+
+    // Escape closes settings modal
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(qa.inspect().modal_kind).toBeNull();
+
+    // Escape closes god view
+    await act(async () => {
+      clickTestId(h.container, 'hud-god-view-btn');
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(qa.inspect().god_view_open).toBe(true);
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(qa.inspect().god_view_open).toBe(false);
+
+    // Escape cancels active pointer drag on canvas
+    const dragCanvas = h.container.querySelector<HTMLCanvasElement>('[data-testid="mahjong-table-canvas"]');
+    const dragTile = qa.inspect().layout?.hand_rows[0]?.[0];
+    if (dragCanvas !== null && dragTile !== undefined) {
+      const cx = dragTile.viewport_bbox.x + dragTile.viewport_bbox.width / 2;
+      const cy = dragTile.viewport_bbox.y + dragTile.viewport_bbox.height / 2;
+      act(() => {
+        dragCanvas.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: cx, clientY: cy, buttons: 1 }));
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+      });
+      expect(qa.inspect().gesture_diagnostics.cancelled_gestures_count).toBeGreaterThanOrEqual(1);
+    }
+
+    // Escape skips opening dice animation
+    act(() => {
+      clickTestId(h.container, 'hud-home-btn');
+    });
+    act(() => {
+      clickTestId(h.container, 'home-start-match-btn');
+    });
+    await act(async () => {
+      clickTestId(h.container, 'setup-start-btn');
+      await new Promise((r) => setTimeout(r, 20));
+    });
+    act(() => {
+      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    });
+    expect(h.container.querySelector('[data-testid="skip-animation-btn"]')).toBeNull();
+
+    // Escape completes manual draw phase once without discard click-through
+    await act(async () => {
+      await qa.loadFixture('undo-and-branching');
+    });
+    await act(async () => {
+      clickTestId(h.container, 'hud-undo-btn');
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    if (qa.inspect().phase === 'draw') {
+      await act(async () => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+        await new Promise((r) => setTimeout(r, 25));
+      });
+      expect(qa.inspect().phase).toBe('discard');
+    }
+
+    await h.cleanup();
+  });
 });

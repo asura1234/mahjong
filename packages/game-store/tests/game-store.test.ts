@@ -148,7 +148,8 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
       cancelled_gestures_count: 1,
       active_pointer_owners: [],
     });
-    expect(store.getSnapshot().gestureDiagnostics.committed_commands_count).toBe(2);
+    expect(store.getSnapshot().gestureDiagnostics.committed_commands_count).toBe(1);
+    expect(store.getSnapshot().gestureDiagnostics.rejected_commands_count).toBe(1);
 
     await store.loadFixture('sichuan-multi-win-settlement');
     await store.triggerCallButton('win');
@@ -323,6 +324,96 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
     noDecStore.openModal({ kind: 'chooseChi', options: [] });
     await noDecStore.submitAction({ Discard: 1 }, false);
     expect(noDecStore.getSnapshot().modal).toBeNull();
+
+    await engine.dispose();
+  });
+
+  it('covers D6 unsorted exchange, D8 violation notices, D9 error parsing, and D12 mid-turn timer updates', async () => {
+    const { store, engine } = createTestStore();
+    await store.initialize();
+    await store.loadFixture('sichuan-opening-setup', 1003);
+    const exHand = store.getSnapshot().projection?.seat_view.hand ?? [];
+    const three = pickThreeSameSuitHandles(exHand).slice(0, 3);
+    // Select in reverse/unsorted order -> store sorts ascending before submitting!
+    for (const h of [...three].reverse()) {
+      store.toggleExchangeTile(h);
+    }
+    await store.confirmExchange();
+    expect(store.getSnapshot().projection?.phase).toBe('missing_suit');
+
+    // D8: illegal pong in response-window-no-legal-call emits structured violation notice.
+    await store.loadFixture('response-window-no-legal-call');
+    await store.triggerCallButton('pong');
+    expect(store.getSnapshot().notice?.kind).toBe('violation');
+    expect(store.getSnapshot().notice?.code).toBe('wrong_pong');
+
+    // D12: mid-turn discardTimerSeconds=0 disables active countdown immediately; reload resets timer.
+    await store.loadFixture('own-turn-violations');
+    expect(store.getSnapshot().timers.discardRemainingMs).toBe(60_000);
+    store.updatePreferences({ discardTimerSeconds: 0 });
+    expect(store.getSnapshot().timers.discardRemainingMs).toBeNull();
+    await store.advanceClock(120_000);
+    expect(store.getSnapshot().timers.discardExpiredFired).toBe(false);
+    store.updatePreferences({ discardTimerSeconds: 15 });
+    expect(store.getSnapshot().timers.discardRemainingMs).toBe(15_000);
+    await store.loadFixture('own-turn-violations');
+    expect(store.getSnapshot().timers.discardRemainingMs).toBe(15_000);
+
+    // D8: discard timeout (漏打) emits missed_discard violation notice.
+    await store.advanceClock(20_000);
+    expect(store.getSnapshot().notice?.kind).toBe('violation');
+    expect(store.getSnapshot().notice?.code).toBe('missed_discard');
+    await engine.dispose();
+  });
+
+  it('covers D9 error parsing, mid-turn response timer update, and explicit rearrange revision', async () => {
+    const { store, engine } = createTestStore();
+    await store.initialize();
+    await store.loadFixture('manual-sorting');
+
+    const errorCases = [
+      'RestrictedBy(RuleId("ding_que"))',
+      'ding_que',
+      'missed_win',
+      'stale_decision',
+      'WrongPhase',
+      'nothing_to_undo',
+      'no_pending_decision',
+      'invalid_argument',
+      'unknown failure',
+    ];
+    for (const msg of errorCases) {
+      const errStore = createGameStore({
+        engine: {
+          ...engine,
+          submitAction: () => Promise.reject(new Error(msg)),
+        },
+        storage: createMemoryGameStorage(),
+        clock: { nowMs: () => 0, nowIso: () => '2027-01-01T00:00:00.000Z' },
+        idGen: { nextId: (p) => `${p}-err` },
+        logger: createNoopLogger(),
+      });
+      await errStore.submitAction({ Discard: 1 }, false, true);
+      expect(errStore.getSnapshot().notice?.kind).toBe('error');
+    }
+
+    // D12: responseTimerSeconds mid-turn update during response phase + non-timer preference update.
+    await store.loadFixture('response-window-legal-peng');
+    store.updatePreferences({ responseTimerSeconds: 10 });
+    expect(store.getSnapshot().timers.responseRemainingMs).toBe(10_000);
+    store.updatePreferences({ feltColor: '#1b4f5c' });
+    expect(store.getSnapshot().preferences.feltColor).toBe('#1b4f5c');
+
+    // Explicit expected_revision rearrange branch.
+    await store.loadFixture('manual-sorting');
+    const rev = store.getSnapshot().projection?.layout_revision ?? 0;
+    const tile = store.getSnapshot().projection?.seat_view.layout.rows[0]?.[0];
+    if (tile !== undefined) {
+      await store.rearrange({
+        operation: { kind: 'move_to_upper_row', tile },
+        expected_revision: rev,
+      });
+    }
 
     await engine.dispose();
   });

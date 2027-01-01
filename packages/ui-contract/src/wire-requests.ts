@@ -120,6 +120,7 @@ export interface SeatProjectionResponse {
   readonly pending_bot_seats: readonly number[];
   readonly status: GameStatus;
   readonly result: GameResult | null;
+  readonly settlement?: Settlement | null;
   readonly seat_controllers: readonly (readonly [number, Controller])[];
 }
 
@@ -141,9 +142,8 @@ export interface GodViewResponse {
   readonly branch: number;
   readonly phase: SessionPhase;
   readonly practice_god_view_used: boolean;
-  readonly remaining: number;
+  readonly remaining_wall_count: number;
   readonly dice_rolls: readonly DiceRoll[];
-  readonly wall_remaining: readonly TileKind[];
   readonly seats: readonly GodSeatState[];
   readonly pending_offer: OfferedTile | null;
 }

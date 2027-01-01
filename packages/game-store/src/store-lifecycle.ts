@@ -1,7 +1,8 @@
-import type { DifficultyId, SeatProjectionResponse } from '@mahjong/ui-contract';
+import type { DifficultyId, SeatProjectionResponse, TableNotice } from '@mahjong/ui-contract';
 
 import type { OpponentSeat } from './constants.js';
 import { DEFAULT_PRESET_ID } from './store-helpers.js';
+import { createEmptyTimers } from './timers.js';
 import type { CreateGameStoreOptions, GameStoreState } from './types.js';
 
 export interface StoreRuntime {
@@ -9,8 +10,27 @@ export interface StoreRuntime {
   getState(): GameStoreState;
   emit(next: GameStoreState): void;
   persistCurrentGame(projection: SeatProjectionResponse): Promise<void>;
-  applyProjection(projection: SeatProjectionResponse, keepGodView: boolean): void;
+  applyProjection(
+    projection: SeatProjectionResponse,
+    keepGodView: boolean,
+    notice?: TableNotice | null,
+  ): void;
+  recordEngineRejection(fromGesture: boolean): void;
+  getRejectedGestureCount(): number;
   nextSeed(override?: number): number;
+}
+
+function resetLoadingState(cur: GameStoreState): GameStoreState {
+  return {
+    ...cur,
+    loading: true,
+    modal: null,
+    animation: null,
+    lastError: null,
+    notice: null,
+    toastMessage: null,
+    timers: createEmptyTimers(),
+  };
 }
 
 export function buildLifecycleMethods(rt: StoreRuntime) {
@@ -29,7 +49,18 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
         setupDraft: { ...cur.setupDraft, presetId: defaultPreset },
       });
     },
-    openSetup: () => { rt.emit({ ...rt.getState(), screen: 'setup', modal: null, lastError: null }); },
+    openSetup: () => {
+      const cur = rt.getState();
+      rt.emit({
+        ...cur,
+        screen: 'setup',
+        modal: null,
+        lastError: null,
+        notice: null,
+        toastMessage: null,
+        setupDraft: { ...cur.setupDraft, searchQuery: '' },
+      });
+    },
     updateSetupDraft: (patch: Partial<GameStoreState['setupDraft']>) => {
       const cur = rt.getState();
       rt.emit({ ...cur, setupDraft: { ...cur.setupDraft, ...patch } });
@@ -47,9 +78,20 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
         },
       });
     },
-    cancelSetup: () => { rt.emit({ ...rt.getState(), screen: 'home', modal: null, lastError: null }); },
+    cancelSetup: () => {
+      const cur = rt.getState();
+      rt.emit({
+        ...cur,
+        screen: 'home',
+        modal: null,
+        lastError: null,
+        notice: null,
+        toastMessage: null,
+        setupDraft: { ...cur.setupDraft, searchQuery: '' },
+      });
+    },
     startMatch: async (seedOverride?: number) => {
-      rt.emit({ ...rt.getState(), loading: true, lastError: null });
+      rt.emit(resetLoadingState(rt.getState()));
       const cur = rt.getState();
       const projection = await engine.newGame({
         preset_id: cur.setupDraft.presetId,
@@ -64,29 +106,28 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
         ? { kind: 'dice' as const, progress: 0, label: 'dice' }
         : null;
       rt.emit({ ...rt.getState(), animation: openingAnim, exchangeSelected: [], modal: null });
-      rt.applyProjection(projection, false);
+      rt.applyProjection(projection, false, null);
       await rt.persistCurrentGame(projection);
     },
     loadFixture: async (fixtureId: string, seed?: number, presetId?: string) => {
-      rt.emit({ ...rt.getState(), loading: true, modal: null, animation: null, lastError: null });
-      const request = {
+      rt.emit(resetLoadingState(rt.getState()));
+      const projection = await engine.loadFixture({
         fixture_id: fixtureId,
         ...(seed !== undefined ? { seed } : {}),
         ...(presetId !== undefined ? { preset_id: presetId } : {}),
-      };
-      const projection = await engine.loadFixture(request);
-      rt.emit({ ...rt.getState(), exchangeSelected: [] });
-      rt.applyProjection(projection, false);
+      });
+      rt.emit({ ...rt.getState(), exchangeSelected: [], timers: createEmptyTimers() });
+      rt.applyProjection(projection, false, null);
     },
     loadPosition: async (positionJsonl: string) => {
-      rt.emit({ ...rt.getState(), loading: true, modal: null, animation: null, lastError: null });
+      rt.emit(resetLoadingState(rt.getState()));
       const projection = await engine.loadPosition({
         position_jsonl: positionJsonl,
         human_seat: 0,
         bot_profile: 'beginner_tree_search',
       });
-      rt.emit({ ...rt.getState(), exchangeSelected: [] });
-      rt.applyProjection(projection, false);
+      rt.emit({ ...rt.getState(), exchangeSelected: [], timers: createEmptyTimers() });
+      rt.applyProjection(projection, false, null);
     },
     openReplayHistory: async () => {
       const savedGames = await storage.listGames();
@@ -95,10 +136,14 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
     resumeSavedGame: async (gameId: string) => {
       const stored = await storage.loadGame(gameId);
       if (stored === null) {
-        rt.emit({ ...rt.getState(), lastError: `Saved game not found: ${gameId}` });
+        rt.emit({
+          ...rt.getState(),
+          lastError: `Saved game not found: ${gameId}`,
+          notice: { kind: 'error', code: 'saved_game_not_found' },
+        });
         return;
       }
-      rt.emit({ ...rt.getState(), loading: true, modal: null });
+      rt.emit(resetLoadingState(rt.getState()));
       const projection = await engine.loadReplay({
         meta: stored.meta,
         events_jsonl: stored.events_jsonl,
@@ -106,7 +151,7 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
         bot_profile: 'beginner_tree_search',
         practice_god_view_used: stored.summary.practice_god_view_used,
       });
-      rt.applyProjection(projection, false);
+      rt.applyProjection(projection, false, null);
     },
   };
 }

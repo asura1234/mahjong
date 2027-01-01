@@ -10,6 +10,7 @@ import type {
 export interface CreateQaBridgeOptions {
   readonly store: GameStore;
   readonly getLatestLayout: () => HitLayoutSnapshot | null;
+  readonly getLocalizedNotice?: () => string | null;
   readonly getLogs: () => readonly LogRecord[];
   readonly collectDomText?: () => readonly string[];
 }
@@ -43,7 +44,11 @@ function extractProjectionSummary(proj: GameStoreState['projection']) {
   };
 }
 
-function buildInspectBase(state: GameStoreState, layout: HitLayoutSnapshot | null): QaInspectSnapshot {
+function buildInspectBase(
+  state: GameStoreState,
+  layout: HitLayoutSnapshot | null,
+  localizedNotice: string | null,
+): QaInspectSnapshot {
   const summary = extractProjectionSummary(state.projection);
   return {
     screen: state.screen,
@@ -51,7 +56,7 @@ function buildInspectBase(state: GameStoreState, layout: HitLayoutSnapshot | nul
     offline: state.offline,
     modal_kind: state.modal?.kind ?? null,
     locale: state.preferences.locale,
-    last_notice: state.toastMessage ?? state.lastError,
+    last_notice: localizedNotice ?? state.toastMessage,
     presets_count: state.presets.length,
     saved_games_count: state.savedGames.length,
     god_view_open: state.godView !== null,
@@ -69,11 +74,11 @@ function buildInspectBase(state: GameStoreState, layout: HitLayoutSnapshot | nul
 }
 
 export function createReadOnlyQaBridge(options: CreateQaBridgeOptions): QaBridge {
-  const { store, getLatestLayout, getLogs, collectDomText } = options;
+  const { store, getLatestLayout, getLocalizedNotice, getLogs, collectDomText } = options;
 
   const inspect = (inspectOptions?: QaInspectOptions): QaInspectSnapshot => {
     const layout = getLatestLayout();
-    const base = buildInspectBase(store.getSnapshot(), layout);
+    const base = buildInspectBase(store.getSnapshot(), layout, getLocalizedNotice?.() ?? null);
 
     if (inspectOptions?.includeText === true) {
       const texts: string[] = [];

@@ -74,6 +74,37 @@ export function syncTimersForProjection(
   };
 }
 
+export function syncTimersForPreferenceChange(
+  previous: ActiveTimers,
+  projection: SeatProjectionResponse | null,
+  preferences: UserPreferences,
+): ActiveTimers {
+  if (projection === null || projection.human_decision === null) {
+    return previous;
+  }
+  const keyId = decisionKeyToken(projection);
+  if (projection.phase === 'discard') {
+    const discardMs =
+      preferences.discardTimerSeconds > 0 ? preferences.discardTimerSeconds * MS_PER_SECOND : null;
+    return {
+      keyId,
+      discardRemainingMs: discardMs,
+      responseRemainingMs: null,
+      discardExpiredFired: false,
+    };
+  }
+  if (projection.phase === 'response' || projection.phase === 'rob_kong') {
+    const responseMs = clampResponseTimerSeconds(preferences.responseTimerSeconds) * MS_PER_SECOND;
+    return {
+      keyId,
+      discardRemainingMs: null,
+      responseRemainingMs: responseMs,
+      discardExpiredFired: false,
+    };
+  }
+  return previous;
+}
+
 export interface TimerTickOutcome {
   readonly next: ActiveTimers;
   readonly expired: 'discard' | 'response' | null;

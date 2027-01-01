@@ -110,8 +110,13 @@ export interface MahjongHostBindings {
   readonly initialSeed?: number;
 }
 
+export type TableNotice =
+  | { readonly kind: 'violation'; readonly code: string; readonly recovery?: string }
+  | { readonly kind: 'error'; readonly code: string; readonly ruleId?: string };
+
 export interface GestureDiagnosticsSnapshot {
   readonly committed_commands_count: number;
+  readonly rejected_commands_count?: number;
   readonly cancelled_gestures_count: number;
   readonly active_pointer_owners: readonly number[];
 }

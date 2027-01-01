@@ -41,6 +41,8 @@ export const FORBIDDEN_COPY_PATTERNS: readonly RegExp[] = [
   /\b(?:LLM|WASM|IPC|JSONL|GPT|Claude|DeepSeek|Gemini|AlphaGo|Suphx|Mortal|Botzone)\b/i,
 ];
 
+export type MahjongI18n = I18nInstance;
+
 export function createMahjongI18n(initialLocale: LocaleCode = 'zh-Hans'): I18nInstance {
   const instance = i18next.createInstance();
   void instance.use(initReactI18next).init({
@@ -49,6 +51,7 @@ export function createMahjongI18n(initialLocale: LocaleCode = 'zh-Hans'): I18nIn
     resources: RESOURCES,
     interpolation: { escapeValue: false },
     initAsync: false,
+    showSupportNotice: false,
   });
   return instance;
 }

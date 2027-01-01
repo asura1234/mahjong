@@ -1,7 +1,9 @@
 import type {
   Action,
   SeatProjectionResponse,
+  TableNotice,
   UserPreferences,
+  VisibleEvent,
 } from '@mahjong/ui-contract';
 
 import { EXCHANGE_TILE_COUNT } from './constants.js';
@@ -51,10 +53,12 @@ export function buildInitialState(initialPreferences?: Partial<UserPreferences>)
     timers: createEmptyTimers(),
     exchangeSelected: [],
     animation: null,
+    notice: null,
     toastMessage: null,
     lastError: null,
     gestureDiagnostics: {
       committed_commands_count: 0,
+      rejected_commands_count: 0,
       cancelled_gestures_count: 0,
       active_pointer_owners: [],
     },
@@ -126,4 +130,56 @@ export function toggleSameSuitSelection(
     }
   }
   return existing.length < EXCHANGE_TILE_COUNT ? [...existing, handle] : existing;
+}
+
+export function extractViolationNotice(events: readonly VisibleEvent[]): TableNotice | null {
+  for (let i = events.length - 1; i >= 0; i -= 1) {
+    const ev = events[i];
+    if (ev === undefined || !('Private' in ev)) {
+      continue;
+    }
+    const priv = ev.Private;
+    if (!('Violation' in priv)) {
+      continue;
+    }
+    const violation = priv['Violation'] as {
+      readonly plan?: { readonly code?: string; readonly recovery?: string };
+    } | undefined;
+    const code = violation?.plan?.code;
+    if (typeof code === 'string' && code.length > 0) {
+      const recovery = violation?.plan?.recovery;
+      return {
+        kind: 'violation',
+        code,
+        ...(typeof recovery === 'string' ? { recovery } : {}),
+      };
+    }
+  }
+  return null;
+}
+
+const RULE_ID_RE = /RestrictedBy\(RuleId\("([^"]+)"\)\)/;
+
+const ERROR_PATTERNS: readonly (readonly [readonly string[], TableNotice])[] = [
+  [['ding_que'], { kind: 'error', code: 'impossible_action', ruleId: 'ding_que' }],
+  [['missed_win'], { kind: 'error', code: 'impossible_action', ruleId: 'missed_win' }],
+  [['stale_decision', 'StaleDecision', 'stale decision'], { kind: 'error', code: 'stale_decision' }],
+  [['WrongPhase', 'wrong_phase'], { kind: 'error', code: 'wrong_phase' }],
+  [['nothing_to_undo', 'nothing to undo'], { kind: 'error', code: 'nothing_to_undo' }],
+  [['no_pending_decision', 'no pending human decision'], { kind: 'error', code: 'no_pending_decision' }],
+  [['invalid_argument', 'InvalidArgument', 'invalid action'], { kind: 'error', code: 'invalid_argument' }],
+];
+
+export function parseEngineErrorNotice(error: unknown): TableNotice {
+  const raw = error instanceof Error ? error.message : String(error);
+  const ruleMatch = RULE_ID_RE.exec(raw);
+  if (ruleMatch?.[1] !== undefined) {
+    return { kind: 'error', code: 'impossible_action', ruleId: ruleMatch[1] };
+  }
+  for (const [needles, notice] of ERROR_PATTERNS) {
+    if (needles.some((needle) => raw.includes(needle))) {
+      return notice;
+    }
+  }
+  return { kind: 'error', code: 'generic' };
 }

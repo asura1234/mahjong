@@ -15,6 +15,7 @@ import type {
   SeatProjectionResponse,
   StorageHostPort,
   Suit,
+  TableNotice,
   UserPreferences,
 } from '@mahjong/ui-contract';
 
@@ -78,6 +79,7 @@ export interface GameStoreState {
   readonly timers: ActiveTimers;
   readonly exchangeSelected: readonly number[];
   readonly animation: ActiveAnimationState | null;
+  readonly notice: TableNotice | null;
   readonly toastMessage: string | null;
   readonly lastError: string | null;
   readonly gestureDiagnostics: GestureDiagnosticsSnapshot;
@@ -107,7 +109,7 @@ export interface GameStore {
   readonly loadPosition: (positionJsonl: string) => Promise<void>;
   readonly openReplayHistory: () => Promise<void>;
   readonly resumeSavedGame: (gameId: string) => Promise<void>;
-  readonly submitAction: (action: Action, stepBotsAfter?: boolean) => Promise<void>;
+  readonly submitAction: (action: Action, stepBotsAfter?: boolean, fromGesture?: boolean) => Promise<void>;
   readonly triggerCallButton: (kind: CallButtonKind) => Promise<void>;
   readonly toggleExchangeTile: (handle: number) => void;
   readonly confirmExchange: () => Promise<void>;

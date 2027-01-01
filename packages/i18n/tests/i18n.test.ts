@@ -3,6 +3,9 @@ import { describe, expect, it } from 'vitest';
 import {
   createMahjongI18n,
   FORBIDDEN_COPY_PATTERNS,
+  formatTableNotice,
+  getAllLocalizedPresetNames,
+  getPresetDisplayName,
   getTileDisplayName,
   LOCALE_DISPLAY_NAMES,
   RESOURCES,
@@ -61,5 +64,30 @@ describe('i18n locales and forbidden copy checks', () => {
     expect(getTileDisplayName({ Animal: 'Cat' }, 'en')).toBe('Cat');
     expect(getTileDisplayName({ Joker: 'General' }, 'zh-Hans')).toBe('百搭');
     expect(getTileDisplayName({ Joker: 'General' }, 'en')).toBe('Joker');
+  });
+
+  it('localizes all 48 preset names with zero forbidden copy and formats violations/errors', () => {
+    const allNames = getAllLocalizedPresetNames();
+    expect(allNames.length).toBe(48 * 5);
+    for (const name of allNames) {
+      for (const pattern of FORBIDDEN_COPY_PATTERNS) {
+        expect(pattern.test(name), `Forbidden copy in preset name "${name}"`).toBe(false);
+      }
+    }
+    expect(getPresetDisplayName('sichuan-xuezhan', 'fallback', 'en')).toBe('Sichuan Blood Battle');
+    expect(getPresetDisplayName('sichuan-xuezhan', 'fallback', 'zh-Hant')).toBe('四川血戰到底');
+    expect(getPresetDisplayName('sichuan-xuezhan', 'fallback', 'ja')).toBe('四川血戦到底');
+    expect(getPresetDisplayName('sichuan-xuezhan', 'fallback', 'ko')).toBe('쓰촨 혈전도저');
+    expect(getPresetDisplayName('mcr-botzone-136', 'fallback')).toBe('国标竞赛规则');
+    expect(getPresetDisplayName('unknown-preset', 'Custom Name', 'ja')).toBe('Custom Name');
+
+    const i18n = createMahjongI18n('zh-Hans');
+    expect(formatTableNotice(null, i18n)).toBeNull();
+    expect(formatTableNotice({ kind: 'violation', code: 'wrong_pong', recovery: 'ForfeitClaim' }, i18n)).toContain('错碰');
+    expect(formatTableNotice({ kind: 'violation', code: 'missed_discard', recovery: 'RetrySameObligation' }, i18n)).toContain('漏打');
+    expect(formatTableNotice({ kind: 'violation', code: 'unknown_code' }, i18n)).toContain('600');
+    expect(formatTableNotice({ kind: 'error', code: 'impossible_action', ruleId: 'ding_que' }, i18n)).toContain('定缺');
+    expect(formatTableNotice({ kind: 'error', code: 'stale_decision' }, i18n)).toContain('状态已更新');
+    expect(formatTableNotice({ kind: 'error', code: 'unmapped_code', ruleId: 'unmapped_rule' }, i18n)).toContain('重试');
   });
 });

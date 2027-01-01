@@ -1,5 +1,5 @@
 import { createGameStore, type GameStore, type GameStoreState } from '@mahjong/game-store';
-import { createMahjongI18n } from '@mahjong/i18n';
+import { createMahjongI18n, formatTableNotice, type MahjongI18n } from '@mahjong/i18n';
 import type { GestureCommand } from '@mahjong/table-gestures';
 import {
   DisambiguationModal,
@@ -18,20 +18,13 @@ import type {
   MahjongHostBindings,
   PresetCatalogEntry,
   QaBridge,
-  TableRenderScene,
 } from '@mahjong/ui-contract';
 import { useEffect, useMemo, useRef, useSyncExternalStore } from 'react';
 import { I18nextProvider } from 'react-i18next';
 
-import {
-  DISCARD_TIMER_BASE_MS,
-  DISCARD_URGENT_SECONDS,
-  LIVE_TICKER_INTERVAL_MS,
-  MS_PER_SECOND,
-  RESPONSE_TIMER_BASE_MS,
-  RESPONSE_URGENT_SECONDS,
-} from './constants.js';
+import { LIVE_TICKER_INTERVAL_MS } from './constants.js';
 import { createReadOnlyQaBridge } from './qa-bridge.js';
+import { buildTableScene, handleEscapeKey } from './scene-helpers.js';
 import { TableStage } from './TableStage.js';
 
 declare global {
@@ -46,55 +39,12 @@ export interface MahjongAppProps {
   readonly disableLiveTicker?: boolean;
 }
 
-function formatTimerLabel(
-  discardRemainingMs: number | null,
-  responseRemainingMs: number | null,
-): { readonly label: string | null; readonly fraction: number | null; readonly urgent: boolean } {
-  if (responseRemainingMs !== null) {
-    const sec = Math.ceil(responseRemainingMs / MS_PER_SECOND);
-    return {
-      label: `${String(sec)}s`,
-      fraction: Math.min(1, responseRemainingMs / RESPONSE_TIMER_BASE_MS),
-      urgent: sec <= RESPONSE_URGENT_SECONDS,
-    };
-  }
-  if (discardRemainingMs !== null) {
-    const sec = Math.ceil(discardRemainingMs / MS_PER_SECOND);
-    return {
-      label: `${String(sec)}s`,
-      fraction: Math.min(1, discardRemainingMs / DISCARD_TIMER_BASE_MS),
-      urgent: sec <= DISCARD_URGENT_SECONDS,
-    };
-  }
-  return { label: null, fraction: null, urgent: false };
-}
-
-function buildTableScene(state: GameStoreState): TableRenderScene | null {
-  if (state.projection === null) {
-    return null;
-  }
-  const timer = formatTimerLabel(state.timers.discardRemainingMs, state.timers.responseRemainingMs);
-  return {
-    projection: state.projection,
-    appearance: {
-      felt_color: state.preferences.feltColor,
-      tile_back_color: state.preferences.tileBackColor,
-      tile_face_style: state.preferences.tileFaceStyle,
-    },
-    seat_names: ['我', '阿柴', '小满', '团子'],
-    timer_label: timer.label,
-    timer_fraction: timer.fraction,
-    timer_urgent: timer.urgent,
-    exchange_selected: state.exchangeSelected,
-    animation: state.animation,
-    reduce_motion: false,
-  };
-}
-
 function useAppHostEffects(
   host: MahjongHostBindings,
   store: GameStore,
+  i18n: MahjongI18n,
   latestLayoutRef: React.RefObject<HitLayoutSnapshot | null>,
+  cancelGesturesRef: React.RefObject<(() => void) | null>,
   rootRef: React.RefObject<HTMLDivElement | null>,
   getRecordedLogs: (() => readonly LogRecord[]) | undefined,
   disableLiveTicker: boolean,
@@ -110,6 +60,7 @@ function useAppHostEffects(
     const qaBridge = createReadOnlyQaBridge({
       store,
       getLatestLayout: () => latestLayoutRef.current,
+      getLocalizedNotice: () => formatTableNotice(store.getSnapshot().notice, i18n),
       getLogs: getRecordedLogs ?? (() => []),
       collectDomText: () =>
         (rootRef.current?.innerText ?? '')
@@ -124,17 +75,24 @@ function useAppHostEffects(
     };
     const onOffline = (): void => { store.setOffline(true); };
     const onOnline = (): void => { store.setOffline(false); };
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        handleEscapeKey(store, cancelGesturesRef);
+      }
+    };
 
     document.addEventListener('visibilitychange', onVisibility);
     window.addEventListener('offline', onOffline);
     window.addEventListener('online', onOnline);
+    window.addEventListener('keydown', onKeyDown);
 
     return () => {
       document.removeEventListener('visibilitychange', onVisibility);
       window.removeEventListener('offline', onOffline);
       window.removeEventListener('online', onOnline);
+      window.removeEventListener('keydown', onKeyDown);
     };
-  }, [host, store, getRecordedLogs, latestLayoutRef, rootRef]);
+  }, [host, store, i18n, getRecordedLogs, latestLayoutRef, cancelGesturesRef, rootRef]);
 
   useEffect(() => {
     if (disableLiveTicker) {
@@ -231,6 +189,7 @@ export function MahjongApp({
   const store = storeRef.current;
   const i18n = useMemo(() => createMahjongI18n('zh-Hans'), []);
   const latestLayoutRef = useRef<HitLayoutSnapshot | null>(null);
+  const cancelGesturesRef = useRef<(() => void) | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
 
   const state = useSyncExternalStore(store.subscribe, store.getSnapshot, store.getSnapshot);
@@ -239,22 +198,29 @@ export function MahjongApp({
     void i18n.changeLanguage(state.preferences.locale);
   }, [i18n, state.preferences.locale]);
 
-  useAppHostEffects(host, store, latestLayoutRef, rootRef, getRecordedLogs, disableLiveTicker);
+  useAppHostEffects(
+    host,
+    store,
+    i18n,
+    latestLayoutRef,
+    cancelGesturesRef,
+    rootRef,
+    getRecordedLogs,
+    disableLiveTicker,
+  );
 
   const activePreset =
     state.presets.find((p) => p.id === (state.projection?.preset_id ?? state.setupDraft.presetId)) ??
     state.presets[0] ??
     null;
-  const tableScene = buildTableScene(state);
+  const tableScene = buildTableScene(state, i18n);
+  const localizedToast = formatTableNotice(state.notice, i18n) ?? state.toastMessage;
 
   const handleGestureCommit = (command: GestureCommand): void => {
     if (command.kind === 'discard') {
-      void store.submitAction({ Discard: command.handle }, true);
+      void store.submitAction({ Discard: command.handle }, true, true);
     } else if (command.kind === 'rearrange') {
-      void store.rearrange({
-        operation: command.operation,
-        ...(state.projection !== null ? { expected_revision: state.projection.layout_revision } : {}),
-      });
+      void store.rearrange({ operation: command.operation });
     } else {
       store.toggleExchangeTile(command.handle);
     }
@@ -300,6 +266,7 @@ export function MahjongApp({
               scene={tableScene}
               overlayBlocked={state.modal !== null || state.godView !== null}
               godViewOpen={state.godView !== null}
+              cancelRef={cancelGesturesRef}
               onCommit={handleGestureCommit}
               onUndoHotkey={() => void store.undo(1)}
               onLayoutPublished={(layout) => {
@@ -315,7 +282,7 @@ export function MahjongApp({
               godViewOpen={state.godView !== null}
               offline={state.offline}
               exchangeSelectedCount={state.exchangeSelected.length}
-              toastMessage={state.toastMessage}
+              toastMessage={localizedToast}
               hasAnimation={state.animation !== null}
               onCall={(kind) => void store.triggerCallButton(kind)}
               onDraw={() => void store.submitAction('Draw', true)}

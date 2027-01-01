@@ -89,6 +89,8 @@ export interface TableRenderScene {
   readonly projection: SeatProjectionResponse;
   readonly appearance: TableAppearance;
   readonly seat_names: readonly string[];
+  readonly remaining_label?: string;
+  readonly wind_labels?: readonly [string, string, string, string];
   readonly timer_label: string | null;
   readonly timer_fraction: number | null;
   readonly timer_urgent: boolean;
