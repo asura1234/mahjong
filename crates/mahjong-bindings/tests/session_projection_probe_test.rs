@@ -314,3 +314,90 @@ fn rearrange_before_submit_does_not_create_duplicate_undo_points_or_diverge_on_r
         "live and reloaded undo_points must match"
     );
 }
+
+#[test]
+fn reload_after_discard_turn_rearrange_does_not_duplicate_undo_point() {
+    let mut session = load_fixture(&LoadFixtureRequest {
+        fixture_id: "sichuan-opening-setup".to_owned(),
+        seed: Some(1003),
+        preset_id: None,
+    })
+    .expect("load sichuan-opening-setup");
+
+    for _ in 0..8 {
+        let view = session.seat_view().expect("view");
+        if view.phase == SessionPhase::Discard && view.human_decision.is_some() {
+            break;
+        }
+        let action = view
+            .human_decision
+            .expect("setup decision")
+            .legal_actions[0]
+            .clone();
+        session
+            .submit_action(SubmitActionRequest {
+                action,
+                key: None,
+                step_bots_after: true,
+                max_bot_steps: Some(16),
+            })
+            .expect("advance setup to discard");
+    }
+
+    let before_rearrange = session.seat_view().expect("discard view");
+    assert_eq!(before_rearrange.phase, SessionPhase::Discard);
+    let live_count = before_rearrange.undo_points.len();
+    assert_eq!(live_count, 3, "expected Exchange, MissingSuit, Discard");
+
+    let tile_to_move = before_rearrange.seat_view.layout.rows[0][0];
+    let after_rearrange = session
+        .rearrange(RearrangeRequest {
+            operation: RearrangeOperation::Edit {
+                edit: LayoutEdit::Move {
+                    tile: tile_to_move,
+                    row: 0,
+                    gap: 3,
+                },
+            },
+            expected_revision: Some(before_rearrange.layout_revision),
+        })
+        .expect("rearrange on own discard turn");
+    assert_eq!(
+        after_rearrange.view.undo_points.len(),
+        live_count,
+        "live undo_points must remain unchanged after discard-turn rearrange"
+    );
+
+    let exported = session.export_replay().expect("export replay");
+    let mut reloaded = MahjongSession::load_replay(LoadReplayRequest {
+        meta: Some(exported.meta),
+        events_jsonl: Some(exported.events_jsonl),
+        archive_jsonl: None,
+        catalog_json: None,
+        at: None,
+        human_seat: Some(SeatId::EAST),
+        bot_profile: BotProfile::BeginnerTreeSearch,
+        practice_god_view_used: exported.practice_god_view_used,
+    })
+    .expect("reload replay after discard-turn rearrange");
+    let reloaded_view = reloaded.seat_view().expect("reloaded view");
+
+    assert_eq!(
+        reloaded_view.undo_points.len(),
+        live_count,
+        "reloading after an in-turn discard rearrange must not duplicate the active Discard undo point (got {:?})",
+        reloaded_view.undo_points
+    );
+
+    let undone = reloaded
+        .undo(UndoRequest {
+            steps: Some(1),
+            point: None,
+        })
+        .expect("undo 1 step from discard turn");
+    assert_eq!(
+        undone.view.phase,
+        SessionPhase::MissingSuit,
+        "1-step undo from Discard turn after reload must rewind to MissingSuit, not stay on Discard"
+    );
+}

@@ -131,7 +131,7 @@ impl MahjongSession {
         let access = game.bind_seats();
         let controllers = build_controllers(game.ruleset(), human_seat, bot_profile);
         let tree_bot = TreeSearchBot::new(game.ruleset().clone());
-        let undo_points = reconstruct_undo_points(&game, human_seat)?;
+        let (undo_points, current_undo_window) = reconstruct_undo_points(&game, human_seat)?;
 
         let mut session = Self {
             game,
@@ -145,7 +145,7 @@ impl MahjongSession {
             event_cursor: None,
             practice_god_view_used,
             undo_points,
-            current_undo_window: None,
+            current_undo_window,
         };
         session.record_current_human_boundary()?;
         Ok(session)
@@ -437,8 +437,9 @@ impl MahjongSession {
         self.game = forked;
         self.access = self.game.bind_seats();
         self.event_cursor = None;
-        self.undo_points = reconstruct_undo_points(&self.game, self.human_seat)?;
-        self.current_undo_window = None;
+        let (undo_points, current_undo_window) = reconstruct_undo_points(&self.game, self.human_seat)?;
+        self.undo_points = undo_points;
+        self.current_undo_window = current_undo_window;
         self.record_current_human_boundary()?;
 
         let visible_delta = self.visible_since(true)?;

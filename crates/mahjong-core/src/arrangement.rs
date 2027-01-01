@@ -126,7 +126,7 @@ pub(crate) fn describe_visible_movement(
 /// - Preserves the **first-seen order** of suit/honor/bonus groups (never imposes a universal
 ///   万/条/筒 order).
 /// - Sorts tiles by rank/order within each group, keeping equal copies stable.
-pub(crate) fn sort_opening(hand: &[TileRef]) -> HandLayout {
+fn sort_opening(hand: &[TileRef]) -> HandLayout {
     if hand.is_empty() {
         return HandLayout { rows: Vec::new() };
     }
@@ -159,7 +159,7 @@ pub(crate) fn sort_opening(hand: &[TileRef]) -> HandLayout {
 ///
 /// Returns `Some(edit)` if `layout` was updated, or `None` if `drawn` is already in place
 /// (skipping unchanged layouts) or not present.
-pub(crate) fn insert_retained_draw(
+fn insert_retained_draw(
     layout: &mut HandLayout,
     hand: &[TileRef],
     drawn: SeatTileId,
@@ -356,7 +356,6 @@ fn find_insertion_slot(
         .map_or((0, 0), |(i, row)| (i, row.len()))
 }
 
-/// Plan automatic sorting edits for `seat` according to `plan` without mutating `seat`.
 pub(crate) fn plan_auto_sort_edits(
     plan: mahjong_types::SortPlan,
     edited: bool,

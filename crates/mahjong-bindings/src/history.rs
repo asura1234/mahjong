@@ -4,8 +4,8 @@ use std::io::Cursor;
 
 use mahjong_core::{Game, ReplayJsonl};
 use mahjong_types::{
-    Action, ArchiveCatalog, BranchId, BranchMeta, ClaimSource, Event, EventKind, FullRecord,
-    GameId, GameStatus, Phase, RecordRef, ReplayPoint, SavedPosition, SeatId,
+    ArchiveCatalog, BranchId, BranchMeta, Event, EventKind, FullRecord, GameId, GameStatus, HandId,
+    Phase, RecordRef, ReplayPoint, SavedPosition, SeatId, WindowId,
 };
 
 use crate::error::BindingError;
@@ -156,15 +156,19 @@ pub(crate) fn load_game_from_position(request: &LoadPositionRequest) -> Result<G
     Ok(Game::resume_from(&position, new_id)?)
 }
 
-/// Reconstruct rewindable human decision boundaries along the active branch's ancestry.
+pub(crate) type UndoWindowKey = (HandId, BranchId, WindowId);
+
+/// Reconstruct rewindable human decision boundaries along the active branch's ancestry, returning
+/// both the reconstructed undo points and the last reconstructed decision window key.
 pub(crate) fn reconstruct_undo_points(
     game: &Game,
     human_seat: SeatId,
-) -> Result<Vec<UndoPointSummary>, BindingError> {
+) -> Result<(Vec<UndoPointSummary>, Option<UndoWindowKey>), BindingError> {
     let record = game.full_record();
     let active_events = active_lineage_events(&record)?;
     let mut points = Vec::new();
     let mut seen_windows = std::collections::BTreeSet::new();
+    let mut last_window: Option<UndoWindowKey> = None;
     let mut step_index: u32 = 0;
 
     for (idx, event) in active_events.iter().enumerate() {
@@ -180,7 +184,8 @@ pub(crate) fn reconstruct_undo_points(
         let Some(cause) = &event.cause else {
             continue;
         };
-        if !seen_windows.insert((cause.hand, cause.branch, cause.window)) {
+        let window_key = (cause.hand, cause.branch, cause.window);
+        if !seen_windows.insert(window_key) {
             continue;
         }
         // Walk backwards to the last event before this window began.
@@ -213,25 +218,47 @@ pub(crate) fn reconstruct_undo_points(
             .last()
             .is_some_and(|p: &UndoPointSummary| p.point == point)
         {
+            last_window = Some(window_key);
             continue;
         }
-        let trigger = preceding_trigger_event(&active_events, boundary_idx);
-        let phase = if let EventKind::Attempted(action) = &event.kind {
-            infer_decision_phase(trigger, Some(action))
-        } else if matches!(event.kind, EventKind::Expired(_)) {
-            infer_decision_phase(trigger, None)
-        } else {
-            continue;
-        };
+        let phase = phase_at_boundary(&record, point, human_seat)?;
         points.push(UndoPointSummary {
             point,
             phase,
             step_index,
         });
+        last_window = Some(window_key);
         step_index = step_index.saturating_add(1);
     }
 
-    Ok(points)
+    Ok((points, last_window))
+}
+
+fn phase_at_boundary(
+    record: &FullRecord,
+    point: ReplayPoint,
+    human_seat: SeatId,
+) -> Result<SessionPhase, BindingError> {
+    let mut replayed = Game::replay(record, point)?;
+    let status = replayed.status();
+    if let GameStatus::Waiting(keys) = &status {
+        if let Some(human_key) = keys.iter().find(|key| key.seat == human_seat) {
+            let access = replayed.bind_seats();
+            if let Some(seat_access) = access.get(human_seat) {
+                let decision = replayed.decision(seat_access, human_key.clone())?;
+                return Ok(derive_session_phase(
+                    decision.view().phase,
+                    &status,
+                    Some(decision.legal_actions()),
+                ));
+            }
+        }
+    }
+    Ok(derive_session_phase(
+        replayed.snapshot().phase,
+        &status,
+        None,
+    ))
 }
 
 fn active_lineage_events(record: &FullRecord) -> Result<Vec<&Event>, BindingError> {
@@ -275,65 +302,6 @@ fn active_lineage_events(record: &FullRecord) -> Result<Vec<&Event>, BindingErro
         }
     }
     Ok(lineage)
-}
-
-fn preceding_trigger_event<'a>(
-    active_events: &[&'a Event],
-    boundary_idx: usize,
-) -> Option<&'a EventKind> {
-    let mut cursor = boundary_idx;
-    while cursor > 0 {
-        cursor -= 1;
-        let kind = &active_events[cursor].kind;
-        if !matches!(
-            kind,
-            EventKind::Arranged { .. } | EventKind::BranchStarted(_)
-        ) {
-            return Some(kind);
-        }
-    }
-    None
-}
-
-fn infer_decision_phase(trigger: Option<&EventKind>, attempted: Option<&Action>) -> SessionPhase {
-    if let Some(EventKind::ClaimOpened(offer)) = trigger {
-        return match offer.source {
-            ClaimSource::AddedKong | ClaimSource::ConcealedKong => SessionPhase::RobKong,
-            ClaimSource::Discard | ClaimSource::Declaration(_) => SessionPhase::Response,
-        };
-    }
-    match attempted {
-        Some(Action::Exchange(_)) => SessionPhase::Exchange,
-        Some(Action::ChooseMissingSuit(_)) => SessionPhase::MissingSuit,
-        Some(Action::OpeningWin) => SessionPhase::OpeningBonus,
-        Some(Action::Pass | Action::ExposeFlower(_))
-            if matches!(
-                trigger,
-                Some(EventKind::HandStarted(_) | EventKind::FlowerExposed(_))
-            ) =>
-        {
-            SessionPhase::OpeningBonus
-        }
-        Some(Action::Draw) => SessionPhase::Draw,
-        Some(
-            Action::ExposeFlower(_)
-            | Action::ExtractBonus(_)
-            | Action::Discard(_)
-            | Action::Chi(_)
-            | Action::Pong(_)
-            | Action::Kong(_)
-            | Action::ChooseKongReplacement(_)
-            | Action::WinKongCandidate(_)
-            | Action::Win
-            | Action::FlowerWin
-            | Action::Pass
-            | Action::Riichi(_)
-            | Action::Declare(_)
-            | Action::Arrange(_)
-            | Action::EndTurn,
-        )
-        | None => SessionPhase::Discard,
-    }
 }
 
 /// Derive the UI-facing [`SessionPhase`] from the authoritative engine phase and pending actions.
