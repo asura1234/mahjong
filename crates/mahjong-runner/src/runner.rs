@@ -756,6 +756,10 @@ impl Runner {
             std::thread::spawn(move || {
                 for (id, request) in rx {
                     // Other workers keep the inbox open, so report this seat's exit.
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "Report a panicking worker's exit while sibling senders keep the inbox open"
+                    )]
                     let action = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         bot.choose_request(&request)
                     }));

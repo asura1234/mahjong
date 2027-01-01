@@ -48,6 +48,10 @@ pub struct CompletedHand {
 
 /// Event-chain and table context required to score a completed hand.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent per-hand and event-chain scoring flags must serialize as separate JSON fields."
+)]
 pub struct ScoringContext {
     pub winner: SeatId,
     pub dealer: SeatId,

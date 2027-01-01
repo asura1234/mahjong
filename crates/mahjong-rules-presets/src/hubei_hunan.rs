@@ -1,7 +1,15 @@
 //! Wuhan, three-seat 卡五星 and Hunan practice editions.
 
-use crate::guangdong_dazhong::practice::*;
-use mahjong_types::*;
+use crate::guangdong_dazhong::practice::{
+    award, award_excluding, clause, guarded_award, missed_win, multiplier, negate, own, push,
+    reference, self_or_rob, setup, seven_pairs, shapes, standard, table, wildcard,
+};
+use mahjong_types::{
+    ActionKind, AwardValue, BlockReason, ClaimPriorityConfig, Clause, DeadWallSpec,
+    DeclarationConfig, DeclarationKind, Dragon, Effect, Fact, HandPattern, Hook, IndicatorSpec,
+    KongPaymentRule, NativeAmount, PostWinFlipRule, PostWinFlipSpec, Predicate, ReferenceWinSpec,
+    Ruleset, SettlementRule, TileInventorySpec, WallProcedure, WildcardConfig, WildcardConstraint,
+};
 use Predicate::{All, Any, Fact as Is};
 
 pub fn hubei_hunan_presets() -> Vec<Ruleset> {
@@ -431,11 +439,16 @@ fn kawuxing(
     preset
 }
 
+enum BirdDraw {
+    Head,
+    Tail,
+}
+
 fn bird_table(
     id: &str,
     name: &str,
     inventory: TileInventorySpec,
-    from_tail: bool,
+    draw: BirdDraw,
     chi: bool,
     priority: ClaimPriorityConfig,
     reference: ReferenceWinSpec,
@@ -450,7 +463,7 @@ fn bird_table(
         post_win_flips: vec![PostWinFlipSpec {
             label: "抓鸟".into(),
             count: 2,
-            from_tail,
+            from_tail: matches!(draw, BirdDraw::Tail),
             rule: PostWinFlipRule::ZhuaNiao,
         }],
         ..WallProcedure::standard_136()
@@ -472,7 +485,7 @@ pub fn changsha() -> Ruleset {
         "changsha",
         "长沙麻将",
         TileInventorySpec::Standard108,
-        false,
+        BirdDraw::Head,
         true,
         ClaimPriorityConfig {
             allow_two_tile_kong_replacement: true,
@@ -541,7 +554,15 @@ fn tail_birds(
     priority: ClaimPriorityConfig,
     reference: ReferenceWinSpec,
 ) -> Ruleset {
-    let mut preset = bird_table(id, name, inventory, true, false, priority, reference);
+    let mut preset = bird_table(
+        id,
+        name,
+        inventory,
+        BirdDraw::Tail,
+        false,
+        priority,
+        reference,
+    );
     shapes(&mut preset, [standard(), seven_pairs()]);
     setup(
         &mut preset,
@@ -647,7 +668,9 @@ pub fn hunan_zhuanzhuan() -> Ruleset {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::guangdong_dazhong::practice::check_table;
     use mahjong_rules_core::resolve::{classify_attempt, RulesetExt};
+    use mahjong_types::{AmountFormula, ExactRatio, PaymentTiming, Recovery, Ruling, SeatCount};
     use std::collections::BTreeSet;
 
     #[test]

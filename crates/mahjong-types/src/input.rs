@@ -191,7 +191,10 @@ pub struct Decision {
 }
 
 impl Decision {
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Keep the public Decision constructor compatible with engine callers."
+    )]
     pub fn new(
         key: DecisionKey,
         obligation: ObligationId,
@@ -273,8 +276,8 @@ impl Decision {
             let mut visible = seat.melds.clone();
             if mode == DiscardMode::Pooled {
                 visible.sort_by(|a, b| (a.kind, &a.tiles, a.from).cmp(&(b.kind, &b.tiles, b.from)));
-                for (index, meld) in visible.iter_mut().enumerate() {
-                    meld.id = MeldId(index as u16);
+                for (id, meld) in MeldProjection::local_ids().zip(&mut visible) {
+                    meld.id = id;
                 }
             }
             melds.insert(seat.seat, visible);
@@ -305,7 +308,14 @@ impl Decision {
                     VisibleEvent::Public(PublicFact::KongCandidates { seat, candidates }) => {
                         Some((*seat, *candidates))
                     }
-                    _ => None,
+                    VisibleEvent::OwnDeal(_)
+                    | VisibleEvent::PublicDeal { .. }
+                    | VisibleEvent::OwnDraw(_)
+                    | VisibleEvent::OtherDraw { .. }
+                    | VisibleEvent::Offered(_)
+                    | VisibleEvent::Arranged(_)
+                    | VisibleEvent::Public(_)
+                    | VisibleEvent::Private(_) => None,
                 })
                 .collect(),
             remaining: self.view.remaining,
@@ -368,6 +378,10 @@ impl Decision {
             }
             // Only the projected payload may affect order. The engine groups
             // legal and punishable choices, which can reveal a hidden pass.
+            #[expect(
+                clippy::expect_used,
+                reason = "Action payloads derive Serialize and contain only JSON-compatible fields."
+            )]
             attempts.sort_by_cached_key(|action| {
                 serde_json::to_vec(action).expect("action payloads are serializable")
             });
@@ -403,8 +417,8 @@ impl Decision {
         let projection = self.meld_projection();
         let mut melds = self.own_melds.clone();
         melds.sort_by_key(|meld| projection.local(meld.id));
-        for (index, meld) in melds.iter_mut().enumerate() {
-            meld.id = MeldId(index as u16);
+        for (id, meld) in MeldProjection::local_ids().zip(&mut melds) {
+            meld.id = id;
         }
         TreeSearchInput {
             hand: self.view.hand.clone(),
@@ -432,13 +446,21 @@ impl Decision {
 pub struct MeldProjection(Vec<MeldId>);
 
 impl MeldProjection {
+    // Use the same zero-based, wrapping u16 namespace for all projections,
+    // including oversized inputs loaded from an external record.
+    fn local_ids() -> impl Iterator<Item = MeldId> {
+        (0..=u16::MAX).cycle().map(MeldId)
+    }
+
     fn local(&self, id: MeldId) -> MeldId {
-        MeldId(
-            self.0
-                .iter()
-                .position(|&m| m == id)
-                .expect("added kong must target an owned meld") as u16,
-        )
+        #[expect(
+            clippy::expect_used,
+            reason = "The projection includes every owned meld and added kong actions target owned melds."
+        )]
+        Self::local_ids()
+            .zip(&self.0)
+            .find_map(|(local, &owned)| (owned == id).then_some(local))
+            .expect("added kong must target an owned meld")
     }
 
     fn project(&self, actions: &[Action]) -> Vec<Action> {
@@ -451,12 +473,11 @@ impl MeldProjection {
         }
         // Do not reveal the order of the original meld list via candidate order.
         added.sort_unstable();
-        let mut added = added.into_iter();
-        for action in &mut result {
-            if matches!(action, Action::Kong(Kong::Added(..))) {
-                let (id, tile) = added.next().unwrap();
-                *action = Action::Kong(Kong::Added(id, tile));
-            }
+        let slots = result
+            .iter_mut()
+            .filter(|action| matches!(action, Action::Kong(Kong::Added(..))));
+        for (action, (id, tile)) in slots.zip(added) {
+            *action = Action::Kong(Kong::Added(id, tile));
         }
         result
     }

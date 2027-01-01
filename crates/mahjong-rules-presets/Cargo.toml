@@ -8,3 +8,6 @@ publish.workspace = true
 [dependencies]
 mahjong-types.workspace = true
 mahjong-rules-core.workspace = true
+
+[lints]
+workspace = true

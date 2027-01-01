@@ -55,14 +55,14 @@ impl ExactRatio {
         let num = if negative && n == i128::MIN.unsigned_abs() {
             i128::MIN
         } else {
-            let n = i128::try_from(n).map_err(|_| RatioError::Overflow)?;
+            let n = i128::try_from(n).map_err(|_out_of_range| RatioError::Overflow)?;
             if negative {
                 -n
             } else {
                 n
             }
         };
-        let den = i128::try_from(d).map_err(|_| RatioError::Overflow)?;
+        let den = i128::try_from(d).map_err(|_out_of_range| RatioError::Overflow)?;
         Ok(Self { num, den })
     }
 
@@ -106,9 +106,9 @@ impl ExactRatio {
     }
 
     fn combine(self, rhs: Self, subtract: bool) -> Result<Self, RatioError> {
-        let g = gcd_u128(self.den as u128, rhs.den as u128);
-        let a = self.den as u128 / g;
-        let b = rhs.den as u128 / g;
+        let g = gcd_u128(self.den.unsigned_abs(), rhs.den.unsigned_abs());
+        let a = self.den.unsigned_abs() / g;
+        let b = rhs.den.unsigned_abs() / g;
         let mut left = mul_u128_wide(self.num.unsigned_abs(), b);
         let mut right = mul_u128_wide(rhs.num.unsigned_abs(), a);
         let mut negative = self.is_negative();
@@ -135,7 +135,7 @@ impl ExactRatio {
         }
         let n = div_rem_wide(hi, lo, common).0;
         let d = a
-            .checked_mul(rhs.den as u128 / common)
+            .checked_mul(rhs.den.unsigned_abs() / common)
             .ok_or(RatioError::Overflow)?;
         Self::from_reduced(n, d, negative)
     }
@@ -144,8 +144,10 @@ impl ExactRatio {
         if self.num == 0 || rhs.num == 0 {
             return Ok(Self::ZERO);
         }
-        let g1 = gcd_u128(self.num.unsigned_abs(), rhs.den.unsigned_abs()) as i128;
-        let g2 = gcd_u128(rhs.num.unsigned_abs(), self.den.unsigned_abs()) as i128;
+        let g1 = i128::try_from(gcd_u128(self.num.unsigned_abs(), rhs.den.unsigned_abs()))
+            .map_err(|_out_of_range| RatioError::Overflow)?;
+        let g2 = i128::try_from(gcd_u128(rhs.num.unsigned_abs(), self.den.unsigned_abs()))
+            .map_err(|_out_of_range| RatioError::Overflow)?;
         let num = (self.num / g1)
             .checked_mul(rhs.num / g2)
             .ok_or(RatioError::Overflow)?;
@@ -160,8 +162,8 @@ impl ExactRatio {
             return Err(RatioError::ZeroDenominator);
         }
         // Cancel before forming a reciprocal whose denominator could be 2^127.
-        let (a, b) = (self.num.unsigned_abs(), self.den as u128);
-        let (c, d) = (rhs.num.unsigned_abs(), rhs.den as u128);
+        let (a, b) = (self.num.unsigned_abs(), self.den.unsigned_abs());
+        let (c, d) = (rhs.num.unsigned_abs(), rhs.den.unsigned_abs());
         let (g, h) = (gcd_u128(a, c), gcd_u128(b, d));
         let num = (a / g).checked_mul(d / h).ok_or(RatioError::Overflow)?;
         let den = (b / h).checked_mul(c / g).ok_or(RatioError::Overflow)?;
@@ -217,9 +219,14 @@ impl Ord for ExactRatio {
         match q1.cmp(&q2) {
             Ordering::Equal => {
                 // Both remainders are non-negative and strictly less than their denominators.
-                compare_u128_mul(r1 as u128, other.den as u128, r2 as u128, self.den as u128)
+                compare_u128_mul(
+                    r1.unsigned_abs(),
+                    other.den.unsigned_abs(),
+                    r2.unsigned_abs(),
+                    self.den.unsigned_abs(),
+                )
             }
-            ord => ord,
+            ord @ (Ordering::Less | Ordering::Greater) => ord,
         }
     }
 }
@@ -230,9 +237,10 @@ fn compare_u128_mul(a: u128, b: u128, c: u128, d: u128) -> Ordering {
 }
 
 fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
-    let a_lo = a as u64 as u128;
+    let mask = u128::from(u64::MAX);
+    let a_lo = a & mask;
     let a_hi = a >> 64;
-    let b_lo = b as u64 as u128;
+    let b_lo = b & mask;
     let b_hi = b >> 64;
 
     let lo_lo = a_lo * b_lo;
@@ -240,8 +248,8 @@ fn mul_u128_wide(a: u128, b: u128) -> (u128, u128) {
     let lo_hi = a_lo * b_hi;
     let hi_hi = a_hi * b_hi;
 
-    let mid = (lo_lo >> 64) + (hi_lo as u64 as u128) + (lo_hi as u64 as u128);
-    let lo = (lo_lo & 0xFFFF_FFFF_FFFF_FFFF) | (mid << 64);
+    let mid = (lo_lo >> 64) + (hi_lo & mask) + (lo_hi & mask);
+    let lo = (lo_lo & mask) | (mid << 64);
     let hi = hi_hi + (hi_lo >> 64) + (lo_hi >> 64) + (mid >> 64);
     (hi, lo)
 }
@@ -254,6 +262,10 @@ impl PartialOrd for ExactRatio {
 
 impl Add for ExactRatio {
     type Output = ExactRatio;
+    #[expect(
+        clippy::expect_used,
+        reason = "The arithmetic operator must panic on an unrepresentable result to preserve its public contract."
+    )]
     fn add(self, rhs: Self) -> Self::Output {
         self.checked_add(rhs).expect("ExactRatio addition overflow")
     }
@@ -267,6 +279,10 @@ impl AddAssign for ExactRatio {
 
 impl Sub for ExactRatio {
     type Output = ExactRatio;
+    #[expect(
+        clippy::expect_used,
+        reason = "The arithmetic operator must panic on an unrepresentable result to preserve its public contract."
+    )]
     fn sub(self, rhs: Self) -> Self::Output {
         self.checked_sub(rhs)
             .expect("ExactRatio subtraction overflow")
@@ -281,6 +297,10 @@ impl SubAssign for ExactRatio {
 
 impl Mul for ExactRatio {
     type Output = ExactRatio;
+    #[expect(
+        clippy::expect_used,
+        reason = "The arithmetic operator must panic on an unrepresentable result to preserve its public contract."
+    )]
     fn mul(self, rhs: Self) -> Self::Output {
         self.checked_mul(rhs)
             .expect("ExactRatio multiplication overflow")
@@ -289,6 +309,10 @@ impl Mul for ExactRatio {
 
 impl Div for ExactRatio {
     type Output = ExactRatio;
+    #[expect(
+        clippy::expect_used,
+        reason = "The arithmetic operator must panic on an unrepresentable result to preserve its public contract."
+    )]
     fn div(self, rhs: Self) -> Self::Output {
         self.checked_div(rhs)
             .expect("ExactRatio division by zero or overflow")
@@ -297,6 +321,10 @@ impl Div for ExactRatio {
 
 impl Neg for ExactRatio {
     type Output = ExactRatio;
+    #[expect(
+        clippy::expect_used,
+        reason = "The arithmetic operator must panic on an unrepresentable result to preserve its public contract."
+    )]
     fn neg(self) -> Self::Output {
         ExactRatio {
             num: self

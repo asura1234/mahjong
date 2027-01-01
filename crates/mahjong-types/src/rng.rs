@@ -79,14 +79,22 @@ impl DeterministicRng {
     }
 
     /// Unbiased uniform `usize` in `0..upper` using 64-bit arithmetic for 32/64-bit parity.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The sample is strictly below the usize upper bound."
+    )]
     pub fn gen_range_usize(&mut self, upper: usize) -> usize {
         self.gen_range_u64(upper as u64) as usize
     }
 
     /// Roll a fair die with `sides` faces, returning a value in `1..=sides`.
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "The sample is strictly below the u8 side count."
+    )]
     pub fn roll_die(&mut self, sides: u8) -> u8 {
         assert!(sides > 0, "die sides must be > 0");
-        (self.gen_range_u64(sides as u64) as u8) + 1
+        (self.gen_range_u64(u64::from(sides)) as u8) + 1
     }
 
     /// Unbiased Fisher-Yates shuffle in-place.

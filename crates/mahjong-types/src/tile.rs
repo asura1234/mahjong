@@ -151,21 +151,33 @@ impl TileKind {
                 rank,
                 red: false,
             },
-            other => other,
+            other @ Self::Wind(_)
+            | other @ Self::Dragon(_)
+            | other @ Self::Flower(_)
+            | other @ Self::Animal(_)
+            | other @ Self::Joker(_) => other,
         }
     }
 
     pub const fn suit(self) -> Option<Suit> {
         match self {
             Self::Suited { suit, .. } => Some(suit),
-            _ => None,
+            Self::Wind(_)
+            | Self::Dragon(_)
+            | Self::Flower(_)
+            | Self::Animal(_)
+            | Self::Joker(_) => None,
         }
     }
 
     pub const fn rank(self) -> Option<u8> {
         match self {
             Self::Suited { rank, .. } => Some(rank),
-            _ => None,
+            Self::Wind(_)
+            | Self::Dragon(_)
+            | Self::Flower(_)
+            | Self::Animal(_)
+            | Self::Joker(_) => None,
         }
     }
 
@@ -224,7 +236,7 @@ impl TileKind {
             }
             Self::Wind(w) => Some(Self::Wind(w.next())),
             Self::Dragon(d) => Some(Self::Dragon(d.next())),
-            _ => None,
+            Self::Suited { .. } | Self::Flower(_) | Self::Animal(_) | Self::Joker(_) => None,
         }
     }
 }

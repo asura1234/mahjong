@@ -157,6 +157,10 @@ mod tests {
     #[should_panic(expected = "scripted bot mutex poisoned")]
     fn scripted_bot_remaining_panics_on_poisoned_mutex() {
         let bot = ScriptedBot::new([Action::Pass]);
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "Deliberately poison the queue mutex to verify that remaining propagates the poison."
+        )]
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = bot.queue.lock().unwrap();
             panic!("poison queue mutex");

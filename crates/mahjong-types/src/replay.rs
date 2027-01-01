@@ -133,7 +133,24 @@ impl FullRecord {
     pub fn deal_seed(&self) -> Option<&crate::DealSeedRecord> {
         match &self.events.first()?.kind {
             crate::EventKind::HandStarted(deal) => deal.deal_seed.as_ref(),
-            _ => None,
+            crate::EventKind::BranchStarted(_)
+            | crate::EventKind::Attempted(_)
+            | crate::EventKind::Expired(_)
+            | crate::EventKind::Violation(_)
+            | crate::EventKind::Arranged { .. }
+            | crate::EventKind::KongCompleted(_)
+            | crate::EventKind::KongCandidates { .. }
+            | crate::EventKind::FlowerExposed(_)
+            | crate::EventKind::PostWinFlipped(_)
+            | crate::EventKind::Drawn(_)
+            | crate::EventKind::Discarded(_)
+            | crate::EventKind::ClaimOpened(_)
+            | crate::EventKind::ClaimsResolved(_)
+            | crate::EventKind::Melded(_)
+            | crate::EventKind::Won { .. }
+            | crate::EventKind::Paid(_)
+            | crate::EventKind::HandSettled(_)
+            | crate::EventKind::GameEnded(_) => None,
         }
     }
 }

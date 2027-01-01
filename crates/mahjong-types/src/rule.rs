@@ -377,6 +377,10 @@ pub struct WildcardConfig {
 
 /// Declaration mechanic configuration (立直, 亮倒, 敲麻, 吃听/碰听, 报听).
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent serializable rule flags must retain their public JSON fields."
+)]
 pub struct DeclarationConfig {
     pub kind: DeclarationKind,
     pub deposit_native: NativeAmount,
@@ -403,6 +407,10 @@ pub enum MultiWinPolicy {
 
 /// Claim priority, robbing, and restriction configuration.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent serializable rule flags must retain their public JSON fields."
+)]
 pub struct ClaimPriorityConfig {
     #[serde(default)]
     pub concealed_kong_visible: bool,
@@ -496,7 +504,7 @@ impl ReferenceWinSpec {
         }
         self.target_beans
             .checked_div(self.reference_native_gain.into())
-            .map_err(|_| crate::RuleError::InvalidReferenceWin)
+            .map_err(|_ratio_error| crate::RuleError::InvalidReferenceWin)
     }
 
     pub fn standard(description: impl Into<String>, reference_native_gain: NativeAmount) -> Self {

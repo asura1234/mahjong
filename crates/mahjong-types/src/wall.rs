@@ -77,6 +77,10 @@ pub struct DiceRoll {
 
 impl DiceRoll {
     /// For rolls generated from DiceSpec (at most 255 dice with 255 sides).
+    #[expect(
+        clippy::expect_used,
+        reason = "DiceSpec permits at most 255 dice of 255 sides, so the sum fits in u16."
+    )]
     pub fn new(dice: Vec<u8>) -> Self {
         Self::try_new(dice).expect("dice sum exceeds u16")
     }
@@ -142,7 +146,7 @@ impl DeadWallSpec {
         let pairs = usize::from(self.dora_indicators) + usize::from(self.kan_dora_indicators);
         let reserve = usize::from(self.reserved_tiles);
         reserve <= wall_tiles
-            && pairs <= usize::from(u8::MAX)
+            && u8::try_from(pairs).is_ok()
             && (pairs == 0 || reserve >= 4 + 2 * pairs)
             && self.ura_dora_indicators <= self.dora_indicators
     }

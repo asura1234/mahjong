@@ -5,6 +5,10 @@ use mahjong_types::{DiceRoll, DiscardView, SeatId, TileInventorySpec, WallProced
 #[test]
 fn pooled_discards_reject_overflow_when_merging_duplicate_faces() {
     let json = r#"{"Pooled":{"counts":[[{"Wind":"East"},4294967295],[{"Wind":"East"},1]],"coverage":"Complete"}}"#;
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "Verify that deserializing overflowing discard counts returns an error instead of panicking."
+    )]
     let result = std::panic::catch_unwind(|| serde_json::from_str::<DiscardView>(json));
     assert!(
         matches!(result, Ok(Err(_))),
