@@ -417,4 +417,57 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
 
     await engine.dispose();
   });
+
+  it('maps auto-sort rearrange rejections to auto_sort_locked and resets gesture rejection tracking across reloads and returnHome', async () => {
+    const { store, engine } = createTestStore();
+    await store.initialize();
+
+    // Auto-sort fixture rejects rearrange during discard turn with auto_sort_locked.
+    await store.loadFixture('own-turn-violations');
+    const autoTile = store.getSnapshot().projection?.seat_view.layout.rows[0]?.[0];
+    if (autoTile === undefined) {
+      throw new Error('Expected tile in own-turn-violations');
+    }
+    store.recordGestureDiagnostics({
+      committed_commands_count: 1,
+      cancelled_gestures_count: 1,
+      active_pointer_owners: [],
+    });
+    await store.rearrange({ operation: { kind: 'move_to_upper_row', tile: autoTile } });
+    expect(store.getSnapshot().notice).toEqual({ kind: 'error', code: 'auto_sort_locked' });
+    expect(store.getSnapshot().gestureDiagnostics.committed_commands_count).toBe(0);
+    expect(store.getSnapshot().gestureDiagnostics.rejected_commands_count).toBe(1);
+
+    // In-place loadFixture resets rejection tracking while preserving raw gesture baseline.
+    await store.loadFixture('manual-sorting');
+    expect(store.getSnapshot().gestureDiagnostics.committed_commands_count).toBe(0);
+    expect(store.getSnapshot().gestureDiagnostics.rejected_commands_count).toBe(0);
+    store.recordGestureDiagnostics({
+      committed_commands_count: 2,
+      cancelled_gestures_count: 1,
+      active_pointer_owners: [],
+    });
+    expect(store.getSnapshot().gestureDiagnostics.committed_commands_count).toBe(1);
+    expect(store.getSnapshot().gestureDiagnostics.cancelled_gestures_count).toBe(0);
+
+    // Simulate TableStage remount (raw counters drop below previous baseline) -> resets baselines cleanly.
+    store.recordGestureDiagnostics({
+      committed_commands_count: 1,
+      cancelled_gestures_count: 0,
+      active_pointer_owners: [],
+    });
+    expect(store.getSnapshot().gestureDiagnostics.committed_commands_count).toBe(1);
+
+    // Navigate home -> loadFixture resets all gesture tracking cleanly.
+    store.returnHome();
+    await store.loadFixture('manual-sorting');
+    store.recordGestureDiagnostics({
+      committed_commands_count: 1,
+      cancelled_gestures_count: 0,
+      active_pointer_owners: [],
+    });
+    expect(store.getSnapshot().gestureDiagnostics.committed_commands_count).toBe(1);
+
+    await engine.dispose();
+  });
 });

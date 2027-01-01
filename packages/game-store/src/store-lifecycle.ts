@@ -1,4 +1,9 @@
-import type { DifficultyId, SeatProjectionResponse, TableNotice } from '@mahjong/ui-contract';
+import type {
+  DifficultyId,
+  GestureDiagnosticsSnapshot,
+  SeatProjectionResponse,
+  TableNotice,
+} from '@mahjong/ui-contract';
 
 import type { OpponentSeat } from './constants.js';
 import { DEFAULT_PRESET_ID } from './store-helpers.js';
@@ -16,11 +21,12 @@ export interface StoreRuntime {
     notice?: TableNotice | null,
   ): void;
   recordEngineRejection(fromGesture: boolean): void;
-  getRejectedGestureCount(): number;
+  reconcileGestureDiagnostics(diagnostics: GestureDiagnosticsSnapshot): void;
+  resetGestureTracking(tableUnmounted: boolean): GestureDiagnosticsSnapshot;
   nextSeed(override?: number): number;
 }
 
-function resetLoadingState(cur: GameStoreState): GameStoreState {
+function resetLoadingState(rt: StoreRuntime, cur: GameStoreState): GameStoreState {
   return {
     ...cur,
     loading: true,
@@ -30,6 +36,7 @@ function resetLoadingState(cur: GameStoreState): GameStoreState {
     notice: null,
     toastMessage: null,
     timers: createEmptyTimers(),
+    gestureDiagnostics: rt.resetGestureTracking(cur.screen !== 'table'),
   };
 }
 
@@ -91,7 +98,7 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
       });
     },
     startMatch: async (seedOverride?: number) => {
-      rt.emit(resetLoadingState(rt.getState()));
+      rt.emit(resetLoadingState(rt, rt.getState()));
       const cur = rt.getState();
       const projection = await engine.newGame({
         preset_id: cur.setupDraft.presetId,
@@ -110,7 +117,7 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
       await rt.persistCurrentGame(projection);
     },
     loadFixture: async (fixtureId: string, seed?: number, presetId?: string) => {
-      rt.emit(resetLoadingState(rt.getState()));
+      rt.emit(resetLoadingState(rt, rt.getState()));
       const projection = await engine.loadFixture({
         fixture_id: fixtureId,
         ...(seed !== undefined ? { seed } : {}),
@@ -120,7 +127,7 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
       rt.applyProjection(projection, false, null);
     },
     loadPosition: async (positionJsonl: string) => {
-      rt.emit(resetLoadingState(rt.getState()));
+      rt.emit(resetLoadingState(rt, rt.getState()));
       const projection = await engine.loadPosition({
         position_jsonl: positionJsonl,
         human_seat: 0,
@@ -143,7 +150,7 @@ export function buildLifecycleMethods(rt: StoreRuntime) {
         });
         return;
       }
-      rt.emit(resetLoadingState(rt.getState()));
+      rt.emit(resetLoadingState(rt, rt.getState()));
       const projection = await engine.loadReplay({
         meta: stored.meta,
         events_jsonl: stored.events_jsonl,

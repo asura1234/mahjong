@@ -17,6 +17,7 @@ import {
   INITIAL_SEED,
   MAX_BOT_STEP_LOOPS,
 } from './constants.js';
+import { createGestureTracker } from './gesture-tracker.js';
 import {
   bareCallAction,
   buildInitialState,
@@ -24,6 +25,7 @@ import {
   isTimerPaused,
   matchesCallKind,
   parseEngineErrorNotice,
+  resolveRearrangeErrorNotice,
   toggleSameSuitSelection,
 } from './store-helpers.js';
 import { buildLifecycleMethods, type StoreRuntime } from './store-lifecycle.js';
@@ -47,7 +49,7 @@ function createStoreRuntime(
 ): StoreRuntime {
   let state = buildInitialState(options.initialPreferences);
   let seedCounter = INITIAL_SEED;
-  let rejectedGestureCount = 0;
+  const gestureTracker = createGestureTracker();
 
   const emit = (next: GameStoreState): void => {
     state = next;
@@ -110,19 +112,16 @@ function createStoreRuntime(
   };
 
   const recordEngineRejection = (fromGesture: boolean): void => {
-    if (fromGesture) {
-      rejectedGestureCount += 1;
-    }
-    const prev = state.gestureDiagnostics;
     emit({
       ...state,
-      gestureDiagnostics: {
-        ...prev,
-        committed_commands_count: fromGesture
-          ? Math.max(0, prev.committed_commands_count - 1)
-          : prev.committed_commands_count,
-        rejected_commands_count: (prev.rejected_commands_count ?? 0) + 1,
-      },
+      gestureDiagnostics: gestureTracker.recordEngineRejection(fromGesture, state.gestureDiagnostics),
+    });
+  };
+
+  const reconcileGestureDiagnostics = (diagnostics: GestureDiagnosticsSnapshot): void => {
+    emit({
+      ...state,
+      gestureDiagnostics: gestureTracker.reconcile(diagnostics, state.gestureDiagnostics),
     });
   };
 
@@ -133,11 +132,12 @@ function createStoreRuntime(
     persistCurrentGame,
     applyProjection,
     recordEngineRejection,
+    reconcileGestureDiagnostics,
+    resetGestureTracking: (tableUnmounted) => gestureTracker.reset(tableUnmounted),
     nextSeed: (override?: number) => {
       seedCounter += 1;
       return override ?? seedCounter;
     },
-    getRejectedGestureCount: () => rejectedGestureCount,
   };
 }
 
@@ -240,7 +240,13 @@ function buildGameplayMethods(rt: StoreRuntime) {
         await rt.persistCurrentGame(result.view);
       } catch (error: unknown) {
         rt.recordEngineRejection(true);
-        rt.emit({ ...rt.getState(), lastError: error instanceof Error ? error.message : String(error), notice: parseEngineErrorNotice(error), toastMessage: null });
+        const cur = rt.getState();
+        rt.emit({
+          ...cur,
+          lastError: error instanceof Error ? error.message : String(error),
+          notice: resolveRearrangeErrorNotice(error, cur),
+          toastMessage: null,
+        });
       }
     },
     undo: async (steps = 1) => {
@@ -326,21 +332,10 @@ export function createGameStore(options: CreateGameStoreOptions): GameStore {
     setOffline: (offline: boolean) => { rt.emit({ ...rt.getState(), offline }); },
     setBackgroundPaused: (paused: boolean) => { rt.emit({ ...rt.getState(), backgroundPaused: paused }); },
     recordGestureDiagnostics: (diagnostics: GestureDiagnosticsSnapshot) => {
-      const cur = rt.getState();
-      const rejectedCount = cur.gestureDiagnostics.rejected_commands_count ?? 0;
-      rt.emit({
-        ...cur,
-        gestureDiagnostics: {
-          ...diagnostics,
-          committed_commands_count: Math.max(
-            0,
-            diagnostics.committed_commands_count - rt.getRejectedGestureCount(),
-          ),
-          rejected_commands_count: rejectedCount,
-        },
-      });
+      rt.reconcileGestureDiagnostics(diagnostics);
     },
-    returnHome: () => { rt.emit({
+    returnHome: () => {
+      rt.emit({
         ...rt.getState(),
         screen: 'home',
         godView: null,
@@ -348,6 +343,8 @@ export function createGameStore(options: CreateGameStoreOptions): GameStore {
         animation: null,
         notice: null,
         toastMessage: null,
-      }); },
+        gestureDiagnostics: rt.resetGestureTracking(true),
+      });
+    },
   };
 }

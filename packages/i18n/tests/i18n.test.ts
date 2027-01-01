@@ -84,10 +84,24 @@ describe('i18n locales and forbidden copy checks', () => {
     const i18n = createMahjongI18n('zh-Hans');
     expect(formatTableNotice(null, i18n)).toBeNull();
     expect(formatTableNotice({ kind: 'violation', code: 'wrong_pong', recovery: 'ForfeitClaim' }, i18n)).toContain('错碰');
+    expect(formatTableNotice({ kind: 'violation', code: 'wrong_chi', recovery: 'ForfeitClaim' }, i18n)).toContain('错吃');
+    expect(formatTableNotice({ kind: 'violation', code: '错吃', recovery: 'ForfeitClaim' }, i18n)).toContain('错吃');
+    expect(formatTableNotice({ kind: 'violation', code: 'WRONG_CHI', recovery: 'ForfeitClaim' }, i18n)).toContain('错吃');
     expect(formatTableNotice({ kind: 'violation', code: 'missed_discard', recovery: 'RetrySameObligation' }, i18n)).toContain('漏打');
     expect(formatTableNotice({ kind: 'violation', code: 'unknown_code' }, i18n)).toContain('600');
     expect(formatTableNotice({ kind: 'error', code: 'impossible_action', ruleId: 'ding_que' }, i18n)).toContain('定缺');
+    expect(formatTableNotice({ kind: 'error', code: 'auto_sort_locked' }, i18n)).toContain('自动理牌');
     expect(formatTableNotice({ kind: 'error', code: 'stale_decision' }, i18n)).toContain('状态已更新');
     expect(formatTableNotice({ kind: 'error', code: 'unmapped_code', ruleId: 'unmapped_rule' }, i18n)).toContain('重试');
+
+    for (const locale of SUPPORTED_LOCALES) {
+      const locI18n = createMahjongI18n(locale);
+      const chiMsg = formatTableNotice({ kind: 'violation', code: '错吃' }, locI18n);
+      const autoSortMsg = formatTableNotice({ kind: 'error', code: 'auto_sort_locked' }, locI18n);
+      expect(chiMsg).not.toBeNull();
+      expect(autoSortMsg).not.toBeNull();
+      expect(chiMsg).not.toBe(formatTableNotice({ kind: 'violation', code: 'unknown_code' }, locI18n));
+      expect(autoSortMsg).not.toBe(formatTableNotice({ kind: 'error', code: 'generic' }, locI18n));
+    }
   });
 });

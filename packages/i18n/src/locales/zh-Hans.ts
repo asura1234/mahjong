@@ -95,6 +95,7 @@ export const zhHans = {
     errors: {
       ding_que: '须先打完定缺花色的牌，方可打出其他花色。',
       missed_win: '过胡后本巡暂不可胡此牌。',
+      auto_sort_locked: '当前为自动理牌模式，无法手动调整手牌顺序。',
       invalid_argument: '当前操作无效，请重新选择。',
       wrong_phase: '当前阶段无法执行该操作。',
       stale_decision: '牌局状态已更新，请重新操作。',

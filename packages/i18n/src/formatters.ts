@@ -7,12 +7,17 @@ const VIOLATION_CODE_KEYS: Readonly<Record<string, string>> = {
   wrong_chi: 'table.violations.wrong_chi',
   false_win: 'table.violations.false_win',
   missed_discard: 'table.violations.missed_discard',
+  错碰: 'table.violations.wrong_pong',
+  错杠: 'table.violations.wrong_kong',
+  错吃: 'table.violations.wrong_chi',
+  诈胡: 'table.violations.false_win',
   漏打: 'table.violations.missed_discard',
 };
 
 const ERROR_CODE_KEYS: Readonly<Record<string, string>> = {
   ding_que: 'table.errors.ding_que',
   missed_win: 'table.errors.missed_win',
+  auto_sort_locked: 'table.errors.auto_sort_locked',
   invalid_argument: 'table.errors.invalid_argument',
   wrong_phase: 'table.errors.wrong_phase',
   stale_decision: 'table.errors.stale_decision',
@@ -26,7 +31,10 @@ export function formatTableNotice(notice: TableNotice | null, i18n: I18nInstance
     return null;
   }
   if (notice.kind === 'violation') {
-    const key = VIOLATION_CODE_KEYS[notice.code] ?? 'table.violations.generic';
+    const key =
+      VIOLATION_CODE_KEYS[notice.code] ??
+      VIOLATION_CODE_KEYS[notice.code.toLowerCase()] ??
+      'table.violations.generic';
     const base = i18n.t(key);
     if (notice.recovery === 'ForfeitClaim') {
       return `${base} ${i18n.t('table.violations.resumeForfeit')}`;

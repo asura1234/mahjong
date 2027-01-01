@@ -95,6 +95,7 @@ export const en = {
     errors: {
       ding_que: 'Discard all void-suit tiles before playing another suit.',
       missed_win: 'Cannot claim this win until your next turn.',
+      auto_sort_locked: 'Automatic sorting is active; switch to manual sorting to rearrange tiles.',
       invalid_argument: 'Invalid selection; please choose again.',
       wrong_phase: 'Action is not available in the current phase.',
       stale_decision: 'Table state changed; please try again.',

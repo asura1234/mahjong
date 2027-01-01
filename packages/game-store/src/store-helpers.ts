@@ -7,6 +7,7 @@ import type {
 } from '@mahjong/ui-contract';
 
 import { EXCHANGE_TILE_COUNT } from './constants.js';
+import { createEmptyGestureDiagnostics } from './gesture-tracker.js';
 import { clampResponseTimerSeconds, createEmptyTimers } from './timers.js';
 import {
   DEFAULT_PREFERENCES,
@@ -56,12 +57,7 @@ export function buildInitialState(initialPreferences?: Partial<UserPreferences>)
     notice: null,
     toastMessage: null,
     lastError: null,
-    gestureDiagnostics: {
-      committed_commands_count: 0,
-      rejected_commands_count: 0,
-      cancelled_gestures_count: 0,
-      active_pointer_owners: [],
-    },
+    gestureDiagnostics: createEmptyGestureDiagnostics(),
   };
 }
 
@@ -182,4 +178,22 @@ export function parseEngineErrorNotice(error: unknown): TableNotice {
     }
   }
   return { kind: 'error', code: 'generic' };
+}
+
+export function resolveRearrangeErrorNotice(error: unknown, state: GameStoreState): TableNotice {
+  const parsed = parseEngineErrorNotice(error);
+  const decision = state.projection?.human_decision;
+  const canArrangeOnTurn =
+    decision?.legal_actions.some((a) => typeof a === 'object' && 'Arrange' in a) ?? false;
+  if (
+    parsed.kind === 'error' &&
+    parsed.code === 'wrong_phase' &&
+    state.projection?.phase === 'discard' &&
+    decision !== null &&
+    decision !== undefined &&
+    !canArrangeOnTurn
+  ) {
+    return { kind: 'error', code: 'auto_sort_locked' };
+  }
+  return parsed;
 }

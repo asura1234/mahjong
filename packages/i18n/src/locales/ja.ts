@@ -95,6 +95,7 @@ export const ja = {
     errors: {
       ding_que: '定缺の色の牌を先に切ってください。',
       missed_win: '見逃し後は次のツモまで和了できません。',
+      auto_sort_locked: '自動理牌モードのため手牌を手動で並べ替えられません。',
       invalid_argument: '選択が無効です。もう一度選んでください。',
       wrong_phase: '現在の場面ではこの操作はできません。',
       stale_decision: '卓の状態が更新されました。やり直してください。',

@@ -95,6 +95,7 @@ export const ko = {
     errors: {
       ding_que: '결색 무늬의 패를 먼저 버려야 합니다.',
       missed_win: '패스 후 다음 차례 전까지 화료할 수 없습니다.',
+      auto_sort_locked: '자동 정렬 모드에서는 패 순서를 수동으로 바꿀 수 없습니다.',
       invalid_argument: '유효하지 않은 선택입니다. 다시 선택하세요.',
       wrong_phase: '현재 단계에서는 실행할 수 없습니다.',
       stale_decision: '테이블 상태가 변경되었습니다. 다시 시도하세요.',
