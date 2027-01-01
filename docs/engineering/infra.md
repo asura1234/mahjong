@@ -4,14 +4,14 @@ Give developers, coding agents and CI two commands at the repository root. **`./
 
 ## Available today
 
-Run these commands at the repository root with Python 3.11+ and Rust installed.
+Run these commands at the repository root with Python 3.11+, Rust, Node 22+ and pnpm 10 installed. `./test lint`, `./test unit` and `./test coverage` are change-aware by default (comparing against `merge-base(origin/main, HEAD)` plus staged, unstaged and untracked files, falling back to all domains if the base ref is unavailable) and accept `--all`, `--rust-only`, `--ts-only`, `--python-only` and `--base <ref>`.
 
 | Command | Behavior |
 | --- | --- |
 | `./run build [engine]` | Build the headless Rust workspace in release mode and print the `mahjong-bench` path without launching it. Use `--debug` for a debug build. |
-| `./test lint` | Check Rust formatting, strict library and binary Clippy, all-target Clippy with test allowances, Rust file lengths and Python syntax. The limits and allowances live in `.mahjong/lint-policy.toml`. |
-| `./test unit` | Run workspace tests and four Python suites. Select `--rust-only`, `--python-only` or a Rust `--release` build. |
-| `./test coverage` | Enforce the aggregate production Rust line floor in `.mahjong/coverage-policy.json`. Install the matching LLVM tools with `rustup component add llvm-tools-preview`. |
+| `./test lint` | Check affected Rust (rustfmt, strict lib/bin Clippy, all-target Clippy, 800-line file cap), TypeScript (`tsc --noEmit`, ESLint anti-slop & modular import boundaries, `knip` dead-code check, 800-line prod file cap) and Python syntax gates. Limits and allowances live in `.mahjong/lint-policy.toml`. |
+| `./test unit` | Run affected Rust workspace tests (`--release` optional), TypeScript Vitest tests (`vitest.coverage.config.ts`) and four Python unittest suites. |
+| `./test coverage` | Enforce the 70% aggregate production Rust line floor (LLVM) and 90% per-file TypeScript floor (Vitest V8) configured in `.mahjong/coverage-policy.json`. Install Rust LLVM tools with `rustup component add llvm-tools-preview`. |
 
 Coverage counts each executable source line once, excluding tests and the verification crate. The gate removes inline test modules and helpers from LLVM’s line records and writes per-file and per-crate results to `temp/coverage/summary.json`. Three parallel batch tests run separately in release mode because LLVM counters can trigger the worker watchdog. They must pass and contribute no coverage.
 
