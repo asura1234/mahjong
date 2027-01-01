@@ -51,15 +51,16 @@ function isWorkerResponse(value: unknown): value is WorkerResponse {
   );
 }
 
-function isWorkerRequest(value: unknown): value is WorkerRequest {
+function isWorkerEnvelope(
+  value: unknown,
+): value is { readonly id: number; readonly method: string; readonly payload: unknown } {
   return (
     value !== null &&
     typeof value === 'object' &&
     'id' in value &&
     typeof value.id === 'number' &&
     'method' in value &&
-    typeof value.method === 'string' &&
-    Object.hasOwn(WORKER_DISPATCH, value.method)
+    typeof value.method === 'string'
   );
 }
 
@@ -211,10 +212,22 @@ export function attachWorkerEngineHost(
   const bridge = createWasmEngineBridge(wasm, logger);
 
   const onMessage = (event: { readonly data: unknown }): void => {
-    if (!isWorkerRequest(event.data)) {
+    if (!isWorkerEnvelope(event.data)) {
       return;
     }
-    const req = event.data;
+    if (!Object.hasOwn(WORKER_DISPATCH, event.data.method)) {
+      const response: WorkerResponse = {
+        id: event.data.id,
+        ok: false,
+        error: {
+          code: 'unknown_method',
+          message: `Unknown engine RPC method: ${event.data.method}`,
+        },
+      };
+      port.postMessage(response);
+      return;
+    }
+    const req = event.data as WorkerRequest;
     void dispatchToBridge(bridge, req).then(
       (result) => {
         const response: WorkerResponse = { id: req.id, ok: true, result };

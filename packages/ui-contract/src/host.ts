@@ -152,6 +152,19 @@ export interface QaInspectSnapshot {
   readonly visible_text?: readonly string[];
 }
 
+export interface ElectronLaunchInfo {
+  readonly sessionId: string;
+  readonly fixtureId: string | null;
+  readonly seed: number | null;
+}
+
+export interface ElectronPreloadApi {
+  readonly invokeEngine: (method: string, payload?: unknown) => Promise<unknown>;
+  readonly invokeStorage: (method: string, payload?: unknown) => Promise<unknown>;
+  readonly getLaunchInfo: () => Promise<ElectronLaunchInfo>;
+  readonly emitLog: (record: LogRecord) => void;
+}
+
 export interface QaBridge {
   inspect(options?: QaInspectOptions): QaInspectSnapshot;
   loadFixture(fixtureId: string, seed?: number, presetId?: string): Promise<QaInspectSnapshot>;

@@ -19,7 +19,11 @@ function readFlag(argv: readonly string[], name: string): string | null {
     return null;
   }
   const value = argv[index + 1];
-  return value !== undefined && !value.startsWith('--') ? value : null;
+  if (value === undefined || value.startsWith('--')) {
+    return null;
+  }
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 export function parseElectronCliArgs(argv: readonly string[]): ElectronLaunchOptions {
@@ -35,8 +39,10 @@ export function parseElectronCliArgs(argv: readonly string[]): ElectronLaunchOpt
   const dpr = parsedDpr !== null && Number.isFinite(parsedDpr) && parsedDpr > 0 ? parsedDpr : null;
 
   const seedRaw = readFlag(argv, '--seed');
-  const parsedSeed = seedRaw !== null ? Number(seedRaw) : null;
-  const seed = parsedSeed !== null && Number.isFinite(parsedSeed) ? Math.round(parsedSeed) : null;
+  const seed =
+    seedRaw !== null && /^\d+$/.test(seedRaw) && Number.isSafeInteger(Number(seedRaw))
+      ? Number(seedRaw)
+      : null;
 
   const rawProfile = readFlag(argv, '--profile');
   return {

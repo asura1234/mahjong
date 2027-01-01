@@ -1,8 +1,7 @@
 {
   "extends": "../../tsconfig.base.json",
   "compilerOptions": {
-    "noEmit": false,
-    "outDir": "./dist/node",
+    "noEmit": true,
     "rootDir": "../..",
     "declaration": false,
     "sourceMap": true

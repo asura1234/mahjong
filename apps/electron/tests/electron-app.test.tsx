@@ -23,8 +23,10 @@ const mocks = vi.hoisted(() => ({
   killWorkerMock: vi.fn(),
   appQuitMock: vi.fn(),
   appSetPathMock: vi.fn(),
+  appGetPathMock: vi.fn(() => '/tmp/mock-userdata'),
   appendSwitchMock: vi.fn(),
   dockHideMock: vi.fn(),
+  setWindowOpenHandlerMock: vi.fn(),
   ipcRendererInvokeMock: vi.fn(() => Promise.resolve({ ok: true })),
   ipcRendererSendMock: vi.fn(),
 }));
@@ -51,6 +53,7 @@ const {
 vi.mock('electron', () => ({
   app: {
     setPath: mocks.appSetPathMock,
+    getPath: mocks.appGetPathMock,
     commandLine: { appendSwitch: mocks.appendSwitchMock },
     whenReady: () => Promise.resolve(),
     dock: { hide: mocks.dockHideMock },
@@ -63,6 +66,9 @@ vi.mock('electron', () => ({
     public once(ev: string, fn: () => void): void {
       mocks.windowListeners.set(ev, fn);
     }
+    public webContents = {
+      setWindowOpenHandler: mocks.setWindowOpenHandlerMock,
+    };
     public showInactive = mocks.showInactiveMock;
     public loadURL = mocks.loadUrlMock;
     public loadFile = mocks.loadFileMock;
@@ -230,6 +236,11 @@ describe('apps/electron main, preload, utility worker, and renderer host', () =>
     const sink = createNdjsonFileLogSink(logPath);
     sink.emit(sampleRecord);
     sink.emit({ ...sampleRecord, seq: 2 });
+    // Malformed non-object and circular payloads are ignored cleanly without throwing.
+    sink.emit(null as unknown as LogRecord);
+    const circular: Record<string, unknown> = { ...sampleRecord };
+    circular['self'] = circular;
+    sink.emit(circular as unknown as LogRecord);
     expect(fs.readFileSync(logPath, 'utf8').trim().split('\n')).toHaveLength(2);
   });
 
@@ -309,6 +320,12 @@ describe('apps/electron main, preload, utility worker, and renderer host', () =>
     });
 
     const p1 = engineRpc({}, 'listPresets', undefined) as Promise<unknown>;
+    expect(workerPosted[0]).toEqual({
+      id: 1,
+      channel: 'engine',
+      method: 'listPresets',
+      payload: undefined,
+    });
     onWorkerMsg({
       __mahjong_log__: {
         ts: '2027-01-01T00:00:00.000Z',
@@ -327,12 +344,33 @@ describe('apps/electron main, preload, utility worker, and renderer host', () =>
     expect(await p1).toEqual(['p1']);
 
     const p2 = storageRpc({}, 'listGames', undefined) as Promise<unknown>;
-    onWorkerMsg({ id: 2, ok: false, error: { message: 'disk err' } });
+    onWorkerMsg({ id: 2, ok: false, error: { code: 'storage_error', message: 'disk err' } });
     await expect(p2).rejects.toThrow('disk err');
 
     const p3 = storageRpc({}, 'listGames', undefined) as Promise<unknown>;
     onWorkerMsg({ id: 3, ok: false });
     await expect(p3).rejects.toThrow('Utility process error');
+
+    // Verify logSink wrote main, renderer, and utility log lines.
+    const writtenLines = fs.readFileSync(logPath, 'utf8').trim().split('\n');
+    expect(writtenLines.length).toBeGreaterThanOrEqual(3);
+    // Verify window open handler denies popups.
+    const openHandler = mocks.setWindowOpenHandlerMock.mock.calls[0]?.[0] as
+      | (() => { readonly action: string })
+      | undefined;
+    expect(openHandler?.()).toEqual({ action: 'deny' });
+
+    // Verify exited worker rejects subsequent IPC calls immediately.
+    const onExit = workerListeners.get('exit');
+    onExit?.(0);
+    await expect(engineRpc({}, 'listPresets', undefined) as Promise<unknown>).rejects.toThrow(
+      'Utility process has exited',
+    );
+
+    // Invalid URL format rejects before loading BrowserWindow.
+    await expect(bootElectronApp(['electron', 'main.mjs', '--url', 'not-a-url'])).rejects.toThrow(
+      'Invalid renderer URL',
+    );
 
     appListeners.get('window-all-closed')?.();
     expect(killWorkerMock).toHaveBeenCalled();
@@ -447,6 +485,8 @@ describe('apps/electron main, preload, utility worker, and renderer host', () =>
     expect((await sendRpc(25, 'storage', 'rebuildIndex')).ok).toBe(true);
     expect((await sendRpc(26, 'storage', 'deleteGame', 'u-1')).ok).toBe(true);
     expect((await sendRpc(27, 'storage', 'noSuchStorage')).ok).toBe(false);
+    expect((await sendRpc(28, 'storage', 'loadGame', 123)).ok).toBe(false);
+    expect((await sendRpc(29, 'storage', 'deleteGame', 'sub/escape')).ok).toBe(false);
   });
 
   it('builds Electron renderer host bindings, renders AppRoot, and mounts mountElectronApp', async () => {
@@ -480,9 +520,9 @@ describe('apps/electron main, preload, utility worker, and renderer host', () =>
     expect(emitLog).toHaveBeenCalledTimes(1);
     expect(bundle.getRecordedLogs()).toHaveLength(1);
 
-    // Exercise every proxy method on engine & storage ports.
-    await bundle.host.engine.engineVersion();
-    await bundle.host.engine.listPresets();
+    // Exercise every proxy method on engine & storage ports and verify IPC delegation.
+    expect(await bundle.host.engine.engineVersion()).toBe('ok');
+    expect(await bundle.host.engine.listPresets()).toEqual([]);
     await bundle.host.engine.presetSummary('sichuan-xuezhan');
     await bundle.host.engine.listFixtures();
     await bundle.host.engine.newGame({ preset_id: 'sichuan-xuezhan', seed: 1, human_seat: 0 });
@@ -500,8 +540,11 @@ describe('apps/electron main, preload, utility worker, and renderer host', () =>
     await bundle.host.engine.undo({ steps: 1 });
     await bundle.host.engine.exportReplay();
     await bundle.host.engine.dispose();
+    expect(invokeEngine).toHaveBeenCalledTimes(19);
+    expect(invokeEngine).toHaveBeenCalledWith('presetSummary', 'sichuan-xuezhan');
+    expect(invokeEngine).toHaveBeenCalledWith('submitAction', { action: 'Pass' });
 
-    await bundle.host.storage.listGames();
+    expect(await bundle.host.storage.listGames()).toEqual([]);
     await bundle.host.storage.loadGame('g1');
     await bundle.host.storage.saveGame({
       summary: {
@@ -519,6 +562,9 @@ describe('apps/electron main, preload, utility worker, and renderer host', () =>
     });
     await bundle.host.storage.deleteGame('g1');
     await bundle.host.storage.rebuildIndex();
+    expect(invokeStorage).toHaveBeenCalledTimes(5);
+    expect(invokeStorage).toHaveBeenCalledWith('loadGame', 'g1');
+    expect(invokeStorage).toHaveBeenCalledWith('deleteGame', 'g1');
 
     // Render AppRoot and mountElectronApp with #root present (no initialFixtureId).
     window.mahjongElectron = {

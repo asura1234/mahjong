@@ -1,17 +1,18 @@
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 
-import { createNodeWasmEngineBridge } from '@mahjong/engine-bridge/host';
+import { attachWorkerEngineHost, type MessagePortLike } from '@mahjong/engine-bridge';
+import { loadNodeWasmModule } from '@mahjong/engine-bridge/host';
 import { createNodeFileGameStorage } from '@mahjong/game-storage/host';
 import {
   createStructuredLogger,
   type LogRecord,
+  type StorageHostPort,
   type StoredGamePayload,
 } from '@mahjong/ui-contract';
 
 interface UtilityRequest {
   readonly id: number;
-  readonly channel: 'engine' | 'storage';
+  readonly channel: string;
   readonly method: string;
   readonly payload: unknown;
 }
@@ -28,24 +29,94 @@ interface ParentPortLike {
   on(event: 'message', listener: (messageEvent: { readonly data: unknown }) => void): void;
 }
 
-const currentDir = path.dirname(fileURLToPath(import.meta.url));
+class UtilityRpcError extends Error {
+  public readonly code: string;
+
+  public constructor(code: string, message: string) {
+    super(message);
+    this.name = 'UtilityRpcError';
+    this.code = code;
+  }
+}
+
+const SAFE_GAME_ID_RE = /^[A-Za-z0-9._-]+$/;
+
+function readCliArg(argv: readonly string[], name: string): string | undefined {
+  const idx = argv.indexOf(name);
+  if (idx === -1) {
+    return undefined;
+  }
+  const value = argv[idx + 1];
+  return value !== undefined && !value.startsWith('--') && value.trim().length > 0
+    ? value.trim()
+    : undefined;
+}
+
+function assertValidGameId(value: unknown, gamesRoot: string): string {
+  if (typeof value !== 'string') {
+    throw new UtilityRpcError('invalid_argument', 'Invalid storage gameId: expected string');
+  }
+  const trimmed = value.trim();
+  if (
+    trimmed.length === 0 ||
+    trimmed === '.' ||
+    trimmed === '..' ||
+    trimmed.includes('/') ||
+    trimmed.includes('\\') ||
+    !SAFE_GAME_ID_RE.test(trimmed)
+  ) {
+    throw new UtilityRpcError('invalid_argument', `Invalid storage gameId: ${value}`);
+  }
+  const resolved = path.resolve(gamesRoot, trimmed);
+  const rel = path.relative(gamesRoot, resolved);
+  if (rel.length === 0 || rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new UtilityRpcError('invalid_argument', `Storage gameId escapes root: ${value}`);
+  }
+  return trimmed;
+}
+
+async function dispatchStorage(
+  method: string,
+  payload: unknown,
+  storage: StorageHostPort,
+  gamesRoot: string,
+): Promise<unknown> {
+  switch (method) {
+    case 'listGames':
+      return storage.listGames();
+    case 'loadGame':
+      return storage.loadGame(assertValidGameId(payload, gamesRoot));
+    case 'saveGame': {
+      const candidate =
+        payload !== null && typeof payload === 'object'
+          ? (payload as { readonly summary?: { readonly game_id?: unknown } })
+          : undefined;
+      assertValidGameId(candidate?.summary?.game_id, gamesRoot);
+      return storage.saveGame(payload as StoredGamePayload);
+    }
+    case 'deleteGame':
+      return storage.deleteGame(assertValidGameId(payload, gamesRoot));
+    case 'rebuildIndex':
+      return storage.rebuildIndex();
+    default:
+      throw new UtilityRpcError('unknown_method', `Unknown storage RPC method: ${method}`);
+  }
+}
+
 export function startUtilityWorkerHost(
   argv: readonly string[] = process.argv,
   parentPort: ParentPortLike | undefined = (
     process as unknown as { readonly parentPort?: ParentPortLike }
   ).parentPort,
 ): void {
-  const profileIdx = argv.indexOf('--profile');
-  const profileArg = profileIdx !== -1 ? argv[profileIdx + 1] : undefined;
+  const profileArg = readCliArg(argv, '--profile');
   const profileDir =
-    profileArg ?? path.resolve(currentDir, '..', '..', '..', '..', '..', 'temp', 'electron-profile');
-
-  const wasmIdx = argv.indexOf('--wasm-path');
-  const wasmPath = wasmIdx !== -1 ? argv[wasmIdx + 1] : undefined;
-
-  const sessionIdx = argv.indexOf('--session-id');
-  const sessionArg = sessionIdx !== -1 ? argv[sessionIdx + 1] : undefined;
-  const sessionId = sessionArg ?? `utility-${String(process.pid)}`;
+    profileArg !== undefined
+      ? path.resolve(profileArg)
+      : path.resolve(process.cwd(), 'temp', 'electron-profile');
+  const gamesRoot = path.join(profileDir, 'games');
+  const wasmPath = readCliArg(argv, '--wasm-path');
+  const sessionId = readCliArg(argv, '--session-id') ?? `utility-${String(process.pid)}`;
 
   const logger = createStructuredLogger({
     sessionId,
@@ -59,81 +130,61 @@ export function startUtilityWorkerHost(
     },
   });
 
-  const engine = createNodeWasmEngineBridge(logger, wasmPath);
-  const storage = createNodeFileGameStorage(profileDir, logger);
-
-  const engineDispatch: Readonly<Record<string, (payload: unknown) => Promise<unknown>>> = {
-    engineVersion: () => engine.engineVersion(),
-    listPresets: () => engine.listPresets(),
-    presetSummary: (p) => engine.presetSummary(p as string),
-    listFixtures: () => engine.listFixtures(),
-    newGame: (p) => engine.newGame(p as Parameters<typeof engine.newGame>[0]),
-    loadReplay: (p) => engine.loadReplay(p as Parameters<typeof engine.loadReplay>[0]),
-    loadPosition: (p) => engine.loadPosition(p as Parameters<typeof engine.loadPosition>[0]),
-    loadFixture: (p) => engine.loadFixture(p as Parameters<typeof engine.loadFixture>[0]),
-    seatView: () => engine.seatView(),
-    godView: () => engine.godView(),
-    visibleSince: (p) => engine.visibleSince(p as boolean),
-    classifyAction: (p) => engine.classifyAction(p as Parameters<typeof engine.classifyAction>[0]),
-    submitAction: (p) => engine.submitAction(p as Parameters<typeof engine.submitAction>[0]),
-    rearrange: (p) => engine.rearrange(p as Parameters<typeof engine.rearrange>[0]),
-    expireHuman: (p) => engine.expireHuman(p as Parameters<typeof engine.expireHuman>[0]),
-    stepBots: (p) => engine.stepBots(p as Parameters<typeof engine.stepBots>[0]),
-    undo: (p) => engine.undo(p as Parameters<typeof engine.undo>[0]),
-    exportReplay: () => engine.exportReplay(),
-    dispose: () => engine.dispose(),
-  };
-
-  const dispatchStorage = async (method: string, payload: unknown): Promise<unknown> => {
-    switch (method) {
-      case 'listGames':
-        return storage.listGames();
-      case 'loadGame':
-        return storage.loadGame(payload as string);
-      case 'saveGame':
-        return storage.saveGame(payload as StoredGamePayload);
-      case 'deleteGame':
-        return storage.deleteGame(payload as string);
-      case 'rebuildIndex':
-        return storage.rebuildIndex();
-      default:
-        throw new Error(`Unknown storage RPC method: ${method}`);
-    }
-  };
-
-  const runRequest = (req: UtilityRequest): Promise<unknown> => {
-    if (req.channel !== 'engine') {
-      return dispatchStorage(req.method, req.payload);
-    }
-    const engineHandler = engineDispatch[req.method];
-    if (engineHandler === undefined) {
-      return Promise.reject(new Error(`Unknown engine RPC method: ${req.method}`));
-    }
-    return engineHandler(req.payload);
-  };
-
   if (parentPort === undefined) {
     return;
   }
+
+  let engineListener: ((event: { readonly data: unknown }) => void) | null = null;
+  const enginePort: MessagePortLike = {
+    postMessage: (message: unknown) => {
+      parentPort.postMessage(message);
+    },
+    addEventListener: (_type, listener) => {
+      engineListener = listener;
+    },
+    removeEventListener: () => {
+      engineListener = null;
+    },
+  };
+  attachWorkerEngineHost(loadNodeWasmModule(wasmPath), enginePort, logger);
+  const storage = createNodeFileGameStorage(profileDir, logger);
+
   parentPort.on('message', (event) => {
     const raw: unknown = event.data;
     if (raw === null || typeof raw !== 'object' || !('id' in raw) || typeof raw.id !== 'number') {
       return;
     }
     const req = raw as UtilityRequest;
-    void runRequest(req).then(
+    if (req.channel === 'engine') {
+      engineListener?.({
+        data: { id: req.id, method: req.method, payload: req.payload },
+      });
+      return;
+    }
+    if (req.channel !== 'storage') {
+      const message = `Unknown utility RPC channel: ${req.channel}`;
+      logger.warn('utility-rpc', message, { channel: req.channel });
+      const res: UtilityResponse = {
+        id: req.id,
+        ok: false,
+        error: { code: 'invalid_channel', message },
+      };
+      parentPort.postMessage(res);
+      return;
+    }
+    void dispatchStorage(req.method, req.payload, storage, gamesRoot).then(
       (result) => {
         const res: UtilityResponse = { id: req.id, ok: true, result };
         parentPort.postMessage(res);
       },
       (err: unknown) => {
+        const code = err instanceof UtilityRpcError ? err.code : 'storage_error';
+        const message = err instanceof Error ? err.message : String(err);
+        logger.error('utility-storage', 'Storage RPC failed', { method: req.method, code, message });
         const res: UtilityResponse = {
           id: req.id,
           ok: false,
-          error: {
-            code: 'utility_error',
-            message: err instanceof Error ? err.message : String(err),
-          },
+          error: { code, message },
         };
         parentPort.postMessage(res);
       },

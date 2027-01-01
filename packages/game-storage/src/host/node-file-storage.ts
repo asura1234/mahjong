@@ -45,11 +45,13 @@ export function createNodeFileGameStorage(
       await prev;
       await work();
     })();
-    const tail = next.finally(() => {
-      if (gameQueues.get(key) === tail) {
-        gameQueues.delete(key);
-      }
-    });
+    const tail = next
+      .catch(() => undefined)
+      .finally(() => {
+        if (gameQueues.get(key) === tail) {
+          gameQueues.delete(key);
+        }
+      });
     gameQueues.set(key, tail);
     return next;
   };
@@ -60,7 +62,10 @@ export function createNodeFileGameStorage(
       await prev;
       return work();
     })();
-    indexQueue = next.then(() => undefined);
+    indexQueue = next.then(
+      () => undefined,
+      () => undefined,
+    );
     return next;
   };
 

@@ -1,6 +1,7 @@
 import {
   createStructuredLogger,
   type ClockPort,
+  type ElectronPreloadApi,
   type EngineHostPort,
   type FixtureId,
   type IdGeneratorPort,
@@ -10,20 +11,9 @@ import {
   type StorageHostPort,
 } from '@mahjong/ui-contract';
 
-interface ElectronPreloadBridge {
-  readonly invokeEngine: (method: string, payload?: unknown) => Promise<unknown>;
-  readonly invokeStorage: (method: string, payload?: unknown) => Promise<unknown>;
-  readonly getLaunchInfo: () => Promise<{
-    readonly sessionId: string;
-    readonly fixtureId: string | null;
-    readonly seed: number | null;
-  }>;
-  readonly emitLog: (record: LogRecord) => void;
-}
-
 declare global {
   interface Window {
-    mahjongElectron?: ElectronPreloadBridge;
+    mahjongElectron?: ElectronPreloadApi;
     __MAHJONG_LOGS__?: LogRecord[];
   }
 }
@@ -119,7 +109,9 @@ export async function createElectronHostBindings(): Promise<ElectronHostBundle> 
     idGen,
     logger,
     logAdapter,
-    ...(info.fixtureId !== null ? { initialFixtureId: info.fixtureId as FixtureId } : {}),
+    ...(info.fixtureId !== null && info.fixtureId.length > 0
+      ? { initialFixtureId: info.fixtureId as FixtureId }
+      : {}),
     ...(info.seed !== null ? { initialSeed: info.seed } : {}),
   };
 
