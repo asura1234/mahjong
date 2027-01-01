@@ -20,6 +20,16 @@ const LOCALE_MAP: Readonly<Record<string, string>> = {
   ko: 'ko',
 };
 
+const SUPPORTED_SETTING_KEYS: ReadonlySet<string> = new Set([
+  'discardTimerSeconds',
+  'responseTimerSeconds',
+  'promptsEnabled',
+  'tileFaceStyle',
+  'feltColor',
+  'tileBackColor',
+  'locale',
+]);
+
 async function applySettingControl(page: Page, key: string, value: string): Promise<void> {
   if (key === 'discardTimerSeconds') {
     await page.locator('[data-testid="setting-discard-timer"]').selectOption(value);
@@ -34,10 +44,18 @@ async function applySettingControl(page: Page, key: string, value: string): Prom
   } else if (key === 'tileFaceStyle') {
     await page.locator('[data-testid="setting-tile-face-style"]').selectOption(value);
   } else if (key === 'feltColor') {
-    await page.locator(`[data-testid="setting-felt-${value.replace('#', '')}"]`).first().click();
+    const swatch = page.locator(`[data-testid="setting-felt-${value.replace('#', '').toLowerCase()}"]`).first();
+    if ((await swatch.count()) === 0) {
+      throw new Error(`Unsupported feltColor swatch: ${value}`);
+    }
+    await swatch.click();
   } else if (key === 'tileBackColor') {
-    await page.locator(`[data-testid="setting-back-${value.replace('#', '')}"]`).first().click();
-  } else if (key === 'locale') {
+    const swatch = page.locator(`[data-testid="setting-back-${value.replace('#', '').toLowerCase()}"]`).first();
+    if ((await swatch.count()) === 0) {
+      throw new Error(`Unsupported tileBackColor swatch: ${value}`);
+    }
+    await swatch.click();
+  } else {
     await page.locator('[data-testid="setting-language"]').selectOption(LOCALE_MAP[value] ?? value);
   }
 }
@@ -51,6 +69,16 @@ export async function runSettingCommand(
 ): Promise<QaCommandResponse> {
   const cmd = `setting ${key} ${value} --panel ${panel}`;
   const before = await inspectPage(page, session);
+  if (!SUPPORTED_SETTING_KEYS.has(key)) {
+    return {
+      status: 'rejected',
+      command_dispatched: cmd,
+      reason: `Unsupported setting key "${key}"`,
+      before,
+      after: before,
+      artifacts: buildLogArtifacts(session),
+    };
+  }
   const openBtn = panel === 'table' ? '[data-testid="hud-settings-btn"]' : '[data-testid="home-settings-btn"]';
   const hadModal = before.modal_kind === 'settings';
   if (!hadModal) {
@@ -67,9 +95,12 @@ export async function runSettingCommand(
     await page.locator(openBtn).click();
     await page.waitForTimeout(WAIT_SHORT_MS);
   }
-  await applySettingControl(page, key, value);
-  if (!hadModal && (await page.locator('[data-testid="settings-close-btn"]').count()) > 0) {
-    await page.locator('[data-testid="settings-close-btn"]').click();
+  try {
+    await applySettingControl(page, key, value);
+  } finally {
+    if (!hadModal && (await page.locator('[data-testid="settings-close-btn"]').count()) > 0) {
+      await page.locator('[data-testid="settings-close-btn"]').click();
+    }
   }
   await page.waitForTimeout(WAIT_SETTLE_MS);
   const after = await inspectPage(page, session);
@@ -114,15 +145,26 @@ export async function runViewportCommand(
   viewportRaw: string,
   dpr?: number,
 ): Promise<QaCommandResponse> {
+  const cmd =
+    dpr !== undefined ? `viewport ${viewportRaw} --dpr ${String(dpr)}` : `viewport ${viewportRaw}`;
   const before = await inspectPage(page, session);
+  if (dpr !== undefined && (!Number.isFinite(dpr) || dpr <= 0)) {
+    return {
+      status: 'rejected',
+      command_dispatched: cmd,
+      reason: `Invalid DPR value: ${String(dpr)}`,
+      before,
+      after: before,
+      artifacts: buildLogArtifacts(session),
+    };
+  }
   const size = parseViewport(viewportRaw);
-  const hasExplicitDpr = dpr !== undefined && Number.isFinite(dpr) && dpr > 0;
   const sameDimensions =
     before.viewport.width === size.width && before.viewport.height === size.height;
   if (!sameDimensions) {
     await page.setViewportSize(size);
   }
-  if (hasExplicitDpr) {
+  if (dpr !== undefined) {
     await applyCdpDeviceMetrics(page, size, dpr, true);
   } else {
     const active = getActiveCdpDeviceMetrics(page);
@@ -134,7 +176,7 @@ export async function runViewportCommand(
   const after = await inspectPage(page, session);
   return {
     status: 'ok',
-    command_dispatched: dpr !== undefined ? `viewport ${viewportRaw} --dpr ${String(dpr)}` : `viewport ${viewportRaw}`,
+    command_dispatched: cmd,
     before,
     after,
     artifacts: buildLogArtifacts(session),
@@ -149,9 +191,31 @@ export async function runViewModeCommand(
   const cmd = `view-mode ${mode}`;
   const before = await inspectPage(page, session);
   if (mode === 'god' && !before.god_view_open) {
-    await page.locator('[data-testid="hud-god-view-btn"]').click();
+    const btn = page.locator('[data-testid="hud-god-view-btn"]').first();
+    if ((await btn.count()) === 0) {
+      return {
+        status: 'rejected',
+        command_dispatched: cmd,
+        reason: `God view toggle not available on screen "${before.screen}"`,
+        before,
+        after: before,
+        artifacts: buildLogArtifacts(session),
+      };
+    }
+    await btn.click();
   } else if (mode === 'seat' && before.god_view_open) {
-    await page.locator('[data-testid="god-view-exit-btn"]').click();
+    const btn = page.locator('[data-testid="god-view-exit-btn"]').first();
+    if ((await btn.count()) === 0) {
+      return {
+        status: 'rejected',
+        command_dispatched: cmd,
+        reason: 'God view exit control not visible',
+        before,
+        after: before,
+        artifacts: buildLogArtifacts(session),
+      };
+    }
+    await btn.click();
   }
   await page.waitForTimeout(WAIT_SETTLE_MS);
   const after = await inspectPage(page, session);

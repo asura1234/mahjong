@@ -66,6 +66,7 @@ interface RawQaInspect {
       }[];
     };
     readonly human_decision?: { readonly legal_actions?: readonly unknown[] } | null;
+    readonly settlement?: unknown;
     readonly result?: unknown;
   } | null;
   readonly god_view?: {
@@ -77,7 +78,7 @@ interface RawQaInspect {
   readonly visible_text?: readonly string[];
 }
 
-export interface PageInspectBundle {
+interface PageInspectBundle {
   readonly raw: RawQaInspect;
   readonly actionButtons: readonly string[];
   readonly viewportWidth: number;
@@ -120,7 +121,7 @@ function extractSeatViewFields(seatView: RawQaInspect['seat_view']) {
   }
   return {
     pending_claim_choices: seatView.human_decision?.legal_actions ?? [],
-    settlement: seatView.result ?? null,
+    settlement: seatView.settlement ?? seatView.result ?? null,
   };
 }
 
@@ -274,7 +275,7 @@ export function findInsertGap(
   if (exact !== undefined) {
     return exact;
   }
-  if (row === 1 && inspect.hand_rows.length === 1) {
+  if (row === 1 && slot === 0 && inspect.hand_rows.length === 1) {
     return inspect.gap_targets.find((g) => g.kind === 'promote_upper') ?? null;
   }
   return null;

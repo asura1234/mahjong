@@ -4,7 +4,7 @@ import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
-import type { Page } from 'playwright';
+import { _electron as electronLauncher, chromium, type BrowserContext, type ElectronApplication, type Page } from 'playwright';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import {
@@ -12,7 +12,7 @@ import {
   reapplyCdpDeviceMetrics,
   startWebServerWithProfilePort,
 } from '../src/daemon-helpers.js';
-import { buildElectronLaunchOptions, resolveElectronExecutable } from '../src/daemon.js';
+import { buildElectronLaunchOptions, resolveElectronExecutable, startSessionDaemon } from '../src/daemon.js';
 import { runDaemonEntry } from '../src/daemon-entry.js';
 import { appendLogHealthCheck, summarizeRegressionOutcome } from '../src/regression.js';
 import {
@@ -27,6 +27,7 @@ import {
   dispatchDaemonCommand,
   httpJsonRequest,
   inspectPage,
+  isProcessAlive,
   mapConsoleLevel,
   parseCliArgv,
   runActionCommand,
@@ -151,10 +152,24 @@ function createMockPage(opts?: {
         gap_targets: [
           {
             row: 0,
+            gap: 0,
+            kind: 'insert',
+            bbox: { x: 94, y: 780, width: 10, height: 90 },
+            viewport_bbox: { x: 94, y: 780, width: 10, height: 90 },
+          },
+          {
+            row: 0,
             gap: 1,
             kind: 'insert',
             bbox: { x: 164, y: 780, width: 10, height: 90 },
             viewport_bbox: { x: 164, y: 780, width: 10, height: 90 },
+          },
+          {
+            row: 0,
+            gap: 2,
+            kind: 'insert',
+            bbox: { x: 244, y: 780, width: 10, height: 90 },
+            viewport_bbox: { x: 244, y: 780, width: 10, height: 90 },
           },
           {
             row: 1,
@@ -372,7 +387,7 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
     expect((await runActionCommand(createMockPage({ buttonCount: 0 }), session, 'pong')).status).toBe('rejected');
     expect((await runNavigateCommand(page, session, 'settings')).status).toBe('ok');
     expect((await runNavigateCommand(page, session, 'unknown-route')).status).toBe('rejected');
-    expect((await runSetupCommand(page, session, { search: '四川', preset: 'sichuan-xuezhan', start: true })).status).toBe('ok');
+    expect((await runSetupCommand(page, session, { search: '四川', preset: 'sichuan-xuezhan', start: true })).status).toBe('rejected');
     expect((await runUndoCommand(page, session)).status).toBe('ok');
     expect((await runUndoCommand(createMockPage({ disabled: true }), session)).status).toBe('rejected');
     for (const [k, v] of [
@@ -421,8 +436,15 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
       ['clock', { sub: 'wait', ms: 1 }],
       ['network', { state: 'online' }],
     ];
+    const assertDispatched = async (cmd: string, args: Record<string, unknown>): Promise<void> => {
+      const res = await dispatchDaemonCommand(page, session, cmd, args);
+      expect(res, `Expected defined response for daemon command ${cmd}`).toBeDefined();
+      if (res !== null && typeof res === 'object' && 'command_dispatched' in res) {
+        expect((res as { readonly command_dispatched: string }).command_dispatched.length).toBeGreaterThan(0);
+      }
+    };
     for (const [cmd, args] of dispatchCalls) {
-      await dispatchDaemonCommand(page, session, cmd, args);
+      await assertDispatched(cmd, args);
     }
     await expect(dispatchDaemonCommand(page, session, 'unknown-xyz', {})).rejects.toThrow(/Unknown command/);
 
@@ -475,35 +497,35 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
     expect(lf.tail).toBe(5);
     expect(lf.limit).toBe(3);
 
-    const cmds: readonly (readonly string[])[] = [
-      ['inspect', '--include-text'],
-      ['audit-text'],
-      ['load', 'manual-sorting', '--seed', '42', '--position', 'p.jsonl'],
-      ['swap', '1', '2'],
-      ['move', '1', '1:0'],
-      ['split', '5'],
-      ['merge'],
-      ['discard', '1'],
-      ['drag-cancel', '1', '--to', 'outside'],
-      ['drag-interrupt', '1', '--by', 'blur'],
-      ['press-over-overlay', 'btn', '--release-on-tile', '2'],
-      ['draw-gesture', 'drag'],
-      ['skip-animation', 'escape'],
-      ['action', 'pong'],
-      ['navigate', 'setup'],
-      ['setup', '--preset', 'sichuan-xuezhan', '--search', 'sc', '--start'],
-      ['undo'],
-      ['setting', 'promptsEnabled', 'true', '--panel', 'table'],
-      ['locale', 'ja'],
-      ['viewport', '1280x720'],
-      ['view-mode', 'god'],
-      ['clock', 'advance', '3000'],
-      ['network', 'offline'],
-      ['screenshot', '--out', 'a.png'],
-      ['unknown-cmd'],
+    const expectedPayloads: readonly (readonly [readonly string[], Record<string, unknown>])[] = [
+      [['inspect', '--include-text'], { includeText: true }],
+      [['audit-text'], {}],
+      [['load', 'manual-sorting', '--seed', '42', '--position', 'p.jsonl'], { fixture: 'manual-sorting', seed: 42, position: 'p.jsonl' }],
+      [['swap', '1', '2'], { from: '1', to: '2' }],
+      [['move', '1', '1:0'], { tile: '1', target: '1:0' }],
+      [['split', '5'], { gap: '5' }],
+      [['merge'], {}],
+      [['discard', '1'], { tile: '1' }],
+      [['drag-cancel', '1', '--to', 'outside'], { tile: '1', to: 'outside' }],
+      [['drag-interrupt', '1', '--by', 'blur'], { tile: '1', by: 'blur' }],
+      [['press-over-overlay', 'btn', '--release-on-tile', '2'], { control: 'btn', tile: '2' }],
+      [['draw-gesture', 'drag'], { mode: 'drag' }],
+      [['skip-animation', 'escape'], { mode: 'escape' }],
+      [['action', 'pong'], { id: 'pong' }],
+      [['navigate', 'setup'], { route: 'setup' }],
+      [['setup', '--preset', 'sichuan-xuezhan', '--search', 'sc', '--start'], { preset: 'sichuan-xuezhan', search: 'sc', start: true }],
+      [['undo'], {}],
+      [['setting', 'promptsEnabled', 'true', '--panel', 'table'], { key: 'promptsEnabled', value: 'true', panel: 'table' }],
+      [['locale', 'ja'], { code: 'ja' }],
+      [['viewport', '1280x720'], { size: '1280x720' }],
+      [['view-mode', 'god'], { mode: 'god' }],
+      [['clock', 'advance', '3000'], { sub: 'advance', ms: 3000 }],
+      [['network', 'offline'], { state: 'offline' }],
+      [['screenshot', '--out', 'a.png'], { out: 'a.png' }],
+      [['unknown-cmd'], {}],
     ];
-    for (const argv of cmds) {
-      expect(typeof buildRpcPayload(parseCliArgv(argv))).toBe('object');
+    for (const [argv, expected] of expectedPayloads) {
+      expect(buildRpcPayload(parseCliArgv(argv))).toEqual(expected);
     }
 
     // Spin up a lightweight local RPC server to exercise runQaCli, httpJsonRequest, logs, report, list, stop.
@@ -584,8 +606,12 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
       await followPromise;
       expect(followOut.join('')).toContain('streamed-line');
 
-      await runQaCli(['logs', '--json'], repo, write);
-      await runQaCli(['logs', 'nonexistent-session', '--json'], repo, write);
+      const defaultLogOut: string[] = [];
+      await runQaCli(['logs', '--json'], repo, (s) => defaultLogOut.push(s));
+      expect(defaultLogOut.join('')).toContain('"hello"');
+      const missingLogOut: string[] = [];
+      await runQaCli(['logs', 'nonexistent-session', '--json'], repo, (s) => missingLogOut.push(s));
+      expect(missingLogOut.join('')).toBe('');
 
       await expect(httpJsonRequest(port, 'GET', '/fail')).rejects.toThrow('boom');
       await expect(httpJsonRequest(port, 'GET', '/fail-empty')).rejects.toThrow('HTTP 502');
@@ -613,24 +639,31 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
 
       // Exercise SIGTERM fallback path when control port is unreachable.
       const sleeper = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 30000)'], { stdio: 'ignore' });
-      const deadPort = await allocateFreePort();
-      writeSessionRecord(repo, {
-        session_id: 's-sigterm',
-        target: 'web',
-        commit_sha: 'abc',
-        pid: sleeper.pid ?? 0,
-        app_pid: null,
-        control_port: deadPort,
-        app_port: null,
-        profile_dir: path.join(repo, 'temp', 'sessions', 's-sigterm', 'profile'),
-        log_path: logPath,
-        viewport: { width: 1440, height: 900 },
-        dpr: 2,
-        keep_profile: false,
-        started_at: '2027-01-01T00:00:00.000Z',
-      });
-      const stopped = await stopSessionById(repo, 's-sigterm');
-      expect(stopped.stopped).toBe('s-sigterm');
+      try {
+        const deadPort = await allocateFreePort();
+        writeSessionRecord(repo, {
+          session_id: 's-sigterm',
+          target: 'web',
+          commit_sha: 'abc',
+          pid: sleeper.pid ?? 0,
+          app_pid: null,
+          control_port: deadPort,
+          app_port: null,
+          profile_dir: path.join(repo, 'temp', 'sessions', 's-sigterm', 'profile'),
+          log_path: logPath,
+          viewport: { width: 1440, height: 900 },
+          dpr: 2,
+          keep_profile: false,
+          started_at: '2027-01-01T00:00:00.000Z',
+        });
+        const stopped = await stopSessionById(repo, 's-sigterm');
+        expect(stopped.stopped).toBe('s-sigterm');
+        expect(isProcessAlive(sleeper.pid ?? 0)).toBe(false);
+      } finally {
+        if (sleeper.pid !== undefined && isProcessAlive(sleeper.pid)) {
+          process.kill(sleeper.pid, 'SIGKILL');
+        }
+      }
 
       const shardFile = path.join(repo, 's.json');
       fs.writeFileSync(
@@ -651,7 +684,9 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
       await runQaCli(['report', '--inputs', shardFile, '--out', path.join(repo, 'r.html')], repo, write);
       expect(fs.existsSync(path.join(repo, 'r.html'))).toBe(true);
       await runQaCli(['report', `--inputs=${shardFile}`, '--out', path.join(repo, 'r2.html')], repo, write);
+      expect(fs.existsSync(path.join(repo, 'r2.html'))).toBe(true);
       await runQaCli(['report', shardFile, '--out', path.join(repo, 'r3.html')], repo, write);
+      expect(fs.existsSync(path.join(repo, 'r3.html'))).toBe(true);
     } finally {
       await new Promise<void>((r) => server.close(() => { r(); }));
     }
@@ -753,9 +788,22 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
     // 2. Default/fallback args for parseCliArgv, buildRpcPayload, and dispatchDaemonCommand.
     expect(parseCliArgv([]).command).toBe('help');
     expect(parseCliArgv(['inspect', '--out']).flags['out']).toBe(true);
-    for (const argv of [['load'], ['split'], ['drag-cancel', '1'], ['drag-interrupt', '1'], ['press-over-overlay', 'c'], ['draw-gesture'], ['skip-animation'], ['setting', 'k', 'v'], ['clock', 'advance'], ['screenshot']]) {
-      expect(typeof buildRpcPayload(parseCliArgv(argv))).toBe('object');
+    const defaultPayloads: readonly (readonly [readonly string[], Record<string, unknown>])[] = [
+      [['load'], {}],
+      [['split'], { gap: '' }],
+      [['drag-cancel', '1'], { tile: '1' }],
+      [['drag-interrupt', '1'], { tile: '1', by: 'escape' }],
+      [['press-over-overlay', 'c'], { control: 'c', tile: '1' }],
+      [['draw-gesture'], { mode: 'drag' }],
+      [['skip-animation'], { mode: 'click' }],
+      [['setting', 'k', 'v'], { key: 'k', value: 'v', panel: 'game' }],
+      [['clock', 'advance'], { sub: 'advance', ms: 0 }],
+    ];
+    for (const [argv, expected] of defaultPayloads) {
+      expect(buildRpcPayload(parseCliArgv(argv))).toEqual(expected);
     }
+    const defaultShot = buildRpcPayload(parseCliArgv(['screenshot']));
+    expect(String(defaultShot['out'])).toMatch(/^temp\/qa\/shot-\d+\.png$/);
 
     const dir = makeTempDir('qa-cov2-');
     const logPath = path.join(dir, 'events.ndjson');
@@ -798,7 +846,8 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
       ['clock', {}],
       ['network', {}],
     ] as const) {
-      await dispatchDaemonCommand(page, session, cmd, args);
+      const res = await dispatchDaemonCommand(page, session, cmd, args);
+      expect(res, `Expected dispatch result for ${cmd}`).toBeDefined();
     }
 
     // 3. Execute real browser evaluate callbacks in jsdom for load/clock/network/drag-interrupt!
@@ -874,17 +923,17 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
 
     const posFile = path.join(dir, 'pos2.jsonl');
     fs.writeFileSync(posFile, '{}\n', 'utf8');
-    await runLoadCommand(realEvalPage, session, { fixture: 'manual-sorting' });
-    await runLoadCommand(realEvalPage, session, { positionPath: posFile });
-    await runClockCommand(realEvalPage, session, 'advance', 1000);
-    await runNetworkCommand(realEvalPage, session, 'online');
-    await runDragInterruptGesture(realEvalPage, session, '1', 'blur');
-    await runDragInterruptGesture(realEvalPage, session, '1', 'expiry');
-    await runSetupCommand(realEvalPage, session, {});
-    await runNavigateCommand(realEvalPage, session, 'settings');
-    await runNavigateCommand(realEvalPage, session, 'rules');
-    await runNavigateCommand(realEvalPage, session, 'home');
-    await runSettingCommand(realEvalPage, session, 'promptsEnabled', 'false', 'game');
+    expect((await runLoadCommand(realEvalPage, session, { fixture: 'manual-sorting' })).status).toBe('ok');
+    expect((await runLoadCommand(realEvalPage, session, { positionPath: posFile })).status).toBe('ok');
+    expect((await runClockCommand(realEvalPage, session, 'advance', 1000)).status).toBe('ok');
+    expect((await runNetworkCommand(realEvalPage, session, 'online')).status).toBe('ok');
+    expect((await runDragInterruptGesture(realEvalPage, session, '1', 'blur')).status).toBe('ok');
+    expect((await runDragInterruptGesture(realEvalPage, session, '1', 'expiry')).status).toBe('ok');
+    expect((await runSetupCommand(realEvalPage, session, {})).status).toBe('rejected');
+    expect((await runNavigateCommand(realEvalPage, session, 'settings')).status).toBe('rejected');
+    expect((await runNavigateCommand(realEvalPage, session, 'rules')).status).toBe('rejected');
+    expect((await runNavigateCommand(realEvalPage, session, 'home')).status).toBe('ok');
+    expect((await runSettingCommand(realEvalPage, session, 'promptsEnabled', 'false', 'game')).status).toBe('ok');
     expect((await runSplitGesture(realEvalPage, session, '')).status).toBe('rejected');
     expect((await runMergeGesture(realEvalPage, session)).status).toBe('rejected');
     expect((await runDrawOrSkipGesture(realEvalPage, session, 'draw-gesture', 'drag')).status).toBe('ok');
@@ -898,7 +947,7 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
     await expect(inspectPage(realEvalPage, session)).rejects.toThrow(/not ready/);
   });
 
-  it('covers Wave 3 helpers: persisted web port, CDP metrics, tap, swipe-discard, swap variants, disabled action, and modal home nav', async () => {
+  it('covers persisted web port, CDP metrics, tap, swipe-discard, swap variants, disabled action, and modal home nav', async () => {
     const dir = makeTempDir('qa-wave3-');
     const webDist = path.join(dir, 'dist');
     const profileDir = path.join(dir, 'prof');
@@ -1053,17 +1102,17 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
     expect((await runActionCommand(disabledPage, session, 'confirm-exchange')).status).toBe('rejected');
     phase = 'win_poll';
     inspectCalls = 0;
-    expect((await runActionCommand(customPage, session, 'win')).status).toBe('ok');
+    expect((await runActionCommand(customPage, session, 'win')).after?.modal_kind).toBe('settlement');
 
-    // Setting feltColor / tileBackColor + viewport --dpr + daemon-dispatch new commands + CLI payloads
+    // Setting feltColor / tileBackColor + viewport --dpr + daemon-dispatch commands + CLI payloads
     expect((await runSettingCommand(customPage, session, 'feltColor', '#14634b', 'table')).status).toBe('ok');
     expect((await runSettingCommand(customPage, session, 'tileBackColor', '#1d806d', 'table')).status).toBe('ok');
     expect((await runViewportCommand(customPage, session, '1024x640', 2)).status).toBe('ok');
-    await dispatchDaemonCommand(customPage, session, 'tap', { tile: '1' });
-    await dispatchDaemonCommand(customPage, session, 'swipe-discard', { tile: 'drawn' });
-    await dispatchDaemonCommand(customPage, session, 'discard', { tile: '1', gesture: 'swipe' });
-    await dispatchDaemonCommand(customPage, session, 'load', { fixture: 'multi-ruleset-smoke', preset: 'sanma-nuki', seed: 9 });
-    await dispatchDaemonCommand(customPage, session, 'viewport', { size: '1280x800', dpr: 1.5 });
+    expect((await dispatchDaemonCommand(customPage, session, 'tap', { tile: '1' }) as { status: string }).status).toBe('ok');
+    expect((await dispatchDaemonCommand(customPage, session, 'swipe-discard', { tile: 'drawn' }) as { status: string }).status).toBe('ok');
+    expect((await dispatchDaemonCommand(customPage, session, 'discard', { tile: '1', gesture: 'swipe' }) as { status: string }).status).toBe('ok');
+    expect((await dispatchDaemonCommand(customPage, session, 'load', { fixture: 'multi-ruleset-smoke', preset: 'sanma-nuki', seed: 9 }) as { status: string }).status).toBe('ok');
+    expect((await dispatchDaemonCommand(customPage, session, 'viewport', { size: '1280x800', dpr: 1.5 }) as { status: string }).status).toBe('ok');
     expect(buildRpcPayload(parseCliArgv(['tap', '1']))).toEqual({ tile: '1' });
     expect(buildRpcPayload(parseCliArgv(['swipe-discard', 'drawn']))).toEqual({ tile: 'drawn' });
     expect(buildRpcPayload(parseCliArgv(['discard', '1', '--gesture', 'swipe']))).toEqual({ tile: '1', gesture: 'swipe' });
@@ -1073,7 +1122,7 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
     });
     expect(buildRpcPayload(parseCliArgv(['viewport', '1024x640', '--dpr', '2']))).toEqual({ size: '1024x640', dpr: 2 });
 
-    // D18 audit-text wire-JSON & Rust-error leak detection.
+    // Audit-text wire-JSON and Rust-error leak detection.
     for (const leakedText of [
       '{"Chi":[2,3]}',
       '{"Kong":{"Concealed":[1,2,3,4]}}',
@@ -1116,7 +1165,7 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
       expect(audit.violations.length).toBeGreaterThan(0);
     }
 
-    // Polish 3: locale & setting fast-reject when on setup screen or Settings button absent.
+    // Locale and setting commands fast-reject when on setup screen or Settings button absent.
     const setupPage = {
       ...createMockPage({ buttonCount: 0 }),
       evaluate: vi.fn(() =>
@@ -1155,7 +1204,7 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
     const setRej = await runSettingCommand(noBtnPage, session, 'promptsEnabled', 'true', 'table');
     expect(setRej.status).toBe('rejected');
 
-    // Wave 4A P2: CDP DPR preserved after screenshot and on same-dimension viewport --dpr.
+    // CDP DPR preserved after screenshot and on same-dimension viewport --dpr.
     const cdpSend = vi.fn(() => Promise.resolve({}));
     const dprPage = {
       ...createMockPage(),
@@ -1214,5 +1263,348 @@ describe('qa-harness black-box drivers, CLI parser, and RPC client', () => {
     // 4) Direct reapplyCdpDeviceMetrics with no stored metrics and no fallback is a safe no-op.
     const freshPage = createMockPage();
     await reapplyCdpDeviceMetrics(freshPage);
+  });
+
+  it('covers daemon-entry signal rejection, setup guards, load guards, and swap edge cases', async () => {
+    const dir = makeTempDir('mahjong-edge-');
+    const session: SessionRecord = {
+      session_id: 'edge-s1',
+      target: 'web',
+      commit_sha: 'abc',
+      pid: process.pid,
+      app_pid: null,
+      control_port: 1,
+      app_port: 2,
+      profile_dir: path.join(dir, 'profile'),
+      log_path: path.join(dir, 'events.ndjson'),
+      viewport: { width: 1440, height: 900 },
+      dpr: 2,
+      keep_profile: false,
+      started_at: '2026-01-01T00:00:00.000Z',
+    };
+
+    // 1) runDaemonEntry: rejecting stop() still exits cleanly and ignores duplicate signal.
+    const handlers: Partial<Record<'SIGTERM' | 'SIGINT', () => void>> = {};
+    const exitCodes: number[] = [];
+    const payload = Buffer.from(JSON.stringify({ repoRoot: dir, sessionId: 'rej-stop' })).toString('base64');
+    const stopSpy = vi.fn(() => Promise.reject(new Error('stop failed')));
+    await runDaemonEntry(['node', 'daemon.mjs', payload], {
+      startDaemon: vi.fn(() => Promise.resolve({ record: session, stop: stopSpy })),
+      exit: (code) => { exitCodes.push(code); },
+      writeErr: vi.fn(),
+      onSignal: (sig, fn) => { handlers[sig] = fn; },
+    });
+    handlers.SIGTERM?.();
+    handlers.SIGINT?.();
+    await new Promise((r) => setTimeout(r, 20));
+    expect(stopSpy).toHaveBeenCalledTimes(1);
+    expect(exitCodes).toEqual([0]);
+
+    // 2) runSetupCommand on home & setup screens + missing control guards.
+    const makeScreenPage = (screen: 'home' | 'setup', counts: Readonly<Record<string, number>>, disabled = false): Page => ({
+      ...createMockPage(),
+      locator: (sel: string) => {
+        const key = /data-testid="([^"]+)"/.exec(sel)?.[1] ?? sel;
+        const cnt = counts[key] ?? 1;
+        const loc = {
+          count: vi.fn(() => Promise.resolve(cnt)),
+          click: vi.fn(() => Promise.resolve()),
+          fill: vi.fn(() => Promise.resolve()),
+          isDisabled: vi.fn(() => Promise.resolve(disabled)),
+          first: () => loc,
+        };
+        return loc;
+      },
+      evaluate: vi.fn(() =>
+        Promise.resolve({
+          raw: {
+            screen,
+            phase: null,
+            game_id: null,
+            preset_id: null,
+            branch: null,
+            offline: false,
+            modal_kind: null,
+            locale: 'zh-Hans',
+            last_notice: null,
+            practice_god_view_used: false,
+            god_view_open: false,
+            canvas_frame_seq: 0,
+            layout: null,
+            timers: { discard_remaining_ms: null, response_remaining_ms: null, paused: true },
+            gesture_diagnostics: { committed_commands_count: 0, cancelled_gestures_count: 0, active_pointer_owners: [] },
+            seat_view: null,
+            god_view: null,
+          },
+          actionButtons: [],
+          viewportWidth: 1440,
+          viewportHeight: 900,
+          dpr: 2,
+        }),
+      ),
+    }) as unknown as Page;
+
+    expect((await runSetupCommand(makeScreenPage('home', {}), session, { search: 'mcr', preset: 'mcr', start: true })).status).toBe('ok');
+    expect((await runSetupCommand(makeScreenPage('home', { 'home-start-match-btn': 0 }), session, {})).status).toBe('rejected');
+    expect((await runSetupCommand(makeScreenPage('setup', { 'preset-search-input': 0 }), session, { search: 'x' })).status).toBe('rejected');
+    expect((await runSetupCommand(makeScreenPage('setup', { 'preset-card-mcr': 0 }), session, { preset: 'mcr' })).status).toBe('rejected');
+    expect((await runSetupCommand(makeScreenPage('setup', {}, true), session, { start: true })).status).toBe('rejected');
+
+    // 3) runLoadCommand when __MAHJONG_QA__ is missing on window.
+    const posFile = path.join(dir, 'pos.jsonl');
+    fs.writeFileSync(posFile, '{"kind":"test"}\n', 'utf8');
+    const baseMock = createMockPage();
+    const missingQaPage = {
+      ...baseMock,
+      evaluate: vi.fn((fn: unknown, arg?: unknown) => {
+        if (typeof arg === 'boolean') {
+          return baseMock.evaluate(fn as never, arg as never);
+        }
+        if (typeof fn === 'function') {
+          return (fn as (a: unknown) => Promise<unknown>)(arg);
+        }
+        return Promise.resolve(undefined);
+      }),
+    } as unknown as Page;
+    await expect(runLoadCommand(missingQaPage, session, { fixture: 'manual-sorting' })).rejects.toThrow('__MAHJONG_QA__ not available');
+    await expect(runLoadCommand(missingQaPage, session, { positionPath: posFile })).rejects.toThrow('__MAHJONG_QA__ not available');
+
+    // 4) runSwapGesture missing gaps & disappearing mid-swap tiles (same-row + cross-row).
+    const makeSwapPage = (layouts: readonly unknown[]): Page => {
+      let callIdx = 0;
+      const base = createMockPage();
+      return {
+        ...base,
+        evaluate: vi.fn(() => {
+          const layout = layouts[Math.min(callIdx, layouts.length - 1)];
+          callIdx += 1;
+          return Promise.resolve({
+            raw: {
+              screen: 'table',
+              phase: 'playing',
+              game_id: 'g1',
+              preset_id: 'mcr',
+              branch: 'main',
+              offline: false,
+              modal_kind: null,
+              locale: 'zh-Hans',
+              last_notice: null,
+              practice_god_view_used: false,
+              god_view_open: false,
+              canvas_frame_seq: callIdx,
+              layout,
+              timers: { discard_remaining_ms: null, response_remaining_ms: null, paused: false },
+              gesture_diagnostics: { committed_commands_count: callIdx, cancelled_gestures_count: 0, active_pointer_owners: [] },
+              seat_view: null,
+              god_view: null,
+            },
+            actionButtons: [],
+            viewportWidth: 1440,
+            viewportHeight: 900,
+            dpr: 2,
+          });
+        }),
+      };
+    };
+
+    const makeTile = (index: number, handle: number, row: 0 | 1, slot: number, x: number, y: number) => ({
+      index,
+      handle,
+      tile_kind: { Suited: { suit: 'Wan', rank: handle } },
+      row,
+      slot,
+      is_drawn: false,
+      selected: false,
+      raised: false,
+      bbox: { x, y, width: 52, height: 74 },
+      viewport_bbox: { x, y, width: 52, height: 74 },
+    });
+    const makeGap = (row: 0 | 1, gap: number, x: number, y: number) => ({
+      row,
+      gap,
+      kind: 'insert',
+      bbox: { x, y, width: 20, height: 74 },
+      viewport_bbox: { x, y, width: 20, height: 74 },
+    });
+    const sameRow3Tiles = [
+      makeTile(1, 1, 0, 0, 100, 760),
+      makeTile(2, 2, 0, 1, 156, 760),
+      makeTile(3, 3, 0, 2, 212, 760),
+    ];
+    const sameRow3Layout = {
+      hand_rows: [sameRow3Tiles],
+      drawn_tile: null,
+      gap_targets: [makeGap(0, 3, 266, 760)],
+      discard_zone: { x: 300, y: 200, width: 600, height: 300 },
+      visible_texts: [],
+    };
+    const sameRowMissingHi = { ...sameRow3Layout, hand_rows: [[sameRow3Tiles[0]]] };
+    const sameRowMissingReturnGap = { ...sameRow3Layout, gap_targets: [] };
+    expect((await runSwapGesture(makeSwapPage([sameRow3Layout, sameRowMissingHi]), session, '1', '3')).status).toBe('target_changed');
+    expect((await runSwapGesture(makeSwapPage([sameRow3Layout, sameRowMissingReturnGap]), session, '1', '3')).status).toBe('rejected');
+
+    const crossRowLower = [makeTile(1, 1, 0, 0, 100, 760), makeTile(2, 2, 0, 1, 156, 760)];
+    const crossRowUpper = [makeTile(3, 3, 1, 0, 100, 676), makeTile(4, 4, 1, 1, 156, 676)];
+    const crossRowLayout = {
+      hand_rows: [crossRowLower, crossRowUpper],
+      drawn_tile: null,
+      gap_targets: [makeGap(1, 0, 96, 676)],
+      discard_zone: { x: 300, y: 200, width: 600, height: 300 },
+      visible_texts: [],
+    };
+    const crossRowNoGap = { ...crossRowLayout, gap_targets: [] };
+    const crossRowMissingSecond = { ...crossRowLayout, hand_rows: [[crossRowLower[0]], []] };
+    expect((await runSwapGesture(makeSwapPage([crossRowNoGap]), session, '1', '3')).status).toBe('rejected');
+    expect((await runSwapGesture(makeSwapPage([crossRowLayout, crossRowMissingSecond]), session, '1', '3')).status).toBe('target_changed');
+    expect((await runSwapGesture(makeSwapPage([crossRowLayout, crossRowNoGap]), session, '1', '3')).status).toBe('rejected');
+  });
+
+  it('covers daemon startup rollback and idempotent double POST /stop', async () => {
+    const fakeRepo = makeTempDir('mahjong-daemon-rb-');
+    fs.mkdirSync(path.join(fakeRepo, 'apps', 'web', 'dist'), { recursive: true });
+    fs.writeFileSync(path.join(fakeRepo, 'apps', 'web', 'dist', 'index.html'), '<html></html>', 'utf8');
+
+    const launchCtxSpy = vi.spyOn(chromium, 'launchPersistentContext').mockRejectedValueOnce(new Error('chromium failed'));
+    await expect(
+      startSessionDaemon({
+        repoRoot: fakeRepo,
+        sessionId: 'web-rollback',
+        target: 'web',
+        keepProfile: false,
+        viewport: { width: 1280, height: 720 },
+        dpr: 1,
+        headless: true,
+      }),
+    ).rejects.toThrow('chromium failed');
+    launchCtxSpy.mockRestore();
+
+    const gotoFailClose = vi.fn(() => Promise.resolve());
+    const gotoFailPage = {
+      on: vi.fn(),
+      goto: vi.fn(() => Promise.reject(new Error('goto failed'))),
+    } as unknown as Page;
+    const gotoCtxSpy = vi.spyOn(chromium, 'launchPersistentContext').mockResolvedValueOnce({
+      pages: () => [],
+      newPage: () => Promise.resolve(gotoFailPage),
+      close: gotoFailClose,
+    } as unknown as BrowserContext);
+    await expect(
+      startSessionDaemon({
+        repoRoot: fakeRepo,
+        sessionId: 'web-goto-rollback',
+        target: 'web',
+        keepProfile: false,
+        viewport: { width: 1280, height: 720 },
+        dpr: 1,
+        headless: true,
+      }),
+    ).rejects.toThrow('goto failed');
+    expect(gotoFailClose).toHaveBeenCalledTimes(1);
+    gotoCtxSpy.mockRestore();
+
+    const electronClose = vi.fn(() => Promise.reject(new Error('already closed')));
+    const electronLaunchSpy = vi.spyOn(electronLauncher, 'launch').mockResolvedValueOnce({
+      firstWindow: () => Promise.reject(new Error('window failed')),
+      close: electronClose,
+    } as unknown as ElectronApplication);
+    await expect(
+      startSessionDaemon({
+        repoRoot: fakeRepo,
+        sessionId: 'electron-rollback',
+        target: 'electron',
+        keepProfile: false,
+        viewport: { width: 1280, height: 720 },
+        dpr: 1,
+        headless: true,
+      }),
+    ).rejects.toThrow('window failed');
+    expect(electronClose).toHaveBeenCalledTimes(1);
+    electronLaunchSpy.mockRestore();
+
+    const stubPage = {
+      on: vi.fn(),
+      goto: vi.fn(() => Promise.resolve()),
+      waitForFunction: vi.fn(() => Promise.resolve()),
+    } as unknown as Page;
+    const ctxClose = vi.fn(() => Promise.resolve());
+    const okCtxSpy = vi.spyOn(chromium, 'launchPersistentContext').mockResolvedValueOnce({
+      pages: () => [stubPage],
+      close: ctxClose,
+    } as unknown as BrowserContext);
+    // Block writeSessionRecord by pre-creating session.json as a directory.
+    fs.mkdirSync(path.join(fakeRepo, 'temp', 'sessions', 'write-fail', 'session.json'), { recursive: true });
+    await expect(
+      startSessionDaemon({
+        repoRoot: fakeRepo,
+        sessionId: 'write-fail',
+        target: 'web',
+        keepProfile: false,
+        viewport: { width: 1280, height: 720 },
+        dpr: 1,
+        headless: true,
+      }),
+    ).rejects.toThrow();
+    expect(ctxClose).toHaveBeenCalledTimes(1);
+    okCtxSpy.mockRestore();
+
+    // Double POST /stop invokes onExit once.
+    const ctxClose2 = vi.fn(() => Promise.resolve());
+    const okCtxSpy2 = vi.spyOn(chromium, 'launchPersistentContext').mockResolvedValueOnce({
+      pages: () => [stubPage],
+      close: ctxClose2,
+    } as unknown as BrowserContext);
+    let exitCount = 0;
+    let resolveExit!: () => void;
+    const exited = new Promise<void>((res) => { resolveExit = res; });
+    const daemon = await startSessionDaemon({
+      repoRoot: fakeRepo,
+      sessionId: 'double-stop',
+      target: 'web',
+      keepProfile: false,
+      viewport: { width: 1280, height: 720 },
+      dpr: 1,
+      headless: true,
+      onExit: () => {
+        exitCount += 1;
+        resolveExit();
+      },
+    });
+    okCtxSpy2.mockRestore();
+    await Promise.all([
+      httpJsonRequest(daemon.record.control_port, 'POST', '/stop'),
+      httpJsonRequest(daemon.record.control_port, 'POST', '/stop'),
+    ]);
+    await exited;
+    expect(exitCount).toBe(1);
+    expect(ctxClose2).toHaveBeenCalledTimes(1);
+
+    // POST /stop without onExit delegates to process.exit(0).
+    let resolveProcExit!: () => void;
+    const procExited = new Promise<void>((res) => { resolveProcExit = res; });
+    const procExitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
+      resolveProcExit();
+      return undefined as never;
+    });
+    const okCtxSpy3 = vi.spyOn(chromium, 'launchPersistentContext').mockResolvedValueOnce({
+      pages: () => [stubPage],
+      close: vi.fn(() => Promise.resolve()),
+    } as unknown as BrowserContext);
+    try {
+      const daemon3 = await startSessionDaemon({
+        repoRoot: fakeRepo,
+        sessionId: 'default-exit',
+        target: 'web',
+        keepProfile: false,
+        viewport: { width: 1280, height: 720 },
+        dpr: 1,
+        headless: true,
+      });
+      await httpJsonRequest(daemon3.record.control_port, 'POST', '/stop');
+      await procExited;
+      expect(procExitSpy).toHaveBeenCalledWith(0);
+    } finally {
+      okCtxSpy3.mockRestore();
+      procExitSpy.mockRestore();
+    }
   });
 });

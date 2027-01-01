@@ -11,7 +11,7 @@ import {
   WAIT_SHORT_MS,
 } from './constants.js';
 import { buildLogArtifacts, inspectPage } from './driver-inspect.js';
-import type { QaCommandResponse, SessionRecord } from './types.js';
+import type { QaCommandResponse, QaInspectResult, SessionRecord } from './types.js';
 
 export {
   runClockCommand,
@@ -70,6 +70,20 @@ export async function runLoadCommand(
   return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
 }
 
+function hasWinActionSettled(before: QaInspectResult, after: QaInspectResult): boolean {
+  const beforeRej = before.gesture_diagnostics.rejected_commands_count ?? 0;
+  const afterRej = after.gesture_diagnostics.rejected_commands_count ?? 0;
+  const hasNewNotice = after.last_notice !== null && after.last_notice !== before.last_notice;
+  return (
+    after.modal_kind === 'settlement' ||
+    after.phase === 'settlement' ||
+    after.phase === 'finished' ||
+    after.settlement !== null ||
+    hasNewNotice ||
+    afterRej > beforeRej
+  );
+}
+
 export async function runActionCommand(
   page: Page,
   session: SessionRecord,
@@ -116,13 +130,7 @@ export async function runActionCommand(
   let after = await inspectPage(page, session);
   if (actionId === 'win') {
     for (let i = 0; i < ACTION_SETTLE_MAX_POLLS; i += 1) {
-      if (
-        after.modal_kind === 'settlement' ||
-        after.phase === 'settlement' ||
-        after.phase === 'finished' ||
-        after.settlement !== null ||
-        after.last_notice !== null
-      ) {
+      if (hasWinActionSettled(before, after)) {
         break;
       }
       await page.waitForTimeout(ACTION_SETTLE_POLL_MS);
@@ -134,11 +142,11 @@ export async function runActionCommand(
 
 async function dismissOpenModals(page: Page): Promise<void> {
   const closeSelectors = [
-    '[data-testid="god-view-exit-btn"]',
     '[data-testid="disambiguation-cancel-btn"]',
     '[data-testid="replay-close-btn"]',
     '[data-testid="settings-close-btn"]',
     '[data-testid="rules-close-btn"]',
+    '[data-testid="god-view-exit-btn"]',
   ];
   for (const sel of closeSelectors) {
     const loc = page.locator(sel).first();
@@ -156,6 +164,15 @@ export async function runNavigateCommand(
 ): Promise<QaCommandResponse> {
   const cmd = `navigate ${route}`;
   const before = await inspectPage(page, session);
+  if (route === 'home' && before.modal_kind === 'settlement') {
+    const settlementHomeBtn = page.locator('[data-testid="settlement-home-btn"]').first();
+    if ((await settlementHomeBtn.count()) > 0) {
+      await settlementHomeBtn.click();
+      await page.waitForTimeout(WAIT_SETTLE_MS);
+      const after = await inspectPage(page, session);
+      return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
+    }
+  }
   if (route === 'home' && (before.modal_kind !== null || before.god_view_open)) {
     await dismissOpenModals(page);
     if (before.screen === 'home') {
@@ -194,18 +211,45 @@ export async function runSetupCommand(
 ): Promise<QaCommandResponse> {
   const cmd = `setup ${JSON.stringify(opts)}`;
   const before = await inspectPage(page, session);
+  const reject = (reason: string): QaCommandResponse => ({
+    status: 'rejected',
+    command_dispatched: cmd,
+    reason,
+    before,
+    after: before,
+    artifacts: buildLogArtifacts(session),
+  });
+  if (before.screen !== 'home' && before.screen !== 'setup') {
+    return reject(`Setup command requires home or setup screen, got "${before.screen}"`);
+  }
   if (before.screen === 'home') {
-    await page.locator('[data-testid="home-start-match-btn"]').click();
+    const startMatchBtn = page.locator('[data-testid="home-start-match-btn"]').first();
+    if ((await startMatchBtn.count()) === 0) {
+      return reject('Start match button not visible on home screen');
+    }
+    await startMatchBtn.click();
     await page.waitForTimeout(WAIT_SHORT_MS);
   }
   if (opts.search !== undefined) {
-    await page.locator('[data-testid="preset-search-input"]').fill(opts.search);
+    const searchInput = page.locator('[data-testid="preset-search-input"]').first();
+    if ((await searchInput.count()) === 0) {
+      return reject('Preset search input not visible');
+    }
+    await searchInput.fill(opts.search);
   }
   if (opts.preset !== undefined) {
-    await page.locator(`[data-testid="preset-card-${opts.preset}"]`).first().click();
+    const card = page.locator(`[data-testid="preset-card-${opts.preset}"]`).first();
+    if ((await card.count()) === 0) {
+      return reject(`Preset card "${opts.preset}" not visible`);
+    }
+    await card.click();
   }
   if (opts.start === true) {
-    await page.locator('[data-testid="setup-start-btn"]').click();
+    const startBtn = page.locator('[data-testid="setup-start-btn"]').first();
+    if ((await startBtn.count()) === 0 || (typeof startBtn.isDisabled === 'function' && (await startBtn.isDisabled()))) {
+      return reject('Setup start button is unavailable or disabled');
+    }
+    await startBtn.click();
     await page.waitForTimeout(WAIT_DISCARD_MS);
   }
   const after = await inspectPage(page, session);

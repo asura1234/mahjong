@@ -61,7 +61,7 @@ export function rejectResponse(
   reason: string,
   before: QaInspectResult,
   session: SessionRecord,
-  status: 'rejected' | 'unsupported' = 'rejected',
+  status: 'rejected' | 'unsupported' | 'target_changed' = 'rejected',
   after: QaInspectResult = before,
 ): QaCommandResponse {
   return {
@@ -118,10 +118,66 @@ async function dragTileToGap(
   tile: HitTileInfo,
   row: 0 | 1,
   slot: number,
-): Promise<void> {
+): Promise<boolean> {
   const gap = findInsertGap(inspect, row, slot);
-  const dest = gap !== null ? centerOf(gap.viewport_bbox) : centerOf(tile.viewport_bbox);
-  await timedDrag(page, centerOf(tile.viewport_bbox), dest, DRAG_STEPS_REORDER, true);
+  if (gap === null) {
+    return false;
+  }
+  await timedDrag(page, centerOf(tile.viewport_bbox), centerOf(gap.viewport_bbox), DRAG_STEPS_REORDER, true);
+  return true;
+}
+
+async function runCrossRowSwap(
+  page: Page,
+  session: SessionRecord,
+  cmd: string,
+  before: QaInspectResult,
+  src: HitTileInfo,
+  dst: HitTileInfo,
+): Promise<QaCommandResponse | null> {
+  const srcRowLen = before.hand_rows[src.row]?.length ?? 0;
+  const dstRowLen = before.hand_rows[dst.row]?.length ?? 0;
+  const moveDstFirst =
+    (srcRowLen === 1 && dstRowLen > 1) || (srcRowLen === 1 && dstRowLen === 1 && dst.row === 1);
+  const [first, second] = moveDstFirst ? [dst, src] : [src, dst];
+  if (!(await dragTileToGap(page, before, first, second.row, second.slot))) {
+    return rejectResponse(cmd, 'Target insert gap not found for cross-row swap', before, session);
+  }
+  const mid = await inspectPage(page, session);
+  const movedSecond = mid.hand_rows.flat().find((t) => t.handle === second.handle);
+  if (movedSecond === undefined) {
+    return rejectResponse(cmd, 'Second swap tile disappeared before step 2', before, session, 'target_changed', mid);
+  }
+  if (!(await dragTileToGap(page, mid, movedSecond, first.row, first.slot))) {
+    return rejectResponse(cmd, 'Second target insert gap not found for cross-row swap', before, session, 'rejected', mid);
+  }
+  return null;
+}
+
+async function runSameRowSwap(
+  page: Page,
+  session: SessionRecord,
+  cmd: string,
+  before: QaInspectResult,
+  src: HitTileInfo,
+  dst: HitTileInfo,
+): Promise<QaCommandResponse | null> {
+  const [lo, hi] = src.slot < dst.slot ? [src, dst] : [dst, src];
+  if (!(await dragTileToGap(page, before, lo, lo.row, hi.slot + 1))) {
+    return rejectResponse(cmd, 'Target insert gap not found for swap', before, session);
+  }
+  if (hi.slot - lo.slot <= 1) {
+    return null;
+  }
+  const mid = await inspectPage(page, session);
+  const movedHi = mid.hand_rows.flat().find((t) => t.handle === hi.handle);
+  if (movedHi === undefined) {
+    return rejectResponse(cmd, 'Destination tile disappeared before swap step 2', before, session, 'target_changed', mid);
+  }
+  if (!(await dragTileToGap(page, mid, movedHi, lo.row, lo.slot))) {
+    return rejectResponse(cmd, 'Return insert gap not found for swap', before, session, 'rejected', mid);
+  }
+  return null;
 }
 
 export async function runSwapGesture(
@@ -138,29 +194,21 @@ export async function runSwapGesture(
     return rejectResponse(cmd, 'Source or destination tile index not found', before, session);
   }
   if (src.handle === dst.handle) {
-    const pt = centerOf(src.viewport_bbox);
-    await page.mouse.click(pt.x, pt.y);
-    await page.waitForTimeout(WAIT_SETTLE_MS);
-    return finalizeGestureOutcome(cmd, before, await inspectPage(page, session), session);
+    return {
+      status: 'ok',
+      command_dispatched: cmd,
+      before,
+      after: before,
+      artifacts: buildLogArtifacts(session),
+    };
   }
 
-  if (src.row === dst.row) {
-    const [lo, hi] = src.slot < dst.slot ? [src, dst] : [dst, src];
-    await dragTileToGap(page, before, lo, lo.row, hi.slot + 1);
-    if (hi.slot - lo.slot > 1) {
-      const mid = await inspectPage(page, session);
-      const movedHi = mid.hand_rows.flat().find((t) => t.handle === hi.handle);
-      if (movedHi !== undefined) {
-        await dragTileToGap(page, mid, movedHi, lo.row, lo.slot);
-      }
-    }
-  } else {
-    await dragTileToGap(page, before, src, dst.row, dst.slot);
-    const mid = await inspectPage(page, session);
-    const movedDst = mid.hand_rows.flat().find((t) => t.handle === dst.handle);
-    if (movedDst !== undefined) {
-      await dragTileToGap(page, mid, movedDst, src.row, src.slot);
-    }
+  const earlyFailure =
+    src.row === dst.row
+      ? await runSameRowSwap(page, session, cmd, before, src, dst)
+      : await runCrossRowSwap(page, session, cmd, before, src, dst);
+  if (earlyFailure !== null) {
+    return earlyFailure;
   }
   const after = await inspectPage(page, session);
   return finalizeGestureOutcome(cmd, before, after, session);
@@ -195,12 +243,16 @@ export async function runSplitGesture(
 ): Promise<QaCommandResponse> {
   const cmd = `split ${gapIndexRaw}`;
   const before = await inspectPage(page, session);
-  const gapIdx = Number(gapIndexRaw);
   const splits = before.gap_targets.filter((g) => g.kind === 'split');
-  const chosen =
-    Number.isInteger(gapIdx) && gapIdx >= 1
-      ? splits.find((g) => g.gap === gapIdx) ?? splits[gapIdx - 1]
-      : splits[Math.floor(splits.length / 2)];
+  const trimmed = gapIndexRaw.trim();
+  let chosen = splits[Math.floor(splits.length / 2)];
+  if (trimmed.length > 0) {
+    const gapIdx = Number(trimmed);
+    if (!Number.isInteger(gapIdx) || gapIdx < 1) {
+      return rejectResponse(cmd, `Invalid split gap index "${gapIndexRaw}"`, before, session);
+    }
+    chosen = splits.find((g) => g.gap === gapIdx) ?? splits[gapIdx - 1];
+  }
   if (chosen === undefined) {
     return rejectResponse(cmd, 'No split seam target available (hand may already be 2 rows)', before, session);
   }
@@ -260,6 +312,12 @@ export async function runDiscardGesture(
     return rejectResponse(cmd, `Tile selector "${tileSel}" not found`, before, session);
   }
   const pt = centerOf(tile.viewport_bbox);
+  if (tile.raised || tile.selected) {
+    await page.mouse.click(pt.x, pt.y);
+    await page.waitForTimeout(WAIT_DISCARD_MS);
+    const after = await inspectPage(page, session);
+    return finalizeGestureOutcome(cmd, before, after, session);
+  }
   // Tap to raise, then tap once more to discard. NEVER auto-retry a potentially committed discard.
   await page.mouse.click(pt.x, pt.y);
   await page.waitForTimeout(WAIT_SETTLE_MS);

@@ -20,6 +20,16 @@ import {
 import { centerOf, parseRowSlot, rejectResponse, timedDrag } from './driver-gestures.js';
 import type { QaCommandResponse, SessionRecord } from './types.js';
 
+const SUPPORTED_INTERRUPT_TRIGGERS: ReadonlySet<string> = new Set([
+  'menu',
+  'settings',
+  'backdrop',
+  'blur',
+  'expiry',
+  'undo',
+  'escape',
+]);
+
 export async function runDragCancelGesture(
   page: Page,
   session: SessionRecord,
@@ -33,20 +43,26 @@ export async function runDragCancelGesture(
     return rejectResponse(cmd, `Tile "${tileSel}" not found`, before, session);
   }
   const start = centerOf(tile.viewport_bbox);
-  let target = { x: start.x, y: Math.max(DRAG_ABOVE_HAND_MIN_Y, start.y - DRAG_ABOVE_HAND_OFFSET_Y) };
-  if (destination === 'outside') {
+  let target: { readonly x: number; readonly y: number };
+  if (destination === 'above-hand') {
+    target = { x: start.x, y: Math.max(DRAG_ABOVE_HAND_MIN_Y, start.y - DRAG_ABOVE_HAND_OFFSET_Y) };
+  } else if (destination === 'outside') {
     target = { x: 8, y: 8 };
   } else {
     const parsed = parseRowSlot(destination);
     const gap = parsed !== null ? findInsertGap(before, parsed.row, parsed.slot) : null;
-    if (gap !== null) {
-      target = centerOf(gap.viewport_bbox);
+    if (gap === null) {
+      return rejectResponse(cmd, `Invalid drag-cancel target "${destination}"`, before, session);
     }
+    target = centerOf(gap.viewport_bbox);
   }
   await timedDrag(page, start, target, DRAG_STEPS_CANCEL, false);
-  await page.keyboard.press('Escape');
-  await page.waitForTimeout(WAIT_SHORT_MS);
-  await page.mouse.up();
+  try {
+    await page.keyboard.press('Escape');
+    await page.waitForTimeout(WAIT_SHORT_MS);
+  } finally {
+    await page.mouse.up();
+  }
   await page.waitForTimeout(WAIT_SETTLE_MS);
   const after = await inspectPage(page, session);
   return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
@@ -60,9 +76,18 @@ export async function runDragInterruptGesture(
 ): Promise<QaCommandResponse> {
   const cmd = `drag-interrupt ${tileSel} --by ${by}`;
   const before = await inspectPage(page, session);
+  if (!SUPPORTED_INTERRUPT_TRIGGERS.has(by)) {
+    return rejectResponse(cmd, `Unsupported drag-interrupt trigger "${by}"`, before, session);
+  }
   const tile = findTileBySelector(before, tileSel);
   if (tile === null) {
     return rejectResponse(cmd, `Tile "${tileSel}" not found`, before, session);
+  }
+  if (by === 'menu' || by === 'settings') {
+    const settingsBtn = page.locator('[data-testid="hud-settings-btn"]').first();
+    if ((await settingsBtn.count()) === 0) {
+      return rejectResponse(cmd, 'Interrupt control "hud-settings-btn" not visible', before, session);
+    }
   }
   const start = centerOf(tile.viewport_bbox);
   await timedDrag(
@@ -72,22 +97,25 @@ export async function runDragInterruptGesture(
     DRAG_STEPS_INTERRUPT,
     false,
   );
-  if (by === 'menu' || by === 'settings') {
-    await page.locator('[data-testid="hud-settings-btn"]').click({ force: true });
-  } else if (by === 'blur') {
-    await page.evaluate(() => window.dispatchEvent(new Event('blur')));
-  } else if (by === 'undo') {
-    await page.keyboard.press('Control+z');
-  } else if (by === 'expiry') {
-    await page.evaluate(async (advanceMs: number) => {
-      const qa = (window as unknown as { __MAHJONG_QA__?: { advanceClock: (ms: number) => Promise<void> } }).__MAHJONG_QA__;
-      await qa?.advanceClock(advanceMs);
-    }, EXPIRY_ADVANCE_MS);
-  } else {
-    await page.keyboard.press('Escape');
+  try {
+    if (by === 'menu' || by === 'settings') {
+      await page.locator('[data-testid="hud-settings-btn"]').first().click({ force: true });
+    } else if (by === 'blur') {
+      await page.evaluate(() => window.dispatchEvent(new Event('blur')));
+    } else if (by === 'undo') {
+      await page.keyboard.press('Control+z');
+    } else if (by === 'expiry') {
+      await page.evaluate(async (advanceMs: number) => {
+        const qa = (window as unknown as { __MAHJONG_QA__?: { advanceClock: (ms: number) => Promise<void> } }).__MAHJONG_QA__;
+        await qa?.advanceClock(advanceMs);
+      }, EXPIRY_ADVANCE_MS);
+    } else {
+      await page.keyboard.press('Escape');
+    }
+    await page.waitForTimeout(WAIT_SETTLE_MS);
+  } finally {
+    await page.mouse.up();
   }
-  await page.waitForTimeout(WAIT_SETTLE_MS);
-  await page.mouse.up();
   await page.waitForTimeout(WAIT_SETTLE_MS);
   const after = await inspectPage(page, session);
   return { status: 'ok', command_dispatched: cmd, before, after, artifacts: buildLogArtifacts(session) };
@@ -102,10 +130,16 @@ export async function runPressOverOverlay(
   const cmd = `press-over-overlay ${controlTestId} --release-on-tile ${tileSel}`;
   const before = await inspectPage(page, session);
   const tile = findTileBySelector(before, tileSel);
+  if (tile === null) {
+    return rejectResponse(cmd, `Tile "${tileSel}" not found`, before, session);
+  }
   const locator = page.locator(`[data-testid="${controlTestId}"]`).first();
+  if ((await locator.count()) === 0) {
+    return rejectResponse(cmd, `Overlay control "${controlTestId}" not visible`, before, session);
+  }
   const box = await locator.boundingBox();
-  if (tile === null || box === null) {
-    return rejectResponse(cmd, 'Overlay control or tile target not visible', before, session);
+  if (box === null) {
+    return rejectResponse(cmd, 'Overlay control has no visible bounding box', before, session);
   }
   await timedDrag(page, centerOf(box), centerOf(tile.viewport_bbox), DRAG_STEPS_CANCEL, true);
   const after = await inspectPage(page, session);
