@@ -1,0 +1,27 @@
+{
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "types": ["node"]
+  },
+  "include": [
+    "vitest.coverage.config.ts",
+    "apps/**/*.ts",
+    "apps/**/*.tsx",
+    "apps/**/*.mts",
+    "apps/**/*.cts",
+    "packages/**/*.ts",
+    "packages/**/*.tsx",
+    "packages/**/*.mts",
+    "packages/**/*.cts"
+  ],
+  "exclude": [
+    "node_modules",
+    "dist",
+    "out",
+    "release",
+    "temp",
+    "tmp",
+    "coverage",
+    "target"
+  ]
+}

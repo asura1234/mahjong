@@ -2,4 +2,36 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-exec python3 -I "$REPO_ROOT/tools/test_cli.py" "$@"
+
+if [[ -d "${HOME:-}/.cargo/bin" && ":${PATH}:" != *":${HOME}/.cargo/bin:"* ]]; then
+  export PATH="${PATH}:${HOME}/.cargo/bin"
+fi
+
+find_python() {
+  local candidate
+  for candidate in \
+    python3 \
+    python3.13 \
+    python3.12 \
+    python3.11 \
+    /opt/homebrew/bin/python3 \
+    /opt/homebrew/bin/python3.13 \
+    /opt/homebrew/bin/python3.12 \
+    /opt/homebrew/bin/python3.11 \
+    /usr/local/bin/python3; do
+    if command -v "$candidate" >/dev/null 2>&1; then
+      if "$candidate" -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)' 2>/dev/null; then
+        command -v "$candidate"
+        return 0
+      fi
+    fi
+  done
+  return 1
+}
+
+if ! PYTHON_BIN="$(find_python)"; then
+  echo "error: ./test requires Python 3.11+ (for tomllib); none found on PATH." >&2
+  exit 1
+fi
+
+exec "$PYTHON_BIN" -I "$REPO_ROOT/tools/test_cli.py" "$@"

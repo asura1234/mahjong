@@ -1,6 +1,7 @@
 """Run the repository's lint, unit test and coverage gates."""
 
 import argparse
+from fnmatch import fnmatch
 import json
 import os
 from pathlib import Path
@@ -13,12 +14,73 @@ import tomllib
 ROOT = Path(__file__).resolve().parents[1]
 POLICY = ROOT / ".mahjong"
 COVERAGE = ROOT / "temp/coverage"
+DEFAULT_BASE_REF = "origin/main"
 SUITES = (
     "tools/tests",
     "skills/pr/scripts/tests",
     "skills/worktree-new/scripts/tests",
     "skills/worktree-close/scripts/tests",
 )
+TS_SOURCE_EXTENSIONS = (".ts", ".tsx", ".mts", ".cts")
+TS_EXCLUDED_DIRS = frozenset({
+    "node_modules",
+    "dist",
+    "out",
+    "release",
+    "temp",
+    "tmp",
+    "coverage",
+    "__tests__",
+    "tests",
+    "fixtures",
+})
+TS_TEST_EXCLUDED_DIRS = frozenset({
+    "node_modules",
+    "dist",
+    "out",
+    "release",
+    "temp",
+    "tmp",
+    "coverage",
+})
+TS_CHANGE_EXTENSIONS = (
+    ".ts",
+    ".tsx",
+    ".mts",
+    ".cts",
+    ".js",
+    ".mjs",
+    ".cjs",
+    ".css",
+    ".html",
+)
+TS_CHANGE_FILENAMES = frozenset({
+    "package.json",
+    "pnpm-workspace.yaml",
+    "pnpm-lock.yaml",
+})
+TS_CHANGE_GLOBS = (
+    "tsconfig*.json",
+    "eslint.config.*",
+    "eslint.boundaries.*",
+    "knip.*",
+    "vitest*.ts",
+    "vitest*.mts",
+    "vitest*.mjs",
+)
+SHARED_POLICY_FILES = frozenset({
+    ".mahjong/lint-policy.toml",
+    ".mahjong/coverage-policy.json",
+})
+RUST_EXACT_NAMES = frozenset({
+    "Cargo.toml",
+    "Cargo.lock",
+    "clippy.toml",
+    "rustfmt.toml",
+    ".rustfmt.toml",
+    "rust-toolchain",
+    "rust-toolchain.toml",
+})
 # Parallel tree searches contend on LLVM counters enough to trip the five-second
 # worker watchdog even with one libtest thread. Keep these exact tests mandatory.
 TIMED_BATCH_TESTS = (
@@ -68,8 +130,220 @@ def check_file_lengths(root, policy):
             raise ValueError(f"{name}: {count} lines exceeds limit of {limit}")
 
 
-def lint():
-    policy = lint_policy()
+def is_ts_test_filename(name):
+    return any(
+        name.endswith(f".{kind}{ext}")
+        for kind in ("test", "spec")
+        for ext in TS_SOURCE_EXTENSIONS
+    )
+
+
+def ts_production_sources(root):
+    for pattern in ("apps/*/src", "packages/*/src"):
+        for src_dir in sorted(root.glob(pattern)):
+            if not src_dir.is_dir():
+                continue
+            for path in sorted(src_dir.rglob("*")):
+                if not path.is_file():
+                    continue
+                rel = path.relative_to(root)
+                if TS_EXCLUDED_DIRS.intersection(rel.parts):
+                    continue
+                if path.name.endswith(".d.ts") or is_ts_test_filename(path.name):
+                    continue
+                if path.suffix in TS_SOURCE_EXTENSIONS:
+                    yield path
+
+
+def ts_test_files(root):
+    tests = []
+    for base in ("apps", "packages"):
+        base_dir = root / base
+        if not base_dir.is_dir():
+            continue
+        for path in sorted(base_dir.rglob("*")):
+            if not path.is_file():
+                continue
+            rel = path.relative_to(root)
+            if TS_TEST_EXCLUDED_DIRS.intersection(rel.parts):
+                continue
+            if is_ts_test_filename(path.name):
+                tests.append(path)
+    return tests
+
+
+def check_ts_file_lengths(root, policy):
+    limit = policy["ts_max_file_lines"]
+    for path in ts_production_sources(root):
+        name = path.relative_to(root).as_posix()
+        with path.open("rb") as source:
+            count = sum(1 for _ in source)
+        if count > limit:
+            raise ValueError(f"{name}: {count} lines exceeds limit of {limit}")
+
+
+def ts_tsconfigs(root):
+    configs = []
+    root_tsconfig = root / "tsconfig.json"
+    if root_tsconfig.is_file():
+        configs.append(root_tsconfig)
+    for pattern in ("packages/*/tsconfig.json", "apps/*/tsconfig.json"):
+        for path in sorted(root.glob(pattern)):
+            if path.is_file():
+                configs.append(path)
+    return configs
+
+
+def normalize_relpath(raw_path):
+    rel = raw_path.strip().replace("\\", "/")
+    while rel.startswith("./"):
+        rel = rel[2:]
+    return rel
+
+
+def is_rust_path(path):
+    rel = normalize_relpath(path)
+    if not rel:
+        return False
+    parts = Path(rel).parts
+    if parts and parts[0] in ("crates", ".cargo"):
+        return True
+    name = Path(rel).name
+    return rel.endswith(".rs") or name in RUST_EXACT_NAMES or rel in SHARED_POLICY_FILES
+
+
+def is_ts_path(path):
+    rel = normalize_relpath(path)
+    if not rel:
+        return False
+    parts = Path(rel).parts
+    name = Path(rel).name
+    if parts and parts[0] in ("apps", "packages"):
+        return True
+    if rel in SHARED_POLICY_FILES:
+        return True
+    if name in TS_CHANGE_FILENAMES:
+        return True
+    if any(fnmatch(name, pattern) for pattern in TS_CHANGE_GLOBS):
+        return True
+    return any(rel.endswith(ext) for ext in TS_CHANGE_EXTENSIONS)
+
+
+def is_python_path(path):
+    rel = normalize_relpath(path)
+    if not rel:
+        return False
+    parts = Path(rel).parts
+    if rel.endswith(".py") or rel in ("test", "run"):
+        return True
+    return bool(parts) and parts[0] in ("tools", "skills", ".mahjong", "scripts")
+
+
+def classify_changes(files):
+    matched = {"rust": [], "ts": [], "python": []}
+    for raw in sorted({normalize_relpath(item) for item in files if normalize_relpath(item)}):
+        if is_rust_path(raw):
+            matched["rust"].append(raw)
+        if is_ts_path(raw):
+            matched["ts"].append(raw)
+        if is_python_path(raw):
+            matched["python"].append(raw)
+    return matched
+
+
+def detect_changed_files(root=ROOT, base_ref=DEFAULT_BASE_REF):
+    try:
+        merge_base_proc = subprocess.run(
+            ["git", "merge-base", base_ref, "HEAD"],
+            cwd=root,
+            check=False,
+            text=True,
+            capture_output=True,
+        )
+    except OSError:
+        return None, f"git is unavailable; falling back to running all domains"
+    if merge_base_proc.returncode != 0 or not merge_base_proc.stdout.strip():
+        return None, f"base ref '{base_ref}' is unavailable; falling back to running all domains"
+    merge_base = merge_base_proc.stdout.strip()
+    commands = (
+        ["git", "diff", "--name-only", "--no-renames", "-z", merge_base, "HEAD"],
+        ["git", "diff", "--name-only", "--no-renames", "-z", "--cached"],
+        ["git", "diff", "--name-only", "--no-renames", "-z"],
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+    )
+    changed = set()
+    for cmd in commands:
+        proc = subprocess.run(cmd, cwd=root, check=False, text=True, capture_output=True)
+        if proc.returncode != 0:
+            return None, f"git diff inspection failed ({' '.join(cmd)}); falling back to running all domains"
+        for entry in proc.stdout.split("\0"):
+            rel = normalize_relpath(entry)
+            if rel:
+                changed.add(rel)
+    return sorted(changed), f"changes vs {base_ref} (merge-base {merge_base[:12]})"
+
+
+def select_domains(args, *, root=ROOT):
+    run_all = getattr(args, "all", False)
+    rust_only = getattr(args, "rust_only", False)
+    ts_only = getattr(args, "ts_only", False)
+    python_only = getattr(args, "python_only", False)
+    base_ref = getattr(args, "base", DEFAULT_BASE_REF)
+
+    if run_all:
+        return (
+            {"rust": True, "ts": True, "python": True},
+            {d: "forced by --all" for d in ("rust", "ts", "python")},
+            "explicit --all",
+        )
+    if rust_only:
+        return (
+            {"rust": True, "ts": False, "python": False},
+            {"rust": "selected by --rust-only", "ts": "skipped by --rust-only", "python": "skipped by --rust-only"},
+            "explicit --rust-only",
+        )
+    if ts_only:
+        return (
+            {"rust": False, "ts": True, "python": False},
+            {"rust": "skipped by --ts-only", "ts": "selected by --ts-only", "python": "skipped by --ts-only"},
+            "explicit --ts-only",
+        )
+    if python_only:
+        return (
+            {"rust": False, "ts": False, "python": True},
+            {"rust": "skipped by --python-only", "ts": "skipped by --python-only", "python": "selected by --python-only"},
+            "explicit --python-only",
+        )
+
+    files, note = detect_changed_files(root=root, base_ref=base_ref)
+    if files is None:
+        return (
+            {"rust": True, "ts": True, "python": True},
+            {d: note for d in ("rust", "ts", "python")},
+            note,
+        )
+    matched = classify_changes(files)
+    selected = {d: bool(matched[d]) for d in ("rust", "ts", "python")}
+    reasons = {}
+    for domain in ("rust", "ts", "python"):
+        if matched[domain]:
+            sample = ", ".join(matched[domain][:3])
+            extra = f" (+{len(matched[domain]) - 3} more)" if len(matched[domain]) > 3 else ""
+            reasons[domain] = f"{len(matched[domain])} matching file(s): {sample}{extra}"
+        else:
+            reasons[domain] = f"no {domain.upper() if domain == 'ts' else domain.capitalize()} inputs changed ({note})"
+    return selected, reasons, note
+
+
+def announce_selection(command_name, selected, reasons, note, *, domains=("rust", "ts", "python")):
+    banner(f"Domain selection ({command_name} · {note})")
+    labels = {"rust": "Rust", "ts": "TypeScript", "python": "Python"}
+    for domain in domains:
+        status = "RUN " if selected[domain] else "SKIP"
+        print(f"  [{status}] {labels[domain]:10} — {reasons[domain]}", flush=True)
+
+
+def lint_rust(policy):
     banner("Rust formatting")
     run(["cargo", "fmt", "--all", "--", "--check"])
     banner("Clippy 1/2 · strict libraries and binaries")
@@ -79,27 +353,85 @@ def lint():
     run(build_clippy_all_targets_cmd(policy))
     banner("Production Rust file lengths")
     check_file_lengths(ROOT, policy)
+
+
+def lint_ts(policy):
+    banner("TypeScript typecheck (tsc --noEmit)")
+    configs = ts_tsconfigs(ROOT)
+    if not configs:
+        raise ValueError("Missing tsconfig.json at repository root")
+    for config in configs:
+        rel = config.relative_to(ROOT).as_posix()
+        run(["pnpm", "exec", "tsc", "--noEmit", "-p", rel])
+    banner("TypeScript lint (ESLint anti-slop & modular boundaries)")
+    run(["pnpm", "exec", "eslint", ".", "--max-warnings", "0"])
+    banner("TypeScript dead-code & orphan check (Knip)")
+    run(["pnpm", "exec", "knip"])
+    banner("Production TypeScript file lengths")
+    check_ts_file_lengths(ROOT, policy)
+
+
+def lint_python():
     banner("Python syntax")
-    for directory in ("tools", "skills"):
-        for path in sorted((ROOT / directory).rglob("*.py")):
+    for directory in ("tools", "skills", "scripts"):
+        root_dir = ROOT / directory
+        if not root_dir.is_dir():
+            continue
+        for path in sorted(root_dir.rglob("*.py")):
             if not {"__pycache__", "temp"}.intersection(path.relative_to(ROOT).parts):
                 py_compile.compile(str(path), doraise=True)
 
 
+def lint(args=None):
+    policy = lint_policy()
+    if args is None:
+        args = argparse.Namespace(all=True, rust_only=False, ts_only=False, python_only=False, base=DEFAULT_BASE_REF)
+    selected, reasons, note = select_domains(args)
+    announce_selection("lint", selected, reasons, note)
+    if selected["rust"]:
+        lint_rust(policy)
+    if selected["ts"]:
+        lint_ts(policy)
+    if selected["python"]:
+        lint_python()
+
+
+def unit_rust(release=False):
+    banner("Rust workspace tests")
+    cmd = ["cargo", "test", "--locked", "--workspace"]
+    env = os.environ.copy()
+    if release:
+        cmd.append("--release")
+    else:
+        env.setdefault("CARGO_PROFILE_TEST_OPT_LEVEL", "2")
+    run(cmd, env=env)
+
+
+def unit_ts():
+    tests = ts_test_files(ROOT)
+    if not tests:
+        banner("TypeScript unit tests (Vitest)")
+        print("Skipping Vitest unit tests: no TypeScript test files found under apps/ or packages/.", flush=True)
+        return
+    banner(f"TypeScript unit tests (Vitest · {len(tests)} file(s))")
+    run(["pnpm", "exec", "vitest", "run", "--config", "vitest.coverage.config.ts"])
+
+
+def unit_python():
+    for suite in SUITES:
+        banner(suite)
+        run([sys.executable, "-m", "unittest", "discover", "-s", suite, "-p", "*_test.py"])
+
+
 def unit(args):
-    if not args.python_only:
-        banner("Rust workspace tests")
-        cmd = ["cargo", "test", "--locked", "--workspace"]
-        env = os.environ.copy()
-        if args.release:
-            cmd.append("--release")
-        else:
-            env.setdefault("CARGO_PROFILE_TEST_OPT_LEVEL", "2")
-        run(cmd, env=env)
-    if not args.rust_only:
-        for suite in SUITES:
-            banner(suite)
-            run([sys.executable, "-m", "unittest", "discover", "-s", suite, "-p", "*_test.py"])
+    selected, reasons, note = select_domains(args)
+    announce_selection("unit", selected, reasons, note)
+    if selected["rust"]:
+        unit_rust(release=getattr(args, "release", False))
+    if selected["ts"]:
+        unit_ts()
+    if selected["python"]:
+        unit_python()
 
 
 def llvm_tools():
@@ -509,8 +841,7 @@ def check_batch_results(output):
                          f"{TIMED_BATCH_TESTS}, got {results}")
 
 
-def coverage():
-    policy = coverage_policy()
+def coverage_rust(policy):
     profdata, cov = llvm_tools()
     raw = COVERAGE / "profraw"
     raw.mkdir(parents=True, exist_ok=True)
@@ -561,29 +892,186 @@ def coverage():
     check_threshold(summary, policy)
 
 
-def main():
+def coverage_ts(policy):
+    floor = policy["ts_per_file_percent"]
+    sources = list(ts_production_sources(ROOT))
+    if not sources:
+        banner("TypeScript coverage (Vitest V8)")
+        print(
+            f"Skipping TypeScript coverage: no production TypeScript files found under apps/ or packages/ "
+            f"(policy floor: {floor}% per file across lines/branches/functions/statements).",
+            flush=True,
+        )
+        return
+    banner(f"TypeScript per-file coverage (Vitest V8 · {floor}% floor · {len(sources)} source file(s))")
+    run(["pnpm", "exec", "vitest", "run", "--config", "vitest.coverage.config.ts", "--coverage"])
+
+
+def coverage(args=None):
+    policy = coverage_policy()
+    if args is None:
+        coverage_rust(policy)
+        return
+    selected, reasons, note = select_domains(args)
+    selected = {**selected, "python": False}
+    reasons = {**reasons, "python": "no Python coverage gate is configured"}
+    announce_selection("coverage", selected, reasons, note)
+    if selected["rust"]:
+        coverage_rust(policy)
+    if selected["ts"]:
+        coverage_ts(policy)
+
+
+def add_domain_flags(subparser):
+    selection = subparser.add_mutually_exclusive_group()
+    selection.add_argument(
+        "--all",
+        action="store_true",
+        help="Run all applicable domains regardless of changed files.",
+    )
+    selection.add_argument(
+        "--rust-only",
+        action="store_true",
+        help="Run only Rust checks and skip TypeScript and Python.",
+    )
+    selection.add_argument(
+        "--ts-only",
+        action="store_true",
+        help="Run only TypeScript checks and skip Rust and Python.",
+    )
+    selection.add_argument(
+        "--python-only",
+        action="store_true",
+        help="Run only Python checks and skip Rust and TypeScript.",
+    )
+    subparser.add_argument(
+        "--base",
+        default=DEFAULT_BASE_REF,
+        metavar="REF",
+        help=f"Git base ref for change-aware file detection (default: {DEFAULT_BASE_REF}).",
+    )
+
+
+def build_parser():
     parser = argparse.ArgumentParser(
-        prog="./test", description=__doc__,
-        epilog="Examples: ./test lint  |  ./test unit --release  |  ./test coverage",
+        prog="./test",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Run the repository's change-aware lint, unit test, and coverage gates.\n\n"
+            "Change-aware default mode:\n"
+            "  Inspects committed changes since merge-base(<base>, HEAD) plus staged,\n"
+            "  unstaged, and untracked non-ignored files, running only the affected\n"
+            "  domains (Rust, TypeScript, Python) and printing why untouched domains\n"
+            "  were skipped. Falls back to running all domains if --base is unavailable.\n\n"
+            "Override flags (available on lint, unit, and coverage):\n"
+            "  --all          Run every applicable domain regardless of changed files\n"
+            "  --rust-only    Run only Rust checks\n"
+            "  --ts-only      Run only TypeScript checks\n"
+            "  --python-only  Run only Python checks\n"
+            "  --base <ref>   Override the base git ref (default: origin/main)"
+        ),
+        epilog=(
+            "Examples:\n"
+            "  ./test lint\n"
+            "  ./test lint --all\n"
+            "  ./test lint --ts-only\n"
+            "  ./test unit --rust-only --release\n"
+            "  ./test coverage --base origin/main\n"
+            "  ./test lint --help"
+        ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("lint", help="Check formatting, Clippy, file lengths and Python syntax.",
-                        epilog="Example: ./test lint")
-    tests = commands.add_parser("unit", help="Run workspace and Python tests.",
-                                epilog="Examples: ./test unit  |  ./test unit --rust-only --release")
-    selection = tests.add_mutually_exclusive_group()
-    selection.add_argument("--rust-only", action="store_true", help="Skip Python.")
-    selection.add_argument("--python-only", action="store_true", help="Skip Rust.")
-    tests.add_argument("--release", action="store_true", help="Run Rust tests in release mode.")
-    commands.add_parser("coverage", help="Measure production Rust line coverage with rustc's LLVM.",
-                        epilog="Example: ./test coverage")
+
+    lint_parser = commands.add_parser(
+        "lint",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        help="Run change-aware Rust, TypeScript anti-slop/boundaries/knip, and Python lint gates.",
+        description=(
+            "Run static analysis and policy gates for affected domains.\n\n"
+            "Rust gates (triggered by crates/**, .rs, Cargo.toml, Cargo.lock, clippy.toml, rustfmt/toolchain/.cargo configs, policy files):\n"
+            "  - cargo fmt --all -- --check\n"
+            "  - cargo clippy strict libraries/binaries (-D warnings, unfulfilled_lint_expectations)\n"
+            "  - cargo clippy all targets with test allowances from .mahjong/lint-policy.toml\n"
+            "  - Production Rust file length cap (800 lines, grandfathered caps in lint-policy.toml)\n\n"
+            "TypeScript gates (triggered by TS/JS/CSS/HTML, workspace configs, apps/**, packages/**, policy files):\n"
+            "  - tsc --noEmit across root tsconfig.json and workspace tsconfigs\n"
+            "  - eslint . --max-warnings 0 (strict/stylistic type-checked, sonarjs, unicorn,\n"
+            "    eslint-comments, determinism/total-function rules, import-x/no-cycle, and\n"
+            "    machine-enforced pairwise modular import boundaries)\n"
+            "  - knip dead-code, unused export, and orphan-file detection\n"
+            "  - Production TS/TSX file length cap (800 lines under apps/ and packages/, zero exceptions)\n\n"
+            "Python gates (triggered by .py, tools/**, skills/**, scripts/**, .mahjong/**, test, run):\n"
+            "  - py_compile syntax check across tools/, skills/, and scripts/"
+        ),
+        epilog=(
+            "Examples:\n"
+            "  ./test lint\n"
+            "  ./test lint --all\n"
+            "  ./test lint --ts-only\n"
+            "  ./test lint --base HEAD~1"
+        ),
+    )
+    add_domain_flags(lint_parser)
+
+    unit_parser = commands.add_parser(
+        "unit",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        help="Run change-aware Rust, TypeScript (Vitest), and Python unit test suites.",
+        description=(
+            "Run unit test suites for affected domains.\n\n"
+            "Rust:   cargo test --locked --workspace (opt-level 2 by default, or --release)\n"
+            "TS:     pnpm exec vitest run --config vitest.coverage.config.ts (skipped cleanly when no apps/ or packages/ tests exist)\n"
+            "Python: unittest discovery across tools/tests and skill script test suites"
+        ),
+        epilog=(
+            "Examples:\n"
+            "  ./test unit\n"
+            "  ./test unit --all\n"
+            "  ./test unit --ts-only\n"
+            "  ./test unit --rust-only --release\n"
+            "  ./test unit --python-only"
+        ),
+    )
+    add_domain_flags(unit_parser)
+    unit_parser.add_argument(
+        "--release",
+        action="store_true",
+        help="Run Rust tests in release mode.",
+    )
+
+    coverage_parser = commands.add_parser(
+        "coverage",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        help="Measure change-aware Rust LLVM (70%% aggregate) and TS Vitest V8 (90%% per-file) coverage.",
+        description=(
+            "Measure and enforce production code coverage floors from .mahjong/coverage-policy.json.\n\n"
+            "Rust:   LLVM line coverage (70% aggregate production floor; writes temp/coverage/summary.json)\n"
+            "TS:     Vitest V8 per-file coverage (90% floor across lines, branches, functions, and\n"
+            "        statements via vitest.coverage.config.ts; skipped cleanly when no TS packages exist)\n"
+            "Python: no coverage gate currently configured (skipped cleanly if --python-only)"
+        ),
+        epilog=(
+            "Examples:\n"
+            "  ./test coverage\n"
+            "  ./test coverage --all\n"
+            "  ./test coverage --rust-only\n"
+            "  ./test coverage --ts-only"
+        ),
+    )
+    add_domain_flags(coverage_parser)
+
+    return parser
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
     if args.command == "lint":
-        lint()
+        lint(args)
     elif args.command == "unit":
         unit(args)
     else:
-        coverage()
+        coverage(args)
 
 
 if __name__ == "__main__":
