@@ -1,6 +1,21 @@
 # Developer infrastructure
 
-Give developers, coding agents and CI two commands at the repository root. **`./run` manages builds, running apps and logs. `./test` runs scripted tests or drives a running app in Mahjong terms.** The responsibilities are requirements. The command syntax and file paths below are proposals for implementation.
+Give developers, coding agents and CI two commands at the repository root. **`./run` manages builds, running apps and logs. `./test` runs scripted tests or drives a running app in Mahjong terms.** The responsibilities are requirements. The app workflows below are proposals for implementation.
+
+## Available today
+
+Run these commands at the repository root with Python 3.11+ and Rust installed.
+
+| Command | Behavior |
+| --- | --- |
+| `./run build [engine]` | Build the headless Rust workspace in release mode and print the `mahjong-bench` path without launching it. Use `--debug` for a debug build. |
+| `./test lint` | Check Rust formatting, strict library and binary Clippy, all-target Clippy with test allowances, Rust file lengths and Python syntax. The limits and allowances live in `.mahjong/lint-policy.toml`. |
+| `./test unit` | Run workspace tests and four Python suites. Select `--rust-only`, `--python-only` or a Rust `--release` build. |
+| `./test coverage` | Enforce the aggregate production Rust line floor in `.mahjong/coverage-policy.json`. Install the matching LLVM tools with `rustup component add llvm-tools-preview`. |
+
+Coverage counts each executable source line once, excluding tests and the verification crate. The gate removes inline test modules and helpers from LLVM’s line records and writes per-file and per-crate results to `temp/coverage/summary.json`. Three parallel batch tests run separately in release mode because LLVM counters can trigger the worker watchdog. They must pass and contribute no coverage.
+
+Web, macOS, Windows, Android and iOS builds, scripted UI regressions and gesture commands are still planned.
 
 ## Two ways to test the app
 

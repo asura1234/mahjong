@@ -38,7 +38,7 @@ For example, an agent can check that swiping 六万 produces one discard. A regr
 
 ### Test selection
 
-**Proposed coverage guideline.** Use 60–70% line coverage as a rough reference across the tests we can measure, including end-to-end tests. Keep it out of CI pass criteria. Use coverage reports to find untested behavior that matters to players. Never add tests just to reach a percentage or remove useful tests because coverage is already high.
+**Rust coverage requirement.** `./test coverage` enforces at least 70% aggregate production Rust line coverage. Use the [coverage report](infra.md#available-today) to find untested behavior that matters to players. Keep useful tests even when coverage is already high.
 
 - For engine behavior, prefer a complete hand or a saved position played through the real Rust engine. Use independently established expected results. A seeded replay can check every seat’s observations, legal moves and final payments in one run.
 - Add a unit test only when a specific failure would be hard to expose, isolate or exercise efficiently through those paths. Explain that gap in the PR. Examples include a rare scoring boundary or a tie between simultaneous calls that requires many rule combinations.
