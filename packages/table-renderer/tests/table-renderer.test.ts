@@ -103,6 +103,10 @@ describe('table-renderer Canvas 2D layout, tile art, and hit snapshots', () => {
         drawTileFaceVector(ctx, kind, style);
       }
     }
+    // Exercise out-of-range rank fallbacks for suited faces.
+    drawTileFaceVector(ctx, { Suited: { suit: 'Wan', rank: 10 } }, 'traditional');
+    drawTileFaceVector(ctx, { Suited: { suit: 'Tong', rank: 10 } }, 'traditional');
+    drawTileFaceVector(ctx, { Suited: { suit: 'Tiao', rank: 10 } }, 'traditional');
 
     const cache = createTileArtCache();
     cache.clear();
@@ -117,7 +121,7 @@ describe('table-renderer Canvas 2D layout, tile art, and hit snapshots', () => {
     const mockCtx = createMockCanvas2dContext();
     const ctxSpy = vi
       .spyOn(HTMLCanvasElement.prototype, 'getContext')
-      .mockReturnValue(mockCtx as unknown as RenderingContext);
+      .mockReturnValue(mockCtx);
 
     const renderer = createTableCanvasRenderer(canvas);
     const hit1 = renderer.render(oneScene, EMPTY_PREVIEW, { x: 0, y: 0, width: 1440, height: 900 }, 2);
@@ -216,7 +220,79 @@ describe('table-renderer Canvas 2D layout, tile art, and hit snapshots', () => {
     (fallbackCtx as unknown as { roundRect?: unknown }).roundRect = undefined;
     ctxSpy.mockReturnValue(null);
     drawTableFrame(fallbackCtx, createTileArtCache(), richScene, richLayout, EMPTY_PREVIEW, 1);
-    ctxSpy.mockReturnValue(mockCtx as unknown as RenderingContext);
+    ctxSpy.mockReturnValue(mockCtx);
+
+    // Exercise default render args, null timer/animation, drag_point null, reduce_motion, empty/single-tile layout, and null 2D context.
+    renderer.render({
+      ...oneScene,
+      timer_label: null,
+      timer_fraction: null,
+      timer_urgent: false,
+      animation: null,
+      reduce_motion: true,
+    });
+    renderer.render(
+      { ...twoScene, timer_urgent: false },
+      {
+        ...EMPTY_PREVIEW,
+        dragging_handle: dragTile,
+        drag_point: { x: 600, y: 500 },
+        drag_offset: null,
+        hover_gap: hit1.gap_targets[0] ?? null,
+        swipe_discard_armed: false,
+      },
+    );
+    renderer.render(twoScene, {
+      ...EMPTY_PREVIEW,
+      dragging_handle: dragTile,
+      drag_point: null,
+    });
+
+    const emptyLayout = computeTableHitLayout(
+      {
+        ...oneScene,
+        projection: {
+          ...oneRow,
+          seat_view: {
+            ...oneRow.seat_view,
+            hand: [],
+            layout: { rows: [[999]] },
+            drawn: null,
+            table: [],
+          },
+        },
+      },
+      EMPTY_PREVIEW,
+      { x: 0, y: 0, width: 1440, height: 900 },
+      1,
+      5,
+    );
+    expect(emptyLayout.drawn_tile).toBeNull();
+    expect(emptyLayout.meld_targets).toEqual([]);
+    const zeroRowLayout = computeTableHitLayout(
+      {
+        ...oneScene,
+        projection: {
+          ...oneRow,
+          seat_view: {
+            ...oneRow.seat_view,
+            hand: [],
+            layout: { rows: [] },
+            drawn: null,
+          },
+        },
+      },
+      EMPTY_PREVIEW,
+      { x: 0, y: 0, width: 1440, height: 900 },
+      1,
+      6,
+    );
+    expect(zeroRowLayout.hand_rows[0]).toEqual([]);
+
+    ctxSpy.mockReturnValue(null);
+    renderer.render(oneScene);
+    renderer.clear();
+    ctxSpy.mockReturnValue(mockCtx);
 
     renderer.clear();
     expect(renderer.getHitLayout()).toBeNull();

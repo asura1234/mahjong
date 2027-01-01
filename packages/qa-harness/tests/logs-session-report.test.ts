@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -121,9 +122,12 @@ describe('qa-harness universal NDJSON logs, session store, static server, and HT
     expect(filterLogRecords(loaded, { tail: 2 })).toHaveLength(2);
     expect(filterLogRecords(loaded, { limit: 1 })).toHaveLength(1);
 
-    const firstRec = loaded[1] as NdjsonLogRecord;
-    expect(formatConciseLogLine(firstRec)).toContain('INFO web/worker engine');
-    expect(formatNdjsonRecord(firstRec)).toContain('"seq":2');
+    const firstRec = loaded[1];
+    expect(firstRec).toBeDefined();
+    if (firstRec !== undefined) {
+      expect(formatConciseLogLine(firstRec)).toContain('INFO web/worker engine');
+      expect(formatNdjsonRecord(firstRec)).toContain('"seq":2');
+    }
     expect(detectLogLeaks(loaded)).toEqual([]);
 
     const leaky: NdjsonLogRecord = {
@@ -274,6 +278,76 @@ describe('qa-harness universal NDJSON logs, session store, static server, and HT
     expect(html).toContain('screenshots/w.png');
     expect(html).toContain('traces/w.zip');
     expect(html).toContain('logs/web.ndjson');
+
+    // Empty shards & steps without media links.
+    const emptyOut = path.join(reportDir, 'empty-report.html');
+    const emptyRes = generateReportFromFiles([], emptyOut);
+    expect(emptyRes.shard_count).toBe(0);
+    expect(fs.readFileSync(emptyOut, 'utf8')).toContain('unknown');
+
+    const noMediaShard = path.join(reportDir, 'no-media.json');
+    fs.writeFileSync(
+      noMediaShard,
+      JSON.stringify({
+        run_id: 'r-nm',
+        target: 'web',
+        commit_sha: 'abc',
+        fixture: 'f',
+        seed: 7,
+        ruleset: 'sichuan-xuezhan',
+        settings: {},
+        log_path: '',
+        steps: [{ step: 's', command: 'c', expected: 'e', observed: 'o', status: 'PASS' }],
+        findings: [],
+      }),
+      'utf8',
+    );
+    const nmOut = path.join(reportDir, 'nm-report.html');
+    generateReportFromFiles([noMediaShard], nmOut);
+    expect(fs.readFileSync(nmOut, 'utf8')).toContain('—');
+
+    // Static server edge cases: unknown mime, SPA fallback, traversal 404, missing dist rejection.
+    const emptyDist = path.join(reportDir, 'empty-dist');
+    fs.mkdirSync(emptyDist, { recursive: true });
+    await expect(startStaticWebServer(emptyDist, 0)).rejects.toThrow(/Web bundle not found/);
+
+    const dist2 = path.join(reportDir, 'dist2');
+    fs.mkdirSync(dist2, { recursive: true });
+    fs.writeFileSync(path.join(dist2, 'index.html'), '<h1>ok</h1>', 'utf8');
+    fs.writeFileSync(path.join(dist2, 'blob.bin'), 'raw', 'utf8');
+    const srv = await startStaticWebServer(dist2, 0);
+    try {
+      const r1 = await fetch(`${srv.url}/`);
+      expect(await r1.text()).toContain('<h1>ok</h1>');
+      const r2 = await fetch(`${srv.url}/blob.bin`);
+      expect(r2.headers.get('content-type')).toContain('application/octet-stream');
+      const r3 = await fetch(`${srv.url}/spa/route?x=1`);
+      expect(await r3.text()).toContain('<h1>ok</h1>');
+      const r4Status = await new Promise<number>((resolve, reject) => {
+        http
+          .get(
+            { hostname: '127.0.0.1', port: srv.port, path: '/%2e%2e/%2e%2e/etc/passwd' },
+            (res) => {
+              res.resume();
+              resolve(res.statusCode ?? 0);
+            },
+          )
+          .on('error', reject);
+      });
+      expect(r4Status).toBe(404);
+    } finally {
+      await srv.close();
+    }
+
+    // Session store edge cases: invalid id, non-positive pid, stray files & corrupt session.json.
+    expect(() => readSessionRecord(reportDir, 'bad/id')).toThrow(/Invalid session id/);
+    expect(isProcessAlive(0)).toBe(false);
+    const sessionsDir = path.join(reportDir, 'temp', 'sessions');
+    fs.mkdirSync(path.join(sessionsDir, 'corrupt-s'), { recursive: true });
+    fs.writeFileSync(path.join(sessionsDir, 'stray.txt'), 'x', 'utf8');
+    fs.writeFileSync(path.join(sessionsDir, 'corrupt-s', 'session.json'), '{bad', 'utf8');
+    expect(readSessionRecord(reportDir, 'corrupt-s')).toBeNull();
+    expect(listSessions(reportDir, false)).toEqual([]);
     expect(html).toContain('&lt;ok&gt;');
   });
 });

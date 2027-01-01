@@ -9,6 +9,8 @@ import { act } from 'react';
 import { createRoot } from 'react-dom/client';
 import { describe, expect, it, vi } from 'vitest';
 
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
 import { MahjongApp } from '../src/index.js';
 
 function createMockCtx(): CanvasRenderingContext2D {
@@ -47,52 +49,147 @@ function createMockCtx(): CanvasRenderingContext2D {
   } as unknown as CanvasRenderingContext2D;
 }
 
-describe('mahjong-app composition facade and read-only QA bridge', () => {
-  it('mounts Home -> Setup -> Table -> gestures/hotkeys/modals -> QA inspect without leaking private data', async () => {
-    const ctxSpy = vi
-      .spyOn(HTMLCanvasElement.prototype, 'getContext')
-      .mockReturnValue(createMockCtx() as unknown as RenderingContext);
+function clickTestId(container: HTMLElement, testId: string): void {
+  const el = container.querySelector<HTMLElement>(`[data-testid="${testId}"]`);
+  if (el === null) {
+    throw new Error(`Element not found: ${testId}`);
+  }
+  el.click();
+}
 
-    const records: LogRecord[] = [];
-    const adapter = { emit: (r: LogRecord) => records.push(r) };
-    let nowMs = 1_700_000_000_000;
-    const clock = {
-      nowMs: () => nowMs,
-      nowIso: () => new Date(nowMs).toISOString(),
-    };
-    const logger = createStructuredLogger({
-      sessionId: 'app-test',
-      platform: 'web',
-      source: 'renderer',
-      nowIso: clock.nowIso,
-      adapter,
-    });
-    let seq = 0;
-    const engine = createNodeWasmEngineBridge(logger);
-    const storage = createMemoryGameStorage();
-    const host: MahjongHostBindings = {
-      platform: 'web',
-      sessionId: 'app-test',
-      engine,
-      storage,
-      clock,
-      idGen: {
-        nextId: (p) => {
-          seq += 1;
-          return `${p}-${String(seq)}`;
-        },
+function createHarness() {
+  const ctxSpy = vi
+    .spyOn(HTMLCanvasElement.prototype, 'getContext')
+    .mockReturnValue(createMockCtx());
+  const records: LogRecord[] = [];
+  const adapter = { emit: (r: LogRecord) => records.push(r) };
+  let nowMs = 1_700_000_000_000;
+  const clock = {
+    nowMs: () => nowMs,
+    nowIso: () => new Date(nowMs).toISOString(),
+  };
+  const logger = createStructuredLogger({
+    sessionId: 'app-test',
+    platform: 'web',
+    source: 'renderer',
+    nowIso: clock.nowIso,
+    adapter,
+  });
+  let seq = 0;
+  const engine = createNodeWasmEngineBridge(logger);
+  const storage = createMemoryGameStorage();
+  const host: MahjongHostBindings = {
+    platform: 'web',
+    sessionId: 'app-test',
+    engine,
+    storage,
+    clock,
+    idGen: {
+      nextId: (p) => {
+        seq += 1;
+        return `${p}-${String(seq)}`;
       },
-      logger,
-      logAdapter: adapter,
-    };
+    },
+    logger,
+    logAdapter: adapter,
+  };
+  const container = document.createElement('div');
+  document.body.appendChild(container);
+  const root = createRoot(container);
+  return {
+    ctxSpy,
+    records,
+    engine,
+    host,
+    container,
+    root,
+    bumpClock: (delta: number) => {
+      nowMs += delta;
+    },
+    cleanup: async () => {
+      act(() => {
+        root.unmount();
+      });
+      container.remove();
+      ctxSpy.mockRestore();
+      await engine.dispose();
+    },
+  };
+}
 
-    const container = document.createElement('div');
-    document.body.appendChild(container);
-    const root = createRoot(container);
+function dispatchTapDiscardSequence(
+  canvas: HTMLCanvasElement,
+  bbox: { readonly x: number; readonly y: number; readonly width: number; readonly height: number },
+): void {
+  vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
+    x: 0,
+    y: 0,
+    left: 0,
+    top: 0,
+    right: 1440,
+    bottom: 900,
+    width: 1440,
+    height: 900,
+    toJSON: () => ({}),
+  });
+  const cx = bbox.x + bbox.width / 2;
+  const cy = bbox.y + bbox.height / 2;
+  canvas.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: cx, clientY: cy, buttons: 1 }));
+  canvas.dispatchEvent(new MouseEvent('pointermove', { bubbles: true, clientX: cx + 2, clientY: cy, buttons: 1 }));
+  canvas.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: cx + 2, clientY: cy, buttons: 0 }));
+  canvas.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: cx, clientY: cy, buttons: 1 }));
+  canvas.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: cx, clientY: cy, buttons: 0 }));
+  canvas.dispatchEvent(new MouseEvent('pointercancel', { bubbles: true }));
+}
 
+function dispatchWindowEvents(): void {
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'a' }));
+  window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true }));
+  window.dispatchEvent(new Event('blur'));
+  const origDpr = window.devicePixelRatio;
+  Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: 0 });
+  window.dispatchEvent(new Event('resize'));
+  Object.defineProperty(window, 'devicePixelRatio', { configurable: true, value: origDpr });
+  document.dispatchEvent(new Event('visibilitychange'));
+  window.dispatchEvent(new Event('offline'));
+  window.dispatchEvent(new Event('online'));
+}
+
+function clickThreeSameSuitExchangeTiles(
+  canvas: HTMLCanvasElement | null,
+  handTiles: readonly {
+    readonly tile_kind: object;
+    readonly viewport_bbox: { readonly x: number; readonly y: number; readonly width: number; readonly height: number };
+  }[],
+): void {
+  if (canvas === null) {
+    return;
+  }
+  const bySuit = new Map<string, typeof handTiles>();
+  for (const tile of handTiles) {
+    if ('Suited' in tile.tile_kind) {
+      const s = (tile.tile_kind as { readonly Suited: { readonly suit: string } }).Suited.suit;
+      bySuit.set(s, [...(bySuit.get(s) ?? []), tile]);
+    }
+  }
+  const three = [...bySuit.values()].find((list) => list.length >= 3) ?? [];
+  for (const tile of three.slice(0, 3)) {
+    const cx = tile.viewport_bbox.x + tile.viewport_bbox.width / 2;
+    const cy = tile.viewport_bbox.y + tile.viewport_bbox.height / 2;
+    act(() => {
+      canvas.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: cx, clientY: cy, buttons: 1 }));
+      canvas.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: cx, clientY: cy, buttons: 0 }));
+    });
+  }
+}
+
+describe('mahjong-app composition facade and read-only QA bridge', () => {
+  it('mounts Home -> Setup -> Table and verifies read-only QA bridge surface', async () => {
+    const h = createHarness();
     await act(async () => {
-      root.render(
-        <MahjongApp host={host} getRecordedLogs={() => records} disableLiveTicker={false} />,
+      h.root.render(
+        <MahjongApp host={h.host} getRecordedLogs={() => h.records} disableLiveTicker={false} />,
       );
       await new Promise((r) => setTimeout(r, 15));
     });
@@ -107,184 +204,265 @@ describe('mahjong-app composition facade and read-only QA bridge', () => {
       'loadPosition',
       'setOffline',
     ]);
+    expect(qa?.inspect({ includeText: true }).screen).toBe('home');
 
-    const homeSnap = qa?.inspect({ includeText: true });
-    expect(homeSnap?.screen).toBe('home');
-
-    // Open Settings & Rules from Home.
-    await act(async () => {
-      (container.querySelector('[data-testid="home-settings-btn"]') as HTMLButtonElement).click();
+    act(() => {
+      clickTestId(h.container, 'home-settings-btn');
     });
-    expect(container.querySelector('[data-testid="settings-modal"]')).not.toBeNull();
-    await act(async () => {
-      (container.querySelector('[data-testid="settings-close-btn"]') as HTMLButtonElement).click();
+    expect(h.container.querySelector('[data-testid="settings-modal"]')).not.toBeNull();
+    act(() => {
+      clickTestId(h.container, 'settings-close-btn');
     });
-    await act(async () => {
-      (container.querySelector('[data-testid="home-rules-btn"]') as HTMLButtonElement).click();
+    act(() => {
+      clickTestId(h.container, 'home-rules-btn');
     });
-    expect(container.querySelector('[data-testid="rules-modal"]')).not.toBeNull();
-    await act(async () => {
-      (container.querySelector('[data-testid="rules-close-btn"]') as HTMLButtonElement).click();
+    expect(h.container.querySelector('[data-testid="rules-modal"]')).not.toBeNull();
+    act(() => {
+      clickTestId(h.container, 'rules-close-btn');
     });
 
-    // Navigate Home -> Match Setup -> select/expand -> start match!
-    await act(async () => {
-      (container.querySelector('[data-testid="home-start-match-btn"]') as HTMLButtonElement).click();
+    act(() => {
+      clickTestId(h.container, 'home-start-match-btn');
     });
     expect(qa?.inspect().screen).toBe('setup');
-    const searchInput = container.querySelector('[data-testid="setup-search-input"]') as HTMLInputElement | null;
+    const searchInput = h.container.querySelector<HTMLInputElement>('[data-testid="preset-search-input"]');
     if (searchInput !== null) {
-      await act(async () => {
-        const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set;
-        setter?.call(searchInput, '四川');
+      act(() => {
+        searchInput.value = '四川';
         searchInput.dispatchEvent(new Event('input', { bubbles: true }));
       });
     }
-    const presetBtn = container.querySelector('[data-testid="preset-card-sichuan-xuezhan"]') as HTMLButtonElement | null;
+    const presetBtn = h.container.querySelector<HTMLButtonElement>('[data-testid="preset-card-sichuan-xuezhan"]');
     if (presetBtn !== null) {
-      await act(async () => {
+      act(() => {
         presetBtn.click();
       });
     }
-    const expandBtn = container.querySelector('[data-testid="preset-expand-sichuan-xuezhan"]') as HTMLButtonElement | null;
+    const expandBtn = h.container.querySelector<HTMLButtonElement>('[data-testid="preset-expand-sichuan-xuezhan"]');
     if (expandBtn !== null) {
-      await act(async () => {
+      act(() => {
         expandBtn.click();
       });
     }
     await act(async () => {
-      (container.querySelector('[data-testid="setup-start-btn"]') as HTMLButtonElement).click();
+      clickTestId(h.container, 'setup-start-btn');
       await new Promise((r) => setTimeout(r, 20));
     });
     expect(qa?.inspect().screen).toBe('table');
+    await h.cleanup();
+  });
 
-    // Load response-window fixture briefly so response timer formatting is exercised.
+  it('exercises table gestures, hotkeys, and zero-leak inspection', async () => {
+    const h = createHarness();
     await act(async () => {
-      await qa?.loadFixture('response-window-no-legal-call');
+      h.root.render(
+        <MahjongApp host={h.host} getRecordedLogs={() => h.records} disableLiveTicker={false} />,
+      );
+      await new Promise((r) => setTimeout(r, 15));
     });
-    expect(qa?.inspect().phase).toBe('response');
+    const qa = window.__MAHJONG_QA__;
+    if (qa === undefined) {
+      throw new Error('Expected QA bridge');
+    }
 
-    // Load two-row fixture and inspect without private leaks.
     await act(async () => {
-      await qa?.loadFixture('two-row-hand');
+      await qa.loadFixture('response-window-no-legal-call');
     });
+    expect(qa.inspect().phase).toBe('response');
 
-    const tableSnap = qa?.inspect({ includeText: true });
-    expect(tableSnap?.screen).toBe('table');
-    expect(tableSnap?.phase).toBe('discard');
-    expect(tableSnap?.layout?.hand_rows).toHaveLength(2);
-    expect(tableSnap?.layout?.drawn_tile?.row).toBe(0);
-    expect(tableSnap?.canvas_frame_seq).toBeGreaterThanOrEqual(1);
+    await act(async () => {
+      await qa.loadFixture('two-row-hand');
+    });
+    const tableSnap = qa.inspect({ includeText: true });
+    expect(tableSnap.screen).toBe('table');
+    expect(tableSnap.phase).toBe('discard');
+    expect(tableSnap.layout?.hand_rows).toHaveLength(2);
+    expect(tableSnap.layout?.drawn_tile?.row).toBe(0);
+    expect(tableSnap.canvas_frame_seq).toBeGreaterThanOrEqual(1);
     const serialized = JSON.stringify(tableSnap);
     expect(serialized).not.toContain('wall_remaining');
     expect(serialized).not.toContain('wall_order');
 
-    // Exercise canvas pointer events (tap raise + tap discard + cancel), keyboard Esc & Ctrl+Z, blur, resize.
-    const canvas = container.querySelector('[data-testid="mahjong-table-canvas"]') as HTMLCanvasElement;
-    vi.spyOn(canvas, 'getBoundingClientRect').mockReturnValue({
-      x: 0,
-      y: 0,
-      left: 0,
-      top: 0,
-      right: 1440,
-      bottom: 900,
-      width: 1440,
-      height: 900,
-      toJSON: () => ({}),
-    });
-    const firstTile = tableSnap?.layout?.hand_rows[0]?.[0];
-    if (firstTile !== undefined) {
-      const cx = firstTile.viewport_bbox.x + firstTile.viewport_bbox.width / 2;
-      const cy = firstTile.viewport_bbox.y + firstTile.viewport_bbox.height / 2;
+    const canvas = h.container.querySelector<HTMLCanvasElement>('[data-testid="mahjong-table-canvas"]');
+    expect(canvas).not.toBeNull();
+    const firstTile = tableSnap.layout?.hand_rows[0]?.[0];
+    if (canvas !== null && firstTile !== undefined) {
       await act(async () => {
-        canvas.dispatchEvent(
-          new MouseEvent('pointerdown', { bubbles: true, clientX: cx, clientY: cy, buttons: 1 }),
-        );
-        canvas.dispatchEvent(
-          new MouseEvent('pointermove', { bubbles: true, clientX: cx + 2, clientY: cy, buttons: 1 }),
-        );
-        canvas.dispatchEvent(
-          new MouseEvent('pointerup', { bubbles: true, clientX: cx + 2, clientY: cy, buttons: 0 }),
-        );
-        // Second tap on raised tile commits Discard!
-        canvas.dispatchEvent(
-          new MouseEvent('pointerdown', { bubbles: true, clientX: cx, clientY: cy, buttons: 1 }),
-        );
-        canvas.dispatchEvent(
-          new MouseEvent('pointerup', { bubbles: true, clientX: cx, clientY: cy, buttons: 0 }),
-        );
-        canvas.dispatchEvent(new MouseEvent('pointercancel', { bubbles: true }));
+        dispatchTapDiscardSequence(canvas, firstTile.viewport_bbox);
         await new Promise((r) => setTimeout(r, 30));
       });
     }
 
-    await act(async () => {
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
-      window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', ctrlKey: true }));
-      window.dispatchEvent(new Event('blur'));
-      window.dispatchEvent(new Event('resize'));
-      document.dispatchEvent(new Event('visibilitychange'));
-      window.dispatchEvent(new Event('offline'));
-      window.dispatchEvent(new Event('online'));
-    });
+    act(dispatchWindowEvents);
 
-    // Toggle God View open and close (clearing canvas frame).
+    await h.cleanup();
+  });
+
+  it('exercises god-view isolation, table settings, settlement, replay modal, and clock advance', async () => {
+    const h = createHarness();
     await act(async () => {
-      (container.querySelector('[data-testid="hud-god-view-btn"]') as HTMLButtonElement).click();
+      h.root.render(
+        <MahjongApp host={h.host} getRecordedLogs={() => h.records} disableLiveTicker={false} />,
+      );
       await new Promise((r) => setTimeout(r, 15));
     });
-    expect(container.querySelector('[data-testid="god-view-overlay"]')).not.toBeNull();
+    const qa = window.__MAHJONG_QA__;
     await act(async () => {
-      (container.querySelector('[data-testid="god-view-exit-btn"]') as HTMLButtonElement).click();
-    });
-    expect(container.querySelector('[data-testid="god-view-overlay"]')).toBeNull();
-
-    // Open table settings and rules from HUD.
-    await act(async () => {
-      (container.querySelector('[data-testid="hud-settings-btn"]') as HTMLButtonElement).click();
-    });
-    expect(container.querySelector('[data-testid="settings-modal"]')).not.toBeNull();
-    await act(async () => {
-      (container.querySelector('[data-testid="settings-close-btn"]') as HTMLButtonElement).click();
+      await qa?.loadFixture('two-row-hand');
     });
 
-    // Load settlement fixture -> click 胡 (Win) -> remaining bots finish -> SettlementModal renders.
+    await act(async () => {
+      clickTestId(h.container, 'hud-god-view-btn');
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    expect(h.container.querySelector('[data-testid="god-view-overlay"]')).not.toBeNull();
+    act(() => {
+      clickTestId(h.container, 'god-view-exit-btn');
+    });
+    expect(h.container.querySelector('[data-testid="god-view-overlay"]')).toBeNull();
+
+    act(() => {
+      clickTestId(h.container, 'hud-settings-btn');
+    });
+    expect(h.container.querySelector('[data-testid="settings-modal"]')).not.toBeNull();
+    act(() => {
+      clickTestId(h.container, 'settings-close-btn');
+    });
+
     await act(async () => {
       await qa?.loadFixture('sichuan-multi-win-settlement');
     });
     await act(async () => {
-      (container.querySelector('[data-testid="call-btn-win"]') as HTMLButtonElement).click();
+      clickTestId(h.container, 'call-btn-win');
       await new Promise((r) => setTimeout(r, 80));
     });
-    expect(container.querySelector('[data-testid="settlement-modal"]')).not.toBeNull();
+    expect(h.container.querySelector('[data-testid="settlement-modal"]')).not.toBeNull();
 
-    // Return Home and open Replay modal.
-    await act(async () => {
-      (container.querySelector('[data-testid="settlement-home-btn"]') as HTMLButtonElement).click();
+    act(() => {
+      clickTestId(h.container, 'settlement-home-btn');
     });
     expect(qa?.inspect().screen).toBe('home');
     await act(async () => {
-      (container.querySelector('[data-testid="home-replay-btn"]') as HTMLButtonElement).click();
+      clickTestId(h.container, 'home-replay-btn');
       await new Promise((r) => setTimeout(r, 15));
     });
-    expect(container.querySelector('[data-testid="replay-modal"]')).not.toBeNull();
-    await act(async () => {
-      (container.querySelector('[data-testid="replay-close-btn"]') as HTMLButtonElement).click();
+    expect(h.container.querySelector('[data-testid="replay-modal"]')).not.toBeNull();
+    act(() => {
+      clickTestId(h.container, 'replay-close-btn');
     });
 
     await act(async () => {
       qa?.setOffline(true);
-      nowMs += 1000;
+      h.bumpClock(1000);
       await qa?.advanceClock(1000);
     });
     expect(qa?.inspect().offline).toBe(true);
     expect(qa?.getLogs().length).toBeGreaterThan(0);
 
-    act(() => {
-      root.unmount();
+    await h.cleanup();
+  });
+
+  it('covers initialFixtureId, exchange/rearrange gestures, rules/undo/replay-resume/play-again, and loadPosition', async () => {
+    const h = createHarness();
+    const initHost: MahjongHostBindings = {
+      ...h.host,
+      initialFixtureId: 'sichuan-opening-setup',
+      initialSeed: 12,
+    };
+    await act(async () => {
+      h.root.render(<MahjongApp host={initHost} disableLiveTicker={true} />);
+      await new Promise((r) => setTimeout(r, 30));
     });
-    container.remove();
-    ctxSpy.mockRestore();
-    await engine.dispose();
+
+    const qa = window.__MAHJONG_QA__;
+    if (qa === undefined) {
+      throw new Error('Expected QA bridge');
+    }
+    expect(qa.inspect().phase).toBe('exchange');
+    expect(qa.getLogs()).toEqual([]);
+
+    const canvas = h.container.querySelector<HTMLCanvasElement>('[data-testid="mahjong-table-canvas"]');
+    clickThreeSameSuitExchangeTiles(canvas, qa.inspect().layout?.hand_rows[0] ?? []);
+    await act(async () => {
+      clickTestId(h.container, 'exchange-confirm-btn');
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(qa.inspect().phase).toBe('missing_suit');
+    await act(async () => {
+      clickTestId(h.container, 'missing-suit-Wan');
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    expect(qa.inspect().phase).toBe('discard');
+    act(() => {
+      clickTestId(h.container, 'hud-rules-btn');
+    });
+    expect(h.container.querySelector('[data-testid="rules-modal"]')).not.toBeNull();
+    act(() => {
+      clickTestId(h.container, 'rules-close-btn');
+    });
+
+    // Load manual-sorting -> click split seam to exercise rearrange commit + loadPosition!
+    await act(async () => {
+      await qa.loadFixture('manual-sorting');
+    });
+    const splitGap = qa.inspect().layout?.gap_targets.find((g) => g.kind === 'split');
+    if (canvas !== null && splitGap !== undefined) {
+      const gx = splitGap.viewport_bbox.x + splitGap.viewport_bbox.width / 2;
+      const gy = splitGap.viewport_bbox.y + splitGap.viewport_bbox.height / 2;
+      await act(async () => {
+        canvas.dispatchEvent(new MouseEvent('pointerdown', { bubbles: true, clientX: gx, clientY: gy, buttons: 1 }));
+        canvas.dispatchEvent(new MouseEvent('pointerup', { bubbles: true, clientX: gx, clientY: gy, buttons: 0 }));
+        await new Promise((r) => setTimeout(r, 20));
+      });
+    }
+    const exported = await h.engine.exportReplay();
+    if (exported.saved_position_jsonl !== null) {
+      await act(async () => {
+        await qa.loadPosition(exported.saved_position_jsonl ?? '');
+      });
+      expect(qa.inspect().screen).toBe('table');
+    }
+
+    // Load undo-and-branching -> click undo button -> save -> resume via replay modal + play-again from settlement.
+    await act(async () => {
+      await qa.loadFixture('undo-and-branching');
+    });
+    await act(async () => {
+      clickTestId(h.container, 'hud-undo-btn');
+      await new Promise((r) => setTimeout(r, 25));
+    });
+    const savedGameId = qa.inspect().game_id;
+    await act(async () => {
+      await qa.loadFixture('sichuan-multi-win-settlement');
+    });
+    await act(async () => {
+      clickTestId(h.container, 'call-btn-win');
+      await new Promise((r) => setTimeout(r, 80));
+    });
+    await act(async () => {
+      clickTestId(h.container, 'settlement-play-again-btn');
+      await new Promise((r) => setTimeout(r, 30));
+    });
+    expect(qa.inspect().screen).toBe('table');
+    if (h.container.querySelector('[data-testid="skip-animation-btn"]') !== null) {
+      act(() => {
+        clickTestId(h.container, 'skip-animation-btn');
+      });
+    }
+    act(() => {
+      clickTestId(h.container, 'hud-home-btn');
+    });
+    await act(async () => {
+      clickTestId(h.container, 'home-replay-btn');
+      await new Promise((r) => setTimeout(r, 15));
+    });
+    if (savedGameId !== null && h.container.querySelector(`[data-testid="resume-game-${savedGameId}"]`) !== null) {
+      await act(async () => {
+        clickTestId(h.container, `resume-game-${savedGameId}`);
+        await new Promise((r) => setTimeout(r, 20));
+      });
+    }
+
+    await h.cleanup();
   });
 });

@@ -110,10 +110,22 @@ describe('ui-contract geometry and logging', () => {
       seed: '[redacted]',
       nested: { wall_remaining: '[redacted]', ok: [1, true, null] },
     });
-    expect(formatNdjsonLine(records[0] as LogRecord).endsWith('\n')).toBe(true);
+    const firstRecord = records[0];
+    expect(firstRecord).toBeDefined();
+    if (firstRecord !== undefined) {
+      expect(formatNdjsonLine(firstRecord).endsWith('\n')).toBe(true);
+    }
 
-    const deep = sanitizeLogData({ a: { b: { c: { d: { e: { f: { g: 1 } } } } } } });
+    const deep = sanitizeLogData({
+      a: { b: { c: { d: { e: { f: { g: 1 } } } } } },
+      sym: Symbol('tag'),
+      big: 42n,
+      fn: () => 'x',
+    });
     expect(JSON.stringify(deep)).toContain('[truncated]');
+    expect(deep['sym']).toBe('Symbol(tag)');
+    expect(deep['big']).toBe('42');
+    expect(deep['fn']).toBe('[unserializable]');
 
     const noop = createNoopLogger();
     noop.debug('x', 'y');

@@ -1,4 +1,8 @@
-import { createNoopLogger, type Action } from '@mahjong/ui-contract';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+import { createNoopLogger } from '@mahjong/ui-contract';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -57,6 +61,15 @@ describe('engine-bridge Node WASM and Worker RPC', () => {
     expect(parsed.code).toBe('unknown_preset');
     expect(parseBridgeError(parsed)).toBe(parsed);
     expect(parseBridgeError('plain text failure').code).toBe('engine_error');
+    expect(parseBridgeError(new Error('js error')).message).toBe('js error');
+    expect(parseBridgeError(404).message).toBe('404');
+    expect(parseBridgeError('{"other":true}').code).toBe('engine_error');
+
+    const badDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bad-wasm-'));
+    const badFile = path.join(badDir, 'invalid.cjs');
+    fs.writeFileSync(badFile, 'module.exports = {};\n', 'utf8');
+    expect(() => loadNodeWasmModule(badFile)).toThrow(/Invalid mahjong-bindings/);
+    fs.rmSync(badDir, { recursive: true, force: true });
   });
 
   it('runs real Node WASM engine end-to-end and over worker RPC protocol', async () => {
@@ -120,7 +133,10 @@ describe('engine-bridge Node WASM and Worker RPC', () => {
       human_sort_plan: 'Manual',
     });
     expect(game.phase).toBe('exchange');
-    const exAction = game.human_decision?.legal_actions[0] as Action;
+    const exAction = game.human_decision?.legal_actions[0];
+    if (exAction === undefined) {
+      throw new Error('Expected exchange legal action');
+    }
     const afterEx = await rpcBridge.submitAction({
       action: exAction,
       step_bots_after: true,
@@ -129,7 +145,10 @@ describe('engine-bridge Node WASM and Worker RPC', () => {
     expect(afterEx.view.phase).toBe('missing_suit');
 
     const manualFx = await rpcBridge.loadFixture({ fixture_id: 'manual-sorting' });
-    const tile0 = manualFx.seat_view.layout.rows[0]?.[0] as number;
+    const tile0 = manualFx.seat_view.layout.rows[0]?.[0];
+    if (tile0 === undefined) {
+      throw new Error('Expected initial tile handle');
+    }
     const rearranged = await rpcBridge.rearrange({
       operation: { kind: 'move_to_upper_row', tile: tile0 },
     });
@@ -140,8 +159,14 @@ describe('engine-bridge Node WASM and Worker RPC', () => {
     const undone = await rpcBridge.undo({ steps: 1 });
     expect(undone.view.branch).toBe(1);
     await rpcBridge.stepBots({ max_steps: 1 });
+    expect((await rpcBridge.seatView()).branch).toBe(1);
+    expect(typeof (await rpcBridge.classifyAction({ Pong: null }))).toBe('object');
     expect((await rpcBridge.visibleSince(true)).events.length).toBeGreaterThan(0);
     expect((await rpcBridge.godView()).seats).toHaveLength(4);
+    // Ignore unrelated messages and stale response IDs cleanly.
+    hostPort.postMessage('not-a-response');
+    hostPort.postMessage({ id: 99999, ok: true, result: null });
+    clientPort.postMessage('not-a-request');
     const rep = await rpcBridge.exportReplay();
     await rpcBridge.loadReplay({ meta: rep.meta, events_jsonl: rep.events_jsonl });
     if (rep.saved_position_jsonl !== null) {

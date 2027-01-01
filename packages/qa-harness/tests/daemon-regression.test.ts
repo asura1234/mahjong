@@ -4,10 +4,11 @@ import path from 'node:path';
 
 import { afterEach, describe, expect, it } from 'vitest';
 
+import type {
+  runRegressionSuite} from '../src/index.js';
 import {
   httpJsonRequest,
   runQaCli,
-  runRegressionSuite,
   startSessionDaemon,
   type QaCommandResponse,
   type QaInspectResult,
@@ -30,14 +31,21 @@ describe('qa-harness live daemon, CLI lifecycle, and regression runner', () => {
     async () => {
       const repoRoot = process.cwd();
       const webSessId = `vitest-web-${String(Date.now())}`;
+      let exited = false;
+      const webProf = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-web-prof-'));
+      tempDirs.push(webProf);
       const { record, stop } = await startSessionDaemon({
         repoRoot,
         sessionId: webSessId,
         target: 'web',
+        profileDir: webProf,
         keepProfile: false,
         viewport: { width: 1440, height: 900 },
         dpr: 2,
         headless: true,
+        onExit: () => {
+          exited = true;
+        },
       });
 
       try {
@@ -72,9 +80,26 @@ describe('qa-harness live daemon, CLI lifecycle, and regression runner', () => {
             args: {},
           }),
         ).rejects.toThrow(/Unknown command/);
+        // Command throwing inside handler exercises HTTP 500 error logging path.
+        await expect(
+          httpJsonRequest(record.control_port, 'POST', '/cmd', {
+            command: 'load',
+            args: { position: '/nonexistent/path/pos.jsonl' },
+          }),
+        ).rejects.toThrow();
         await expect(httpJsonRequest(record.control_port, 'GET', '/404')).rejects.toThrow(/Not found/);
+        // Exercise POST /stop route cleanly via injected onExit callback.
+        const stopRes = await httpJsonRequest<{ readonly stopped: string }>(
+          record.control_port,
+          'POST',
+          '/stop',
+        );
+        expect(stopRes.stopped).toBe(webSessId);
+        await new Promise((r) => setTimeout(r, 150));
+        expect(exited).toBe(true);
       } finally {
         await stop();
+        await stop(); // idempotent second stop
       }
 
       // Exercise Electron target launch through startSessionDaemon cleanly!
@@ -111,6 +136,21 @@ describe('qa-harness live daemon, CLI lifecycle, and regression runner', () => {
       ).rejects.toThrow(/already running/);
       await runQaCli(['stop', cliSess, '--json'], repoRoot, (s) => cliOut.push(s));
       expect(cliOut.join('')).toContain(`"stopped": "${cliSess}"`);
+
+      // Exercise CLI start with omitted target/session, --profile, and non-numeric --dpr fallback.
+      const autoOut: string[] = [];
+      const customProf = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-prof-'));
+      tempDirs.push(customProf);
+      await runQaCli(['start', '--profile', customProf, '--dpr', 'bad', '--json'], repoRoot, (s) => autoOut.push(s));
+      const autoRec = JSON.parse(autoOut.join('')) as { readonly session_id: string };
+      await runQaCli(['stop', autoRec.session_id, '--json'], repoRoot, () => undefined);
+
+      // Exercise default regression (no --case / no --out-dir) and clean up its temp/qa/reg-* folder.
+      const defRegOut: string[] = [];
+      await runQaCli(['regression', '--json'], repoRoot, (s) => defRegOut.push(s));
+      const defReg = JSON.parse(defRegOut.join('')) as Awaited<ReturnType<typeof runRegressionSuite>>;
+      expect(defReg.ok).toBe(true);
+      fs.rmSync(path.dirname(defReg.report_path), { recursive: true, force: true });
 
       const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qa-reg-'));
       tempDirs.push(outDir);

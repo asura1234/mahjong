@@ -1,6 +1,12 @@
 import { createNodeWasmEngineBridge } from '@mahjong/engine-bridge/host';
 import { createMemoryGameStorage } from '@mahjong/game-storage';
-import { createNoopLogger, type ClockPort, type IdGeneratorPort } from '@mahjong/ui-contract';
+import {
+  createNoopLogger,
+  type Action,
+  type ClockPort,
+  type IdGeneratorPort,
+  type StepResult,
+} from '@mahjong/ui-contract';
 import { describe, expect, it } from 'vitest';
 
 import {
@@ -37,6 +43,21 @@ function createTestStore() {
   };
 }
 
+function pickThreeSameSuitHandles(
+  hand: readonly { readonly handle: number; readonly kind: object }[],
+): readonly number[] {
+  const bySuit = new Map<string, number[]>();
+  for (const tile of hand) {
+    if ('Suited' in tile.kind) {
+      const suited = (tile.kind as { readonly Suited: { readonly suit: string } }).Suited;
+      const list = bySuit.get(suited.suit) ?? [];
+      list.push(tile.handle);
+      bySuit.set(suited.suit, list);
+    }
+  }
+  return [...bySuit.values()].find((list) => list.length >= 3) ?? [];
+}
+
 describe('game-store deterministic lifecycle, timers, undo, and god-view isolation', () => {
   it('enforces default timers (60s discard, 3s response clamped 3..60) and setup cancel creates zero saves', async () => {
     expect(DEFAULT_DISCARD_TIMER_SECONDS).toBe(60);
@@ -67,8 +88,8 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
     await engine.dispose();
   });
 
-  it('runs exchange, missing suit, rearrange, false call, timer pause/expiry, undo, god view, and replay resume', async () => {
-    const { store, storage, engine } = createTestStore();
+  it('runs exchange, missing suit, rearrange, and false calls', async () => {
+    const { store, engine } = createTestStore();
     await store.initialize();
     await store.startMatch(42);
 
@@ -79,19 +100,14 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
     store.skipAnimation();
     expect(store.getSnapshot().animation).toBeNull();
 
-    // Select 3 same-suit tiles for 换三张 and confirm.
     const hand = store.getSnapshot().projection?.seat_view.hand ?? [];
-    const bySuit = new Map<string, number[]>();
-    for (const tile of hand) {
-      if ('Suited' in tile.kind) {
-        const list = bySuit.get(tile.kind.Suited.suit) ?? [];
-        list.push(tile.handle);
-        bySuit.set(tile.kind.Suited.suit, list);
-      }
+    const threeHandles = pickThreeSameSuitHandles(hand);
+    const firstHandle = threeHandles[0];
+    if (firstHandle === undefined) {
+      throw new Error('Expected at least 3 suited tiles');
     }
-    const threeHandles = [...bySuit.values()].find((list) => list.length >= 3) ?? [];
-    store.toggleExchangeTile(threeHandles[0] as number);
-    store.toggleExchangeTile(threeHandles[0] as number); // toggle off
+    store.toggleExchangeTile(firstHandle);
+    store.toggleExchangeTile(firstHandle);
     for (const h of threeHandles.slice(0, 3)) {
       store.toggleExchangeTile(h);
     }
@@ -101,20 +117,25 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
     await store.chooseMissingSuit('Tiao');
     expect(store.getSnapshot().projection?.phase).toBe('discard');
 
-    // Rearrange into 2 rows.
-    const firstTile = store.getSnapshot().projection?.seat_view.layout.rows[0]?.[0] as number;
+    const firstTile = store.getSnapshot().projection?.seat_view.layout.rows[0]?.[0];
+    if (firstTile === undefined) {
+      throw new Error('Expected first hand tile');
+    }
     await store.rearrange({ operation: { kind: 'move_to_upper_row', tile: firstTile } });
     expect(store.getSnapshot().projection?.seat_view.layout.rows).toHaveLength(2);
 
-    // Trigger illegal call (own-turn Pong/Chi/Kong/Win/Pass) -> adjudicated by Rust without crashing.
-    await store.triggerCallButton('pong');
-    await store.triggerCallButton('chi');
-    await store.triggerCallButton('kong');
-    await store.triggerCallButton('win');
-    await store.triggerCallButton('pass');
+    for (const callKind of ['pong', 'chi', 'kong', 'win', 'pass'] as const) {
+      await store.triggerCallButton(callKind);
+    }
     expect(store.getSnapshot().projection?.phase).toBe('discard');
+    await engine.dispose();
+  });
 
-    // Error handling paths: invalid rearrange, impossible undo, missing saved game.
+  it('handles error guards, gesture diagnostics, settlement, and exchange suit switching', async () => {
+    const { store, engine } = createTestStore();
+    await store.initialize();
+    await store.loadFixture('manual-sorting');
+
     await store.rearrange({ operation: { kind: 'move_to_upper_row', tile: 999_999 } });
     expect(store.getSnapshot().lastError).not.toBeNull();
     await store.undo(999);
@@ -129,35 +150,31 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
     });
     expect(store.getSnapshot().gestureDiagnostics.committed_commands_count).toBe(2);
 
-    // Load settlement fixture -> win via 自摸 -> remaining bots finish -> opens settlement modal.
     await store.loadFixture('sichuan-multi-win-settlement');
     await store.triggerCallButton('win');
     expect(store.getSnapshot().modal?.kind).toBe('settlement');
 
-    // Verify exchange switching suits and incomplete confirm guard.
     await store.loadFixture('sichuan-opening-setup');
     const exHand = store.getSnapshot().projection?.seat_view.hand ?? [];
     const firstSuited = exHand.find((t) => 'Suited' in t.kind);
-    const otherSuited = exHand.find(
-      (t) =>
-        'Suited' in t.kind &&
-        firstSuited !== undefined &&
-        'Suited' in firstSuited.kind &&
-        t.kind.Suited.suit !== firstSuited.kind.Suited.suit,
-    );
+    const firstSuit = firstSuited !== undefined && 'Suited' in firstSuited.kind ? firstSuited.kind.Suited.suit : null;
+    const otherSuited = exHand.find((t) => 'Suited' in t.kind && t.kind.Suited.suit !== firstSuit);
     if (firstSuited !== undefined && otherSuited !== undefined) {
       store.toggleExchangeTile(firstSuited.handle);
       store.toggleExchangeTile(otherSuited.handle);
       expect(store.getSnapshot().exchangeSelected).toEqual([otherSuited.handle]);
-      await store.confirmExchange(); // < 3 tiles -> no-op
+      await store.confirmExchange();
       expect(store.getSnapshot().projection?.phase).toBe('exchange');
     }
+    await engine.dispose();
+  });
 
-    // Reload a playable discard state for timer/god-view/undo/replay assertions.
+  it('handles timer pause/expiry, god view isolation, undo branching, and replay resume', async () => {
+    const { store, storage, engine } = createTestStore();
+    await store.initialize();
     await store.loadFixture('undo-and-branching');
     store.skipAnimation();
 
-    // Timers pause while modal or background is active, and expire when unpaused.
     store.openModal({ kind: 'settings', scope: 'table' });
     const beforePausedMs = store.getSnapshot().timers.discardRemainingMs;
     await store.advanceClock(5000);
@@ -169,25 +186,24 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
     expect(store.getSnapshot().timers.discardRemainingMs).toBe(beforePausedMs);
     store.setBackgroundPaused(false);
 
-    // Expire discard timer (60s) -> 漏打 recorded once, discard remains due.
     await store.advanceClock(65_000);
     expect(store.getSnapshot().timers.discardExpiredFired).toBe(true);
     expect(store.getSnapshot().projection?.phase).toBe('discard');
 
-    // God view sets practice flag; closing hides godView immediately while retaining flag.
     await store.toggleGodView();
     expect(store.getSnapshot().godView?.practice_god_view_used).toBe(true);
     await store.toggleGodView();
     expect(store.getSnapshot().godView).toBeNull();
     expect(store.getSnapshot().projection?.practice_god_view_used).toBe(true);
 
-    // Undo preserves practice flag and forks branch 1.
     await store.undo(1);
     expect(store.getSnapshot().projection?.branch).toBe(1);
     expect(store.getSnapshot().projection?.practice_god_view_used).toBe(true);
 
-    // Saved games list and resume work end-to-end.
-    const savedId = store.getSnapshot().projection?.game_id as string;
+    const savedId = store.getSnapshot().projection?.game_id;
+    if (savedId === undefined) {
+      throw new Error('Expected saved game id');
+    }
     await store.openReplayHistory();
     expect(store.getSnapshot().modal?.kind).toBe('replay');
     expect((await storage.listGames()).some((g) => g.game_id === savedId)).toBe(true);
@@ -200,8 +216,12 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
       await store.loadPosition(exportedPos.saved_position_jsonl);
       expect(store.getSnapshot().screen).toBe('table');
     }
+    await engine.dispose();
+  });
 
-    // Response window timer defaults to 3s and auto-expires as Pass (advancing past the old window).
+  it('auto-expires 3s response timer and updates preferences/offline/home state', async () => {
+    const { store, engine } = createTestStore();
+    await store.initialize();
     await store.loadFixture('response-window-no-legal-call');
     const beforeWindow = store.getSnapshot().projection?.human_decision?.key.window;
     expect(store.getSnapshot().projection?.phase).toBe('response');
@@ -215,6 +235,94 @@ describe('game-store deterministic lifecycle, timers, undo, and god-view isolati
     expect(store.getSnapshot().offline).toBe(true);
     store.returnHome();
     expect(store.getSnapshot().screen).toBe('home');
+
+    await engine.dispose();
+  });
+
+  it('covers disambiguation modals, no-limit timer, exchange guards, and engine error branches', async () => {
+    const { store, engine } = createTestStore();
+    await store.initialize();
+    store.updatePreferences({ diceAnimation: false, discardTimerSeconds: 0 });
+    await store.startMatch();
+    expect(store.getSnapshot().animation).toBeNull();
+
+    // Load fixture with explicit seed and presetId.
+    await store.loadFixture('multi-ruleset-smoke', 77, 'mcr-144');
+    expect(store.getSnapshot().projection?.preset_id).toBe('mcr-144');
+    expect(store.getSnapshot().timers.discardRemainingMs).toBeNull();
+    // Advancing clock with <= 0 or no active timer is a safe no-op.
+    await store.advanceClock(0);
+    await store.advanceClock(500);
+    // toggleExchangeTile outside exchange phase is a safe no-op.
+    store.toggleExchangeTile(1);
+
+    // Exercise chooseChi / chooseKong disambiguation and error recovery using a stubbed engine.
+    const proj = store.getSnapshot().projection;
+    if (proj === null || proj.human_decision === null) {
+      throw new Error('Expected active projection and decision');
+    }
+    const multiActions: readonly Action[] = [
+      { Chi: [0, 1] },
+      { Chi: [1, 2] },
+      { Kong: { Concealed: [1, 2, 3, 4] } },
+      { Kong: { Concealed: [5, 6, 7, 8] } },
+    ];
+    const multiDecisionProj = {
+      ...proj,
+      human_decision: {
+        ...proj.human_decision,
+        legal_actions: multiActions,
+      },
+    };
+    const stubEngine = {
+      ...engine,
+      listPresets: () => Promise.resolve([]),
+      loadFixture: () => Promise.resolve(multiDecisionProj),
+      submitAction: () => Promise.reject(new Error('submit failed')),
+      expireHuman: () => Promise.reject(new Error('expire skipped')),
+      exportReplay: () => Promise.reject(new Error('export failed')),
+    };
+    const stubStore = createGameStore({
+      engine: stubEngine,
+      storage: createMemoryGameStorage(),
+      clock: { nowMs: () => 0, nowIso: () => '2027-01-01T00:00:00.000Z' },
+      idGen: { nextId: (p) => `${p}-1` },
+      logger: createNoopLogger(),
+    });
+    await stubStore.initialize();
+    await stubStore.loadFixture('manual-sorting');
+    await stubStore.triggerCallButton('chi');
+    expect(stubStore.getSnapshot().modal?.kind).toBe('chooseChi');
+    await stubStore.triggerCallButton('kong');
+    expect(stubStore.getSnapshot().modal?.kind).toBe('chooseKong');
+    await stubStore.submitAction({ Chi: [0, 1] }, false);
+    expect(stubStore.getSnapshot().lastError).toBe('submit failed');
+    stubStore.closeModal();
+    await stubStore.advanceClock(65_000);
+
+    // Also cover triggerCallButton when human_decision is null.
+    const noDecStore = createGameStore({
+      engine: {
+        ...engine,
+        loadFixture: () => Promise.resolve({ ...proj, human_decision: null }),
+        submitAction: (): Promise<StepResult> =>
+          Promise.resolve({
+            view: proj,
+            bot_steps: [],
+            visible_delta: { branch: 0, hand: 0, seat: 0, cursor_offset: 0, events: [] },
+          }),
+        exportReplay: () => Promise.reject(new Error('persist warn')),
+      },
+      storage: createMemoryGameStorage(),
+      clock: { nowMs: () => 0, nowIso: () => '2027-01-01T00:00:00.000Z' },
+      idGen: { nextId: (p) => `${p}-2` },
+      logger: createNoopLogger(),
+    });
+    await noDecStore.loadFixture('manual-sorting');
+    await noDecStore.triggerCallButton('pong');
+    noDecStore.openModal({ kind: 'chooseChi', options: [] });
+    await noDecStore.submitAction({ Discard: 1 }, false);
+    expect(noDecStore.getSnapshot().modal).toBeNull();
 
     await engine.dispose();
   });

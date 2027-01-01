@@ -6,6 +6,8 @@ import { createRoot } from 'react-dom/client';
 import { I18nextProvider } from 'react-i18next';
 import { describe, expect, it, vi } from 'vitest';
 
+(globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
+
 import {
   DisambiguationModal,
   GodViewOverlay,
@@ -17,6 +19,14 @@ import {
   SettlementModal,
   TableHud,
 } from '../src/index.js';
+
+function getButton(container: HTMLElement, testId: string): HTMLButtonElement {
+  const el = container.querySelector<HTMLButtonElement>(`[data-testid="${testId}"]`);
+  if (el === null) {
+    throw new Error(`Button not found: ${testId}`);
+  }
+  return el;
+}
 
 function renderIntoDom(element: React.ReactElement): { container: HTMLDivElement; unmount: () => void } {
   const i18n = createMahjongI18n('zh-Hans');
@@ -54,9 +64,9 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
         onOpenRules={vi.fn()}
       />,
     );
-    const startBtn = home.container.querySelector('[data-testid="home-start-match-btn"]') as HTMLButtonElement;
+    const startBtn = getButton(home.container, 'home-start-match-btn');
     expect(startBtn.textContent).toBe('开始对局');
-    const practiceBtn = home.container.querySelector('[data-testid="home-practice-btn"]') as HTMLButtonElement;
+    const practiceBtn = getButton(home.container, 'home-practice-btn');
     expect(practiceBtn.disabled).toBe(true);
     home.unmount();
 
@@ -78,13 +88,9 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
       />,
     );
     expect(setup4.container.querySelector('[data-opponent-seat="2"]')).not.toBeNull();
-    expect(
-      (setup4.container.querySelector('[data-testid="seat-1-diff-beginner"]') as HTMLButtonElement).disabled,
-    ).toBe(false);
+    expect(getButton(setup4.container, 'seat-1-diff-beginner').disabled).toBe(false);
     for (const diff of ['zhuji', 'xinzhuan', 'shangceng', 'guishen']) {
-      expect(
-        (setup4.container.querySelector(`[data-testid="seat-1-diff-${diff}"]`) as HTMLButtonElement).disabled,
-      ).toBe(true);
+      expect(getButton(setup4.container, `seat-1-diff-${diff}`).disabled).toBe(true);
     }
     setup4.unmount();
 
@@ -141,7 +147,7 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
       />,
     );
     expect(hud.container.querySelector('[data-testid="call-btn-chi"]')).toBeNull();
-    const pengBtn = hud.container.querySelector('[data-testid="call-btn-pong"]') as HTMLButtonElement;
+    const pengBtn = getButton(hud.container, 'call-btn-pong');
     expect(pengBtn).not.toBeNull();
     // Prompts OFF -> zero spoiler highlight class!
     expect(pengBtn.classList.contains('available')).toBe(false);
@@ -188,13 +194,14 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
       />,
     );
     act(() => {
-      (hudExchange.container.querySelector('[data-testid="exchange-confirm-btn"]') as HTMLButtonElement).click();
-      (hudExchange.container.querySelector('[data-testid="skip-animation-btn"]') as HTMLButtonElement).click();
+      getButton(hudExchange.container, 'exchange-confirm-btn').click();
+      getButton(hudExchange.container, 'skip-animation-btn').click();
     });
     expect(onConfirmExchange).toHaveBeenCalled();
     expect(onSkip).toHaveBeenCalled();
     hudExchange.unmount();
 
+    const missingSuits = ['Wan', 'Tong', 'Tiao', 'Tiao'] as const;
     const hudMissing = renderIntoDom(
       <TableHud
         projection={{
@@ -204,7 +211,7 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
             ...projection.seat_view,
             table: projection.seat_view.table.map((p, i) => ({
               ...p,
-              missing_suit: i === 0 ? 'Wan' : i === 1 ? 'Tong' : 'Tiao',
+              missing_suit: missingSuits[i] ?? 'Tiao',
             })),
           },
         }}
@@ -229,9 +236,9 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
       />,
     );
     act(() => {
-      (hudMissing.container.querySelector('[data-testid="missing-suit-Wan"]') as HTMLButtonElement).click();
-      (hudMissing.container.querySelector('[data-testid="missing-suit-Tong"]') as HTMLButtonElement).click();
-      (hudMissing.container.querySelector('[data-testid="missing-suit-Tiao"]') as HTMLButtonElement).click();
+      getButton(hudMissing.container, 'missing-suit-Wan').click();
+      getButton(hudMissing.container, 'missing-suit-Tong').click();
+      getButton(hudMissing.container, 'missing-suit-Tiao').click();
     });
     expect(onChooseMissingSuit).toHaveBeenCalledWith('Wan');
     hudMissing.unmount();
@@ -263,12 +270,13 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
           projection={{
             ...projection,
             phase: 'discard',
-            human_decision: projection.human_decision
-              ? {
-                  ...projection.human_decision,
-                  legal_actions: [{ Chi: [0, 1] }, { Pong: null }, { Kong: 'Unspecified' }, 'Win'],
-                }
-              : null,
+            human_decision:
+              projection.human_decision !== null
+                ? {
+                    ...projection.human_decision,
+                    legal_actions: [{ Chi: [0, 1] }, { Pong: null }, { Kong: 'Unspecified' }, 'Win'],
+                  }
+                : null,
           }}
           preset={mcrPreset}
           locale="zh-Hans"
@@ -292,7 +300,7 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
       </>,
     );
     act(() => {
-      (hudDrawAndChi.container.querySelector('[data-testid="hud-draw-btn"]') as HTMLButtonElement).click();
+      getButton(hudDrawAndChi.container, 'hud-draw-btn').click();
     });
     expect(onDraw).toHaveBeenCalled();
     expect(hudDrawAndChi.container.querySelector('[data-testid="call-btn-chi"]')).not.toBeNull();
@@ -376,6 +384,146 @@ describe('ui React views (Home, MatchSetup, TableHud, Modals)', () => {
     expect(modals.container.querySelector('[data-testid="settlement-modal"]')).not.toBeNull();
     modals.unmount();
 
+    await bridge.dispose();
+  });
+
+  it('exercises all interactive callbacks and empty/edge modal states', async () => {
+    const bridge = createNodeWasmEngineBridge(createNoopLogger());
+    const presets = await bridge.listPresets();
+    const mcr = presets.find((p) => p.id === 'mcr-144') ?? null;
+    const projection = await bridge.loadFixture({ fixture_id: 'manual-sorting' });
+
+    const onUpdate = vi.fn();
+    const onSelect = vi.fn();
+    const onResume = vi.fn();
+    const onSearch = vi.fn();
+    const onDiff = vi.fn();
+
+    const setEl = renderIntoDom(
+      <>
+        <MatchSetupScreen
+          presets={presets}
+          selectedPresetId="mcr-144"
+          searchQuery="no-such-preset-xyz"
+          expandedPresetId="mcr-144"
+          seatDifficulties={{ 1: 'beginner', 2: 'beginner', 3: 'beginner' }}
+          loading={false}
+          onSelectPreset={vi.fn()}
+          onSearchChange={onSearch}
+          onToggleExpand={vi.fn()}
+          onSetDifficulty={onDiff}
+          onBack={vi.fn()}
+          onStart={vi.fn()}
+        />
+        <MatchSetupScreen
+          presets={mcr !== null ? [mcr] : []}
+          selectedPresetId="mcr-144"
+          searchQuery=""
+          expandedPresetId="mcr-144"
+          seatDifficulties={{ 1: 'beginner', 2: 'beginner', 3: 'beginner' }}
+          loading={false}
+          onSelectPreset={vi.fn()}
+          onSearchChange={onSearch}
+          onToggleExpand={vi.fn()}
+          onSetDifficulty={onDiff}
+          onBack={vi.fn()}
+          onStart={vi.fn()}
+        />
+        <SettingsModal
+          scope="table"
+          preferences={{
+            locale: 'zh-Hans',
+            feltColor: '#14634b',
+            tileBackColor: '#1d806d',
+            tileFaceStyle: 'traditional',
+            discardTimerSeconds: 60,
+            responseTimerSeconds: 3,
+            promptsEnabled: false,
+            sortPlan: 'Manual',
+            diceAnimation: true,
+            drawAnimation: false,
+            winAnimation: true,
+          }}
+          onUpdate={onUpdate}
+          onClose={vi.fn()}
+        />
+        <RulesModal preset={null} onClose={vi.fn()} />
+        <RulesModal preset={mcr} onClose={vi.fn()} />
+        <ReplayModal savedGames={[]} onResume={onResume} onClose={vi.fn()} />
+        <ReplayModal
+          savedGames={[
+            {
+              game_id: 'g-done',
+              preset_id: 'sichuan-xuezhan',
+              preset_name: '四川血战到底',
+              status: 'finished',
+              updated_at: '2027-01-01T00:00:00Z',
+              branch_count: 1,
+              active_branch: 0,
+              practice_god_view_used: false,
+            },
+          ]}
+          onResume={onResume}
+          onClose={vi.fn()}
+        />
+        <DisambiguationModal
+          kind="chooseChi"
+          options={[{ Chi: [0, 1] }]}
+          onSelect={onSelect}
+          onClose={vi.fn()}
+        />
+        <SettlementModal
+          projection={{ ...projection, result: null }}
+          onPlayAgain={vi.fn()}
+          onReturnHome={vi.fn()}
+        />
+        <SettlementModal
+          projection={{
+            ...projection,
+            result: {
+              final_scores: [
+                [0, 10],
+                [1, -10],
+              ],
+              net_beans: [[0, { num: 5, den: 2 }]],
+              hands_played: 1,
+              abandoned: false,
+            },
+          }}
+          onPlayAgain={vi.fn()}
+          onReturnHome={vi.fn()}
+        />
+      </>,
+    );
+
+    const setValue = (el: HTMLInputElement | HTMLSelectElement | null, val: string): void => {
+      if (el === null) {
+        return;
+      }
+      el.value = val;
+      el.dispatchEvent(new Event('change', { bubbles: true }));
+    };
+
+    act(() => {
+      getButton(setEl.container, 'seat-1-diff-beginner').click();
+      setValue(setEl.container.querySelector<HTMLInputElement>('[data-testid="preset-search-input"]'), 'mcr');
+      setValue(setEl.container.querySelector<HTMLSelectElement>('[data-testid="setting-discard-timer"]'), '30');
+      setValue(setEl.container.querySelector<HTMLInputElement>('[data-testid="setting-response-timer"]'), '10');
+      setEl.container.querySelector<HTMLInputElement>('[data-testid="setting-prompts"]')?.click();
+      setValue(setEl.container.querySelector<HTMLSelectElement>('[data-testid="setting-tile-face-style"]'), 'corner');
+      setValue(setEl.container.querySelector<HTMLSelectElement>('[data-testid="setting-language"]'), 'en');
+      for (const swatch of setEl.container.querySelectorAll<HTMLButtonElement>('.mj-swatch')) {
+        swatch.click();
+      }
+      getButton(setEl.container, 'resume-game-g-done').click();
+      setEl.container.querySelector<HTMLButtonElement>('[data-testid="chooseChi-modal"] .mj-primary-btn')?.click();
+    });
+
+    expect(onDiff).toHaveBeenCalledWith(1, 'beginner');
+    expect(onUpdate).toHaveBeenCalled();
+    expect(onResume).toHaveBeenCalledWith('g-done');
+    expect(onSelect).toHaveBeenCalledWith({ Chi: [0, 1] });
+    setEl.unmount();
     await bridge.dispose();
   });
 });

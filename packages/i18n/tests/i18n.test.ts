@@ -9,14 +9,14 @@ import {
   SUPPORTED_LOCALES,
 } from '../src/index.js';
 
-function collectStrings(value: unknown, pathPrefix = ''): Array<{ path: string; text: string }> {
+function collectStrings(value: unknown, pathPrefix = ''): { path: string; text: string }[] {
   if (typeof value === 'string') {
     return [{ path: pathPrefix, text: value }];
   }
   if (value !== null && typeof value === 'object') {
-    const results: Array<{ path: string; text: string }> = [];
+    const results: { path: string; text: string }[] = [];
     for (const [key, entry] of Object.entries(value)) {
-      results.push(...collectStrings(entry, pathPrefix ? `${pathPrefix}.${key}` : key));
+      results.push(...collectStrings(entry, pathPrefix.length > 0 ? `${pathPrefix}.${key}` : key));
     }
     return results;
   }
@@ -48,10 +48,14 @@ describe('i18n locales and forbidden copy checks', () => {
     expect(i18n.t('home.startMatch')).toBe('Start Match');
 
     expect(getTileDisplayName({ Suited: { suit: 'Wan', rank: 5 } }, 'zh-Hans')).toBe('五万');
+    expect(getTileDisplayName({ Suited: { suit: 'Wan', rank: 5, red: true } }, 'zh-Hans')).toBe('赤五万');
+    expect(getTileDisplayName({ Suited: { suit: 'Wan', rank: 10 } }, 'zh-Hans')).toBe('10万');
     expect(getTileDisplayName({ Suited: { suit: 'Tong', rank: 5, red: true } }, 'en')).toBe('Red 5p');
     expect(getTileDisplayName({ Suited: { suit: 'Tiao', rank: 9 } }, 'ko')).toBe('9삭');
     expect(getTileDisplayName({ Wind: 'East' }, 'zh-Hans')).toBe('东风');
+    expect(getTileDisplayName({ Wind: 'Unknown' as 'East' }, 'zh-Hans')).toBe('Unknown');
     expect(getTileDisplayName({ Dragon: 'Red' }, 'zh-Hant')).toBe('紅中');
+    expect(getTileDisplayName({ Dragon: 'Unknown' as 'Red' }, 'zh-Hant')).toBe('Unknown');
     expect(getTileDisplayName({ Flower: 'Spring' }, 'en')).toBe('Spring');
     expect(getTileDisplayName({ Flower: { Extra: 2 } }, 'zh-Hans')).toBe('Flower 3');
     expect(getTileDisplayName({ Animal: 'Cat' }, 'en')).toBe('Cat');
